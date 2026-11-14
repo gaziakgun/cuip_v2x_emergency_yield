@@ -1,0 +1,222 @@
+"""Footprint/path checks against actual map polygons and predicted occupancy."""
+import copy
+import math
+
+from shapely.geometry import Polygon, Point
+from shapely.ops import unary_union
+from shapely.errors import ShapelyError
+
+from .shoulder_search import envelope, project
+from .safety_diagnostics import record
+
+
+def _observed_count(value):
+    try:
+        return len(value)
+    except (TypeError, OverflowError):
+        return None
+
+
+def pose_tuple(pose):
+    p, q = pose['position'], pose['orientation']
+    values = [p[k] for k in ('x','y','z')]+[q[k] for k in ('x','y','z','w')]
+    if not all(math.isfinite(v) for v in values) or abs(sum(q[k]**2 for k in ('x','y','z','w'))-1) > .01:
+        raise ValueError('invalid pose/quaternion')
+    yaw = math.atan2(2*(q['w']*q['z']+q['x']*q['y']),1-2*(q['y']**2+q['z']**2))
+    return p['x'], p['y'], p['z'], yaw
+
+
+def footprint(pose, limits, margin):
+    x,y,_,yaw = pose_tuple(pose)
+    return Polygon(envelope(x,y,yaw,limits,margin))
+
+
+def covered(pose, polygon, limits, margin):
+    region = Polygon(polygon)
+    return region.is_valid and region.covers(footprint(pose,limits,margin))
+
+
+def path_from_ego(points, ego_pose, maximum_distance=.75, heading_tolerance=.3):
+    """Validation-only forward suffix of a native path containing a history prefix.
+
+    Never publish or interpolate a replacement plan. Include the actual ego pose
+    so safe_path also checks the connector to the next native sample. Ambiguous
+    crossings, reverse paths and an ego remote from the native path are rejected.
+    Sparse future samples remain subject to safe_path's unchanged gap limit.
+    """
+    if len(points) < 2:
+        return []
+    try:
+        ex,ey,_,ea=pose_tuple(ego_pose)
+        poses=[pose_tuple(p['pose']) for p in points]
+        if any(not math.isfinite(p['longitudinal_velocity_mps']) or
+               p['longitudinal_velocity_mps'] < 0 for p in points):
+            return []
+        matches=[];station=0.
+        for i,(a,b) in enumerate(zip(poses,poses[1:])):
+            dx,dy=b[0]-a[0],b[1]-a[1];length=math.hypot(dx,dy)
+            if length > 1e-8:
+                t=max(0.,min(1.,((ex-a[0])*dx+(ey-a[1])*dy)/(length*length)))
+                distance=math.hypot(ex-a[0]-t*dx,ey-a[1]-t*dy)
+                if (distance <= maximum_distance and
+                    abs(math.remainder(math.atan2(dy,dx)-ea,2*math.pi)) <= heading_tolerance and
+                    abs(math.remainder(a[3]-ea,2*math.pi)) <= heading_tolerance):
+                    matches.append((distance,i,t,station+t*length))
+            station+=length
+        if not matches:
+            return []
+        best=min(matches)
+        if any(m[0] <= best[0]+.05 and abs(m[3]-best[3]) > 2. for m in matches):
+            return []
+        _,index,t,_=best
+        # The next original sample is forward of the nearest projection.
+        tail=points[index+1:]
+        if not tail:
+            return []
+        end=pose_tuple(tail[0]['pose'])
+        if (end[0]-ex)*math.cos(ea)+(end[1]-ey)*math.sin(ea) < -1e-6:
+            return []
+        first=copy.deepcopy(points[index]);first['pose']=copy.deepcopy(ego_pose)
+        return [first]+tail
+    except (ValueError, KeyError, TypeError):
+        return []
+
+
+def prearrival_stop_ready(points, ego_pose, goal_pose, shoulder, limits, margin,
+                          obstacles, speed, deceleration, response_time, reserve,
+                          max_gap=1., *, diagnostics=None):
+    """Prove a conservative stop remains in the shoulder, before ARRIVED bounds.
+
+    This is a stop-request eligibility check, never a synthetic trajectory or a
+    guarantee about the physical gate response. The validation record must cover
+    the configured braking/response bounds and the actual arrival-check settings.
+    """
+    evidence = dict(speed_mps=speed, deceleration_mps2=deceleration,
+                    response_time_s=response_time, reserve_m=reserve, margin_m=margin,
+                    max_gap_m=max_gap, point_count=_observed_count(points))
+    def finish(passed, reason):
+        record(diagnostics, 'pre_arrival_timing', 'OK' if passed else
+               'WAIT' if obstacles is None else 'REJECT', reason, evidence,
+               source='native_safety.prearrival_stop_ready', scope='runtime')
+        return passed
+    try:
+        values=(speed,deceleration,response_time,reserve,max_gap)
+        if (not all(math.isfinite(v) for v in values) or speed < 0 or
+            min(deceleration,response_time,reserve,max_gap) <= 0):
+            return finish(False, 'Invalid native pre-arrival stopping inputs')
+        ex,ey,_,ea=pose_tuple(ego_pose);gx,gy,_,ga=pose_tuple(goal_pose)
+        if abs(math.remainder(ea-ga,2*math.pi)) > .3:
+            return finish(False, 'Ego and native goal headings differ by more than 0.30 rad')
+        stopping_distance=speed*response_time+speed*speed/(2*deceleration)
+        # Mission Planner's ARRIVED check uses longitudinal offset in goal frame.
+        goal_gap=(gx-ex)*math.cos(ga)+(gy-ey)*math.sin(ga)
+        evidence.update(goal_gap_m=goal_gap, stopping_distance_m=stopping_distance,
+                        required_gap_m=reserve+stopping_distance)
+        if goal_gap < reserve+stopping_distance:
+            return finish(False, 'Native goal gap is below reserve plus response/braking distance')
+        if not covered(ego_pose,shoulder,limits,margin) or obstacles is None:
+            return finish(False, 'Shoulder containment or fresh occupancy prerequisite unavailable')
+        tail=path_from_ego(points,ego_pose)
+        if not tail:
+            return finish(False, 'Native forward path suffix is unavailable or ambiguous')
+        prefix=[tail[0]];distance=0.
+        for value in tail[1:]:
+            a=pose_tuple(prefix[-1]['pose']);b=pose_tuple(value['pose'])
+            distance+=math.dist(a[:2],b[:2]);prefix.append(value)
+            if distance >= stopping_distance:
+                return finish(safe_path(prefix,[shoulder],limits,margin,obstacles,max_gap),
+                              'Native pre-arrival stop-prefix containment and clearance check')
+        return finish(False, 'Native path does not cover the required stopping distance')
+    except (ValueError, KeyError, TypeError, ShapelyError):
+        return finish(False, 'Native pre-arrival stopping validator rejected invalid geometry/data')
+
+
+def target_pose(candidate, shoulder):
+    target = candidate['target']
+    center = shoulder.get('center3d', [])
+    if len(center) < 2 or any(len(p)!=3 or not all(math.isfinite(v) for v in p) for p in center):
+        raise ValueError('native shoulder elevation unavailable')
+    station = project(shoulder['center'],target['x'],target['y'])['station']
+    z = center[-1][2]
+    for a,b in zip(center,center[1:]):
+        length = math.dist(a[:2],b[:2])
+        if length > 0 and station <= length:
+            z=a[2]+(b[2]-a[2])*station/length;break
+        station-=length
+    yaw=target['yaw']
+    return dict(position=dict(x=target['x'],y=target['y'],z=z),
+                orientation=dict(x=0.,y=0.,z=math.sin(yaw/2),w=math.cos(yaw/2)))
+
+
+def safe_path(points, polygons, limits, margin, obstacles, max_gap=1., *, diagnostics=None):
+    """Check footprints and conservative linear-position/yaw-interpolated sweeps.
+
+    Request-scoped planner authorization is required separately for execution.
+    This check cannot authorize a region or replace Autoware safety.
+    """
+    evidence = dict(point_count=_observed_count(points), polygon_count=_observed_count(polygons), margin_m=margin,
+                    max_gap_m=max_gap, max_yaw_step_rad=.25,
+                    obstacle_region_count=_observed_count(obstacles))
+    def fail(reason):
+        record(diagnostics, 'swept_body', 'REJECT', reason, evidence,
+               source='native_safety.safe_path', scope='runtime')
+        return False
+    record(diagnostics, 'swept_body', 'BLOCKED', 'Complete native swept path has not been validated',
+           evidence, source='native_safety.safe_path', scope='runtime')
+    record(diagnostics, 'obstacle_clearance', 'BLOCKED', 'Complete native path clearance has not been validated',
+           evidence, source='native_safety.safe_path', scope='runtime')
+    if len(points)<2 or not polygons or obstacles is None:
+        if obstacles is None:
+            record(diagnostics, 'obstacle_clearance', 'WAIT', 'Fresh occupancy is unavailable', evidence,
+                   source='native_safety.safe_path', scope='runtime')
+            record(diagnostics, 'swept_body', 'BLOCKED', 'Fresh occupancy is required before path validation',
+                   evidence, source='native_safety.safe_path', scope='runtime')
+            return False
+        return fail('Native path needs at least two points and a map corridor')
+    try:
+        shapes=[Polygon(p) for p in polygons]
+        if any(not p.is_valid or p.area<=0 for p in shapes):return fail('Invalid native corridor polygon')
+        corridor=unary_union(shapes)
+        obstacles=[Point(x,y).buffer(radius) for x,y,radius in obstacles]
+        previous=None
+        radius=math.hypot(max(limits['front'],limits['length']-limits['rear'])+margin,limits['width']/2+margin)
+        for value in points:
+            pose=value['pose'];velocity=value['longitudinal_velocity_mps']
+            if not math.isfinite(velocity) or velocity<0:return fail('Invalid or reverse native path velocity')
+            for key in ('lateral_velocity_mps','acceleration_mps2','heading_rate_rps',
+                        'front_wheel_angle_rad','rear_wheel_angle_rad'):
+                if key in value and not math.isfinite(value[key]):return fail('Nonfinite native path field: '+key)
+            x,y,_,yaw=pose_tuple(pose);body=footprint(pose,limits,margin)
+            sweep=body
+            if previous:
+                px,py,pyaw,pbody=previous;angle=abs(math.remainder(yaw-pyaw,2*math.pi))
+                gap=math.hypot(x-px,y-py)
+                evidence.update(observed_gap_m=gap, observed_yaw_step_rad=angle)
+                if gap>max_gap or angle>.25:return fail('Native path gap or yaw step exceeds the existing bound')
+                # Convex swept hull plus the maximum angular sagitta bounds corner
+                # arcs for this segment's linear translation and shortest rotation.
+                sweep=unary_union([pbody,body]).convex_hull
+                # Stable sagitta avoids cancellation for near-identical headings.
+                # GEOS can collapse a polygon to EMPTY when buffering by less
+                # than a coordinate ULP. Round the *outward* allowance up; never
+                # shrink the footprint or relax containment to hide this failure.
+                allowance=2*radius*math.sin(angle/4)**2
+                if angle>0:
+                    magnitude=max(1.,*(abs(v) for v in sweep.bounds))
+                    sweep=sweep.buffer(max(allowance,1e-8,16*math.ulp(magnitude)))
+                if sweep.is_empty or not sweep.is_valid:return fail('Swept hull is empty or invalid')
+            if not corridor.covers(sweep):return fail('Swept vehicle body leaves the native map corridor')
+            if any(sweep.intersects(o) for o in obstacles):
+                record(diagnostics, 'obstacle_clearance', 'REJECT', 'Predicted occupancy intersects the swept body',
+                       evidence, source='native_safety.safe_path', scope='runtime')
+                record(diagnostics, 'swept_body', 'BLOCKED',
+                       'Occupancy rejection stopped validation of the remaining swept path', evidence,
+                       source='native_safety.safe_path', scope='runtime')
+                return False
+            previous=(x,y,yaw,body)
+        record(diagnostics, 'swept_body', 'OK', 'All evaluated swept hulls remain inside the native corridor',
+               evidence, source='native_safety.safe_path', scope='runtime')
+        record(diagnostics, 'obstacle_clearance', 'OK', 'All evaluated swept hulls clear supplied predicted occupancy',
+               evidence, source='native_safety.safe_path', scope='runtime')
+        return True
+    except (ValueError, KeyError, TypeError, ShapelyError):return fail('Native path validator rejected invalid geometry/data')

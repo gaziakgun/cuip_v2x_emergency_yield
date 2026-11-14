@@ -1,0 +1,70 @@
+/**:
+  ros__parameters:
+    use_sim_time: true
+    srm_topic: /v2x/srm
+    station_id: 19
+    # One radius for both entry (<=) and release (>). No lane/direction/speed filter.
+    yield_trigger_distance_m: 150.0
+    srm_timeout_s: 1.0
+    control_update_rate_hz: 10.0
+    preferred_shoulder_side: right
+    yield_confirmation_s: 0.5
+    # Fresh samples must stay outside the same radius for this duration.
+    passed_confirmation_s: 2.0
+    stopped_confirmation_s: 1.0
+    input_timeout_s: 1.0
+    ego_topic: /localization/kinematic_state
+    route_topic: /planning/mission_planning/route
+    trajectory_topic: /planning/scenario_planning/trajectory
+    stop_service: /control/vehicle_cmd_gate/set_stop
+    request_source: cuip_v2x_emergency_yield
+    projection_mode: carla_gnss
+    execute_actions: false
+    # Native routing is a separately gated extension. These defaults issue NO
+    # new routing or stop/resume commands, even if native screening is enabled.
+    native_pull_over:
+      enabled: false
+      dry_run: true
+      route_actions_enabled: false
+      behavior_path_topic: /planning/scenario_planning/lane_driving/behavior_planning/path_with_lane_id
+      planner_ready_topic: /planning/scenario_planning/lane_driving/behavior_planning/behavior_path_planner/output/is_reroute_available
+      modified_goal_topic: /planning/scenario_planning/modified_goal
+      maximum_path_gap_m: 1.0
+      confirmation_s: 0.5
+      passed_confirmation_s: 2.0
+      stopped_confirmation_s: 1.0
+      yield_radius_m: 150.0
+      critical_distance_m: 100.0
+      planning_timeout_s: 5.0
+      maneuver_timeout_s: 60.0
+      stopped_speed_mps: 0.15
+      goal_tolerance_m: 0.5
+      goal_vertical_tolerance_m: 0.1
+      heading_tolerance_rad: 0.3
+      localization_jump_m: 2.0
+      # Test-gated early hold: stop fully inside the shoulder before native
+      # Mission Planner ARRIVED bounds, preserving SET for exact mission return.
+      prearrival_reserve_m: 3.0
+      stop_deceleration_mps2: 1.0
+      stop_response_time_s: 1.0
+    # Optional read-only shoulder decision milestone. No route/control writer is
+    # enabled until native entry, stop and mission-rejoin acceptance are verified.
+    pull_over:
+      enabled: false
+      preferred_shoulder_side: right
+      detection_distance_m: 150.0
+      search_distance_m: 4000.0
+      minimum_ambulance_distance_m: 100.0
+      ambulance_confirmation_sec: 0.5
+      fallback_to_in_lane_stop: true
+      publish_candidates: true
+      map_timeout_s: 3.0
+      objects_topic: /perception/object_recognition/objects
+      safety_margin_s: 5.0
+      boundary_margin_m: 0.3
+      sample_interval_m: 2.0
+      heading_tolerance_rad: 0.6
+      # These are read, never modified. Select files matching the actual vehicle
+      # and deployed planner. Their values remain screening estimates only.
+      vehicle_info_file: /home/gazi/cuip_aai_ws/install/pacifica_vehicle_description/share/pacifica_vehicle_description/config/vehicle_info.param.yaml
+      planner_parameters_file: /home/gazi/cuip_aai_ws/install/autoware_launch/share/autoware_launch/config/planning/scenario_planning/lane_driving/behavior_planning/behavior_path_planner/goal_planner/goal_planner.param.yaml

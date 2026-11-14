@@ -1,0 +1,36 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>cuip_v2x_emergency_yield</name>
+  <version>0.1.0</version>
+  <description>SRM emergency vehicle tracking and Autoware per-source controlled-stop coordination.</description>
+  <maintainer email="gazi@example.com">CUIP</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>std_msgs</depend>
+  <depend>autoware_map_msgs</depend>
+  <depend>autoware_lanelet2_extension</depend>
+  <depend>lanelet2_core</depend>
+  <depend>lanelet2_routing</depend>
+  <depend>lanelet2_traffic_rules</depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
+  <exec_depend>cuip_carla_ambulance_interfaces</exec_depend>
+  <exec_depend>cuip_carla_ambulance</exec_depend>
+  <exec_depend>cuip_fake_v2x</exec_depend>
+  <exec_depend>rosidl_runtime_py</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend>
+  <exec_depend>autoware_perception_msgs</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>autoware_planning_msgs</exec_depend>
+  <exec_depend>autoware_adapi_v1_msgs</exec_depend>
+  <exec_depend>tier4_control_msgs</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

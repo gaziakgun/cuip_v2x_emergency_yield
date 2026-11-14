@@ -1,0 +1,44 @@
+/**:
+  ros__parameters:
+    use_sim_time: true
+    srm_topic: /v2x/srm
+    station_id: 19
+    # One radius for both entry (<=) and release (>). No lane/direction/speed filter.
+    yield_trigger_distance_m: 150.0
+    srm_timeout_s: 1.0
+    control_update_rate_hz: 10.0
+    preferred_shoulder_side: right
+    yield_confirmation_s: 0.5
+    # Fresh samples must stay outside the same radius for this duration.
+    passed_confirmation_s: 2.0
+    stopped_confirmation_s: 1.0
+    input_timeout_s: 1.0
+    ego_topic: /localization/kinematic_state
+    route_topic: /planning/mission_planning/route
+    trajectory_topic: /planning/scenario_planning/trajectory
+    stop_service: /control/vehicle_cmd_gate/set_stop
+    request_source: cuip_v2x_emergency_yield
+    carla_host: 127.0.0.1
+    carla_port: 2950
+    execute_actions: true
+    # Optional read-only shoulder decision milestone. No route/control writer is
+    # enabled until native entry, stop and mission-rejoin acceptance are verified.
+    pull_over:
+      enabled: false
+      preferred_shoulder_side: right
+      detection_distance_m: 150.0
+      search_distance_m: 4000.0
+      minimum_ambulance_distance_m: 100.0
+      ambulance_confirmation_sec: 0.5
+      fallback_to_in_lane_stop: true
+      publish_candidates: true
+      map_timeout_s: 3.0
+      objects_topic: /perception/object_recognition/objects
+      safety_margin_s: 5.0
+      boundary_margin_m: 0.3
+      sample_interval_m: 2.0
+      heading_tolerance_rad: 0.6
+      # These are read, never modified. Select files matching the actual vehicle
+      # and deployed planner. Their values remain screening estimates only.
+      vehicle_info_file: /home/gazi/cuip_aai_ws/install/pacifica_vehicle_description/share/pacifica_vehicle_description/config/vehicle_info.param.yaml
+      planner_parameters_file: /home/gazi/cuip_aai_ws/install/autoware_launch/share/autoware_launch/config/planning/scenario_planning/lane_driving/behavior_planning/behavior_path_planner/goal_planner/goal_planner.param.yaml

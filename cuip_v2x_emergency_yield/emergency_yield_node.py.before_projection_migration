@@ -1,0 +1,478 @@
+"""V2X coordinator: Autoware retains all control and trajectory generation."""
+import copy
+import hashlib
+import json
+import math
+import time
+
+import rclpy
+from rclpy.clock import Clock, ClockType
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+from rosidl_runtime_py.convert import message_to_ordereddict
+from nav_msgs.msg import Odometry
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
+from visualization_msgs.msg import Marker, MarkerArray
+from geometry_msgs.msg import Point
+from autoware_perception_msgs.msg import PredictedObjects
+from autoware_map_msgs.msg import MapProjectorInfo
+from autoware_planning_msgs.msg import LaneletRoute, Trajectory
+from autoware_adapi_v1_msgs.msg import OperationModeState, RouteState
+from tier4_control_msgs.msg import IsStopped
+
+from .srm_subscriber import parse_srm
+from .emergency_tracker import EmergencyTracker
+from .projection import CarlaProjection
+from .yield_decision import Config, Observation
+from .autoware_adapter import AutowareAdapter
+from .shoulder_search import SearchConfig, ShoulderSearch, load_limits, relative_motion, PLANNING_BLOCKER
+from .shoulder_policy import ShoulderYieldDecision
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+class EmergencyYieldNode(Node):
+    def __init__(self):
+        super().__init__('emergency_yield')
+        defaults = dict(Config().__dict__, srm_topic='/v2x/srm', station_id=19,
+                        srm_timeout_s=1., control_update_rate_hz=10., preferred_shoulder_side='right',
+                        ego_topic='/localization/kinematic_state',
+                        route_topic='/planning/mission_planning/route',
+                        trajectory_topic='/planning/scenario_planning/trajectory',
+                        stop_service='/control/vehicle_cmd_gate/set_stop',
+                        request_source='cuip_v2x_emergency_yield', carla_host='127.0.0.1',
+                        carla_port=2950, input_timeout_s=1., execute_actions=True)
+        defaults.update({'pull_over.enabled': False, 'pull_over.detection_distance_m': 150.,
+                         'pull_over.preferred_shoulder_side': 'right',
+                         'pull_over.ambulance_confirmation_sec': .5,
+                         'pull_over.fallback_to_in_lane_stop': True,
+                         'pull_over.publish_candidates': True,
+                         'pull_over.vehicle_info_file': '', 'pull_over.planner_parameters_file': '',
+                         'pull_over.objects_topic': '/perception/object_recognition/objects',
+                         'pull_over.map_timeout_s': 3.})
+        defaults.update({'pull_over.'+k: v for k,v in SearchConfig().__dict__.items()})
+        self.p = {key: self.declare_parameter(key, value).value for key, value in defaults.items()}
+        for key in ('srm_timeout_s', 'control_update_rate_hz', 'input_timeout_s'):
+            if not math.isfinite(self.p[key]) or self.p[key] <= 0:
+                raise ValueError(key + ' must be finite and positive')
+        if type(self.p['station_id']) is not int or not 0 <= self.p['station_id'] <= 4294967295:
+            raise ValueError('invalid station_id')
+        if self.p['preferred_shoulder_side'] != 'right':
+            raise ValueError('only right-side policy is supported; shoulder execution is unavailable')
+        self.search_config = SearchConfig(**{key: self.p['pull_over.'+key]
+                                            for key in SearchConfig.__dataclass_fields__})
+        if self.p['pull_over.preferred_shoulder_side'] != 'right':
+            raise ValueError('only native right-side shoulder screening is supported')
+        for key in ('pull_over.detection_distance_m', 'pull_over.ambulance_confirmation_sec', 'pull_over.map_timeout_s'):
+            if not math.isfinite(self.p[key]) or self.p[key] <= 0:
+                raise ValueError(key+' must be finite and positive')
+        policy_config = {key: self.p[key] for key in Config.__dataclass_fields__}
+        if self.p['pull_over.enabled']:
+            policy_config.update(yield_trigger_distance_m=self.p['pull_over.detection_distance_m'],
+                                 yield_confirmation_s=self.p['pull_over.ambulance_confirmation_sec'])
+        self.policy = ShoulderYieldDecision(Config(**policy_config), self.p['pull_over.enabled'],
+            self.search_config.minimum_ambulance_distance_m, self.p['pull_over.fallback_to_in_lane_stop'])
+        self.shoulder_search = None
+        self.shoulder_map_id = None
+        self.map_receipt = -math.inf
+        self.objects = None
+        self.objects_receipt = -math.inf
+        self.shoulder_limits = None
+        self.shoulder_error = ''
+        self.shoulder_result = {}
+        self.motion = {}
+        if self.p['pull_over.enabled']:
+            try:
+                self.shoulder_limits = load_limits(self.p['pull_over.vehicle_info_file'],
+                                                  self.p['pull_over.planner_parameters_file'])
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                self.shoulder_error = 'vehicle/planner limits unavailable: '+str(exc)
+        self.tracker = EmergencyTracker(timeout=self.p['srm_timeout_s'])
+        self.adapter = AutowareAdapter(self, self.p['stop_service'], self.p['request_source'])
+        self.projection = self.info = self.route = self.mode = self.route_state = None
+        self.ego = self.trajectory = None
+        self.ego_receipt = self.trajectory_receipt = self.srm_receipt = -math.inf
+        self.map_id = self.route_id = self.saved_route_id = self.saved_map_id = None
+        self.saved_route = None
+        self.context_changed = False
+        self.last_ros_time = None
+        self.last_srm = None
+        self.parse_error = self.projection_error = ''
+        self.last_log = None
+        self.track_estimate = None
+        self.last_generation = 0
+        self.actions_inhibited = False
+        self.reset_service = self.create_service(
+            Trigger, '/v2x/emergency_yield/prepare_reset', self.prepare_reset)
+        self.subs = []
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+        sensor = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        def sub(cls, topic, callback, qos=latched):
+            self.subs.append(self.create_subscription(cls, topic, callback, qos))
+        sub(String, self.p['srm_topic'], self.on_srm, sensor)
+        sub(Odometry, self.p['ego_topic'], self.on_ego, sensor)
+        sub(Trajectory, self.p['trajectory_topic'], self.on_trajectory, sensor)
+        sub(LaneletRoute, self.p['route_topic'], self.on_route)
+        sub(MapProjectorInfo, '/map/map_projector_info', self.on_info)
+        sub(OperationModeState, '/api/operation_mode/state', self.on_mode)
+        sub(RouteState, '/api/routing/state', lambda m: setattr(self, 'route_state', m))
+        sub(IsStopped, '/control/vehicle_cmd_gate/is_stopped', self.on_stop)
+        if self.p['pull_over.enabled']:
+            from std_msgs.msg import Empty
+            sub(String, '/v2x/emergency_yield/active_map', self.on_active_map)
+            sub(Empty, '/v2x/emergency_yield/map_heartbeat',
+                lambda msg: setattr(self, 'map_receipt', time.monotonic()), 10)
+            sub(PredictedObjects, self.p['pull_over.objects_topic'], self.on_objects, sensor)
+        self.candidate_pub = self.create_publisher(MarkerArray, '/v2x/emergency_yield/shoulder_candidates', latched)
+        self.status_pub = self.create_publisher(String, '/v2x/emergency_yield/status', latched)
+        self.steady = Clock(clock_type=ClockType.STEADY_TIME)
+        self.timer = self.create_timer(1/self.p['control_update_rate_hz'], self.tick, clock=self.steady)
+        # Read-only CARLA access once at startup; no tick, actor lookup or control.
+        try:
+            import carla
+            client = carla.Client(self.p['carla_host'], self.p['carla_port'])
+            client.set_timeout(3.)
+            self.projection = CarlaProjection(client.get_world().get_map(), carla.Location)
+        except Exception as exc:
+            self.projection_error = 'CARLA projection unavailable: ' + str(exc)
+        self.get_logger().info(
+            f'Distance-only SRM policy; stop inside {self.policy.c.yield_trigger_distance_m:g} m, '
+            'release outside the same radius; per-source moderate stop')
+
+    def on_active_map(self, msg):
+        try:
+            snapshot = json.loads(msg.data)
+            search = ShoulderSearch(snapshot, self.search_config)
+            ident = fingerprint(snapshot)
+            if self.policy.active and self.shoulder_map_id != ident:
+                self.context_changed = True
+            self.shoulder_map_id = ident
+            self.shoulder_search = search
+            self.map_receipt = time.monotonic()
+        except (ValueError, KeyError, TypeError) as exc:
+            self.shoulder_search = None
+            self.shoulder_error = 'active shoulder map unavailable: '+str(exc)
+            if self.policy.active:
+                self.context_changed = True
+
+    def on_objects(self, msg):
+        self.objects, self.objects_receipt = msg, time.monotonic()
+
+    def obstacle_regions(self, now):
+        if not self.fresh(self.objects, self.objects_receipt, now):
+            return None
+        regions = []
+        for obj in self.objects.objects:
+            shape = obj.shape
+            if shape.type == shape.POLYGON:
+                radius = max((math.hypot(p.x,p.y) for p in shape.footprint.points), default=0.)
+            else:
+                radius = math.hypot(shape.dimensions.x,shape.dimensions.y)/2
+            poses = [obj.kinematics.initial_pose_with_covariance.pose]
+            for path in obj.kinematics.predicted_paths:
+                poses.extend(path.path)
+            if not math.isfinite(radius) or radius <= 0 or any(
+                    not math.isfinite(v) for p in poses for v in (p.position.x,p.position.y)):
+                return None
+            # Bounding disk encloses the complete predicted sweep, including between
+            # samples and all orientations; conservative rejection of the whole region.
+            x = sum(p.position.x for p in poses)/len(poses)
+            y = sum(p.position.y for p in poses)/len(poses)
+            radius += max(math.hypot(p.position.x-x,p.position.y-y) for p in poses)
+            regions.append((x,y,radius+self.search_config.boundary_margin_m))
+        return regions
+
+    def evaluate_shoulders(self, now, observation):
+        self.motion = {}
+        if not self.p['pull_over.enabled']:
+            self.shoulder_result = dict(reason='pull_over_disabled', candidates=[], selected=None)
+            return
+        reason = ''
+        if self.shoulder_search is None or time.monotonic()-self.map_receipt > self.p['pull_over.map_timeout_s']:
+            reason = 'active_map_or_observer_heartbeat_unavailable'
+        elif not observation.valid or not observation.route_ready:
+            reason = 'fresh_ambulance_localization_and_route_required'
+        elif not self.shoulder_limits:
+            reason = self.shoulder_error
+        if reason:
+            self.shoulder_result = dict(reason=reason, candidates=[], selected=None)
+        else:
+            p = self.ego.pose.pose.position
+            q = self.ego.pose.pose.orientation
+            norm = q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w
+            if not math.isfinite(norm) or abs(norm-1.) > .01:
+                self.shoulder_result = dict(reason='invalid_ego_orientation', candidates=[], selected=None)
+            else:
+                yaw = math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z))
+                self.motion = relative_motion(self.shoulder_search, self.tracker.estimate(now),p,yaw,
+                                              self.ego.twist.twist.linear.x, observation.distance)
+                ids = [s.preferred_primitive.id for s in self.route.segments]
+                goal = self.route.goal_pose.position
+                self.shoulder_result = self.shoulder_search.evaluate(ids,
+                    (p.x,p.y,yaw,observation.ego_speed), (goal.x,goal.y), self.motion,
+                    self.shoulder_limits, self.obstacle_regions(now))
+        self.policy.search_reason = self.shoulder_result['reason']
+        if self.p['pull_over.publish_candidates']:
+            self.publish_candidates()
+
+    def publish_candidates(self):
+        markers = MarkerArray()
+        clear = Marker(); clear.action = Marker.DELETEALL
+        markers.markers.append(clear)
+        for index, row in enumerate(self.shoulder_result.get('candidates', [])):
+            lane = self.shoulder_search.shoulders.get(row['lanelet_id']) if self.shoulder_search else None
+            if lane is None:
+                continue
+            marker = Marker(); marker.header.frame_id = 'map'
+            marker.header.stamp = self.get_clock().now().to_msg()
+            marker.ns = 'shoulder_screening'; marker.id = index*2
+            marker.type = Marker.LINE_STRIP; marker.action = Marker.ADD
+            marker.pose.orientation.w = 1.; marker.scale.x = .15
+            marker.color.a = .9
+            marker.color.r = 0. if row['accepted'] else 1.
+            marker.color.g = 1. if row['accepted'] else .2
+            marker.lifetime.sec = 2
+            z = self.ego.pose.pose.position.z if self.ego else 0.
+            marker.points = [Point(x=float(x),y=float(y),z=z+.2)
+                             for x,y in lane['polygon']+lane['polygon'][:1]]
+            markers.markers.append(marker)
+            if row['target']:
+                target = copy.deepcopy(marker); target.id += 1
+                target.type = Marker.TEXT_VIEW_FACING; target.points = []
+                target.pose.position = Point(x=row['target']['x'],y=row['target']['y'],z=z+2.)
+                target.scale.z = .8
+                target.text = f"{row['lanelet_id']}: {row['route_distance_m']:.1f} m; screening only"
+                if row.get('native_lane_type') == 'parking':
+                    target.text += '; simulation parking refuge'
+                if row == self.shoulder_result.get('selected'):
+                    target.text += '; selected'
+                markers.markers.append(target)
+        self.candidate_pub.publish(markers)
+
+    def prepare_reset(self, request, response):
+        # Explicit operator recovery latches inhibition before checking pending RPC.
+        self.actions_inhibited = True
+        response.success = self.adapter.future is None
+        response.message = ('actions inhibited; no pending stop RPC; own source may now be released'
+                            if response.success else
+                            'actions inhibited; await pending stop RPC and retry prepare_reset')
+        return response
+
+    def on_info(self, msg):
+        try:
+            if self.projection is None:
+                raise ValueError(self.projection_error)
+            self.projection.verify_autoware_info(msg)
+            ident = fingerprint(message_to_ordereddict(msg))
+            if self.policy.active and self.saved_map_id != ident:
+                self.context_changed = True
+            self.map_id = ident
+            self.info = msg
+            self.projection_error = ''
+        except ValueError as exc:
+            self.info = None
+            self.projection_error = str(exc)
+            if self.policy.active:
+                self.context_changed = True
+
+    def on_srm(self, msg):
+        try:
+            srm = parse_srm(msg.data, self.p['station_id'])
+            if self.projection is None or self.info is None:
+                return
+            x, y = self.projection.forward(srm.lat, srm.lon)
+            self.tracker.update(self.get_clock().now().nanoseconds/1e9, x, y)
+            self.srm_receipt = time.monotonic()
+            self.last_srm = srm
+            self.parse_error = ''
+        except ValueError as exc:
+            self.parse_error = str(exc)
+
+    def on_ego(self, msg):
+        self.ego, self.ego_receipt = msg, time.monotonic()
+
+    def on_trajectory(self, msg):
+        self.trajectory, self.trajectory_receipt = msg, time.monotonic()
+
+    def on_route(self, msg):
+        data = message_to_ordereddict(msg)
+        data.pop('header', None)
+        ident = fingerprint(data)
+        if self.policy.active and self.saved_route_id != ident:
+            self.context_changed = True
+        self.route, self.route_id = msg, ident
+
+    def on_mode(self, msg):
+        self.mode = msg
+        if self.policy.active and not self.autonomous():
+            self.context_changed = True
+
+    def on_stop(self, msg):
+        self.adapter.observe(msg)
+        if self.adapter.own_hold and not self.policy.active and self.adapter.command_state is not False:
+            self.policy.adopt_hold()
+            # After a coordinator restart, route ownership context is unknown.
+            self.context_changed = True
+
+    def autonomous(self):
+        return (self.mode is not None and self.mode.mode == OperationModeState.AUTONOMOUS
+                and self.mode.is_autoware_control_enabled and not self.mode.is_in_transition)
+
+    def fresh(self, msg, receipt, now):
+        if msg is None or time.monotonic()-receipt > self.p['input_timeout_s']:
+            return False
+        stamp = msg.header.stamp.sec+msg.header.stamp.nanosec/1e9
+        return msg.header.frame_id == 'map' and -.05 <= now-stamp <= self.p['input_timeout_s']
+
+    def observe(self, now):
+        self.track_estimate = None
+        o = Observation(autonomous=self.autonomous(), context_changed=self.context_changed,
+                        hold_observed=self.adapter.own_hold,
+                        stop_accepted=self.adapter.command_state is True,
+                        released=self.adapter.command_state is False and not self.adapter.own_hold)
+        if not self.fresh(self.ego, self.ego_receipt, now):
+            o.reason = 'localization stale/invalid frame'
+            return o
+        try:
+            p = self.ego.pose.pose.position
+            v = self.ego.twist.twist.linear
+            if not all(math.isfinite(x) for x in (p.x, p.y, v.x, v.y)):
+                raise ValueError('nonfinite ego state')
+            if self.ego.child_frame_id != 'base_link':
+                raise ValueError('ego twist frame is not base_link')
+            o.ego_speed = math.hypot(v.x, v.y)
+            o.route_ready = bool(self.route is not None and self.route.header.frame_id == 'map'
+                                 and self.route.segments and self.route_state is not None
+                                 and self.route_state.state == RouteState.SET)
+            trajectory_ok = self.fresh(self.trajectory, self.trajectory_receipt, now)
+            if trajectory_ok:
+                points = self.trajectory.points
+                trajectory_ok = bool(points) and any(
+                    math.hypot(pt.pose.position.x-p.x, pt.pose.position.y-p.y) < 3.
+                    and math.isfinite(pt.longitudinal_velocity_mps)
+                    and pt.longitudinal_velocity_mps > .2 for pt in points)
+            o.resume_ready = bool(o.route_ready and o.autonomous and trajectory_ok
+                                  and not self.adapter.other_sources
+                                  and self.adapter.client.service_is_ready()
+                                  and self.info is not None
+                                  and self.count_publishers(self.p['route_topic']) > 0
+                                  and self.count_publishers('/api/operation_mode/state') > 0
+                                  and self.count_publishers('/api/routing/state') > 0)
+            if self.info is None:
+                raise ValueError(self.projection_error or 'map projection metadata unavailable')
+            track = self.tracker.estimate(now)
+            if time.monotonic()-self.srm_receipt > self.p['srm_timeout_s'] or track is None:
+                raise ValueError('SRM timeout/unknown ambulance position')
+            o.distance = math.hypot(track.x-p.x, track.y-p.y)
+            self.track_estimate = dict(speed_mps=track.speed, vx_mps=track.vx, vy_mps=track.vy, reliable=track.reliable)
+            if self.last_generation != track.generation:
+                # A new acquisition cannot inherit clearance time from an old track.
+                self.policy.trigger_since = None
+                self.policy.pass_since = None
+                self.last_generation = track.generation
+            o.valid = True
+            o.sample_time = track.time
+            o.reason = 'fresh ambulance and ego positions; distance-only policy'
+        except ValueError as exc:
+            o.reason = str(exc)
+        return o
+
+    def tick(self):
+        now = self.get_clock().now().nanoseconds/1e9
+        if self.last_ros_time is not None and (now < self.last_ros_time or now-self.last_ros_time > 2.):
+            self.tracker.reset('ROS clock discontinuity')
+            if self.policy.active:
+                self.context_changed = True
+        self.last_ros_time = now
+        observation = self.observe(now)
+        was_active = self.policy.active
+        action = self.policy.step(now, observation)
+        if not was_active and self.policy.active:
+            self.saved_route = copy.deepcopy(self.route)
+            self.saved_route_id, self.saved_map_id = self.route_id, self.map_id
+        if self.p['execute_actions'] and not self.actions_inhibited:
+            if self.count_publishers('/v2x/emergency_yield/status') > 1:
+                self.adapter.error = 'multiple coordinators detected; actions inhibited'
+            elif action in ('request_stop', 'release_stop'):
+                self.adapter.request(action == 'request_stop')
+        # Optional diagnostics must never delay or prevent the existing stop writer.
+        try:
+            self.evaluate_shoulders(now, observation)
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            self.shoulder_result = dict(reason='shoulder_screening_invalid_input: '+str(exc),
+                                        candidates=[], selected=None)
+            self.policy.search_reason = self.shoulder_result['reason']
+            if self.p['pull_over.enabled'] and self.p['pull_over.publish_candidates']:
+                self.publish_candidates()
+        status = dict(state=self.policy.state, station_id=self.p['station_id'],
+                      decision_policy='distance_only',
+                      yield_radius_m=self.policy.c.yield_trigger_distance_m,
+                      inside_yield_radius=(observation.distance <= self.policy.c.yield_trigger_distance_m)
+                          if observation.valid else None,
+                      autonomous=observation.autonomous, route_ready=observation.route_ready,
+                      resume_ready=observation.resume_ready,
+                      distance_m=observation.distance if math.isfinite(observation.distance) else None,
+                      longitudinal_m=None, relative_position='not_evaluated',
+                      closing_speed_mps=None, tta_s=None,
+                      selected_action=action, shoulder_available=False,
+                      shoulder_reason='no verified right-shoulder yield-and-return interface',
+                      mapped_shoulder_count=None,
+                      maneuver_accepted=self.adapter.command_state is True,
+                      own_stop_observed=self.adapter.own_hold,
+                      ambulance_has_passed=self.policy.passed,
+                      radius_clearance_confirmed=self.policy.passed,
+                      normal_driving_resumed=self.policy.resumed,
+                      execute_actions=self.p['execute_actions'],
+                      actions_inhibited=self.actions_inhibited,
+                      stop_service_response=self.adapter.last_response,
+                      stop_service_request=self.adapter.last_request,
+                      original_route_id=self.saved_route_id, current_route_id=self.route_id,
+                      context_changed=self.context_changed or self.policy.context_changed,
+                      reason=self.policy.reason, error=self.adapter.error or self.projection_error,
+                      last_rejected_srm=self.parse_error,
+                      tracker=dict(self.tracker.diagnostics(), estimate=self.track_estimate),
+                      road_match={},
+                      srm_age_s=time.monotonic()-self.srm_receipt if math.isfinite(self.srm_receipt) else None,
+                      intersection=self.last_srm.intersection if self.last_srm else None,
+                      srm_requests=self.last_srm.requests if self.last_srm else None)
+        status.update(pull_over_enabled=self.p['pull_over.enabled'],
+                      selected_yield_behavior=('observation_only' if not self.p['execute_actions'] else
+                          'none' if self.p['pull_over.enabled'] and not self.p['pull_over.fallback_to_in_lane_stop']
+                          and not self.policy.active else 'in_lane_stop'),
+                      shoulder_candidate_count=len(self.shoulder_result.get('candidates', [])),
+                      selected_shoulder_candidate=self.shoulder_result.get('selected'),
+                      shoulder_search=self.shoulder_result, relative_motion=self.motion,
+                      planning_available=False, planning_result='not_requested',
+                      planning_blocker=PLANNING_BLOCKER,
+                      fallback_reason=self.policy.fallback_reason)
+        if self.p['pull_over.enabled']:
+            status.update(shoulder_reason=self.shoulder_result.get('reason', ''),
+                          mapped_shoulder_count=self.shoulder_search.geometry.shoulder_count
+                              if self.shoulder_search else None,
+                          longitudinal_m=self.motion.get('longitudinal_m'),
+                          closing_speed_mps=self.motion.get('closing_speed_mps'),
+                          tta_s=self.motion.get('conflict_time_s'),
+                          decision_policy='distance_with_optional_shoulder_screening')
+        self.status_pub.publish(String(data=json.dumps(status, allow_nan=False)))
+        log = (status['state'], status['reason'], status['error'])
+        if log != self.last_log:
+            self.get_logger().info(status['state'] + ': ' + status['reason'] + ('; '+status['error'] if status['error'] else ''))
+            self.last_log = log
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = EmergencyYieldNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # Never release a yield merely because this process exits.
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
