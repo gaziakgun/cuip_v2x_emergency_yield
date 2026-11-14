@@ -51,37 +51,20 @@ def isolated_domain():
         context.shutdown()
 
 
-@pytest.mark.parametrize('projection_mode', ['carla_gnss', 'autoware_map'])
 @pytest.mark.parametrize('enable_shoulder', [False, True])
-def test_stationary_side_road_radius_entry_timeout_exit_release_and_route_guard(monkeypatch, enable_shoulder, projection_mode):
-    # The CARLA comparison uses only an offline Map. The real-map branch has no CARLA dependency.
-    if projection_mode == 'carla_gnss':
-        carla = pytest.importorskip('carla')
-    xml = '''<?xml version="1.0"?><OpenDRIVE><header revMajor="1" revMinor="4">
-    <geoReference>+proj=tmerc +lat_0=35 +lon_0=-85 +k=1 +datum=WGS84 +units=m</geoReference>
-    </header><road name="fixture" length="400" id="1" junction="-1">
-    <planView><geometry s="0" x="0" y="0" hdg="0" length="400"><line/></geometry></planView>
-    <lanes><laneSection s="0"><center><lane id="0" type="none" level="false"/></center>
-    <right><lane id="-1" type="driving" level="false"><width sOffset="0" a="3.5" b="0" c="0" d="0"/></lane></right>
-    </laneSection></lanes></road></OpenDRIVE>'''
-    if projection_mode == 'carla_gnss':
-        cmap = carla.Map('ros_fixture', xml)
-        def coordinates(x, y):
-            geo = cmap.transform_to_geolocation(carla.Location(x=x, y=y))
-            return geo.latitude, geo.longitude
-    else:
-        from cuip_v2x_emergency_yield.map_info_projection import MapInfoProjection
-        from pyproj.enums import TransformDirection
-        src = NS(map_origin=NS(latitude=35., longitude=-85.), scale_factor=1.,
-                 projector_type='TransverseMercator', vertical_datum='WGS84')
-        projection = MapInfoProjection(src, 'autoware_map')
-        def coordinates(x, y):
-            lon, lat = projection.transformer.transform(x, y, direction=TransformDirection.INVERSE)
-            return lat, lon
-    rclpy.init(args=['--ros-args', '-p', 'use_sim_time:=false',
+def test_stationary_side_road_radius_entry_timeout_exit_release_and_route_guard(monkeypatch, enable_shoulder):
+    from cuip_v2x_emergency_yield.map_info_projection import MapInfoProjection
+    from pyproj.enums import TransformDirection
+    src = NS(map_origin=NS(latitude=35., longitude=-85.), scale_factor=1.,
+             projector_type='TransverseMercator', vertical_datum='WGS84')
+    projection = MapInfoProjection(src)
+    def coordinates(x, y):
+        lon, lat = projection.transformer.transform(x, y, direction=TransformDirection.INVERSE)
+        return lat, lon
+    # Execution is off by default; this fixture owns a private fake stop server.
+    rclpy.init(args=['--ros-args', '-p', 'use_sim_time:=false', '-p', 'execute_actions:=true',
                     '-p', 'yield_confirmation_s:=0.1', '-p', 'passed_confirmation_s:=0.25',
                     '-p', 'stopped_confirmation_s:=0.1',
-                    '-p', 'projection_mode:='+projection_mode,
                     '-p', 'pull_over.ambulance_confirmation_sec:=0.1',
                     '-p', 'pull_over.enabled:='+str(enable_shoulder).lower()])
     coordinator = EmergencyYieldNode()
@@ -251,9 +234,17 @@ def test_optional_shoulder_screening_monitoring_only_never_calls_services(monkey
     from autoware_perception_msgs.msg import PredictedObjects
     from std_msgs.msg import Empty
     from test_shoulder_search import snapshot
+    from ament_index_python.packages import get_package_share_directory
     config=Path(__file__).resolve().parents[1]/'config/emergency_yield.yaml'
+    # The config no longer carries machine paths; resolve the limits as the launch file does.
+    vehicle=Path(get_package_share_directory('sample_vehicle_description'))/'config/vehicle_info.param.yaml'
+    planner=Path(get_package_share_directory('autoware_launch'))/(
+        'config/planning/scenario_planning/lane_driving/behavior_planning/'
+        'behavior_path_planner/goal_planner/goal_planner.param.yaml')
     rclpy.init(args=['--ros-args','--params-file',str(config),'-p','use_sim_time:=false',
         '-p','pull_over.enabled:=true','-p','execute_actions:=false',
+        '-p','pull_over.vehicle_info_file:='+str(vehicle),
+        '-p','pull_over.planner_parameters_file:='+str(planner),
         '-p','pull_over.detection_distance_m:=500.0','-p','yield_confirmation_s:=0.1',
         '-p','pull_over.ambulance_confirmation_sec:=0.1'])
     coordinator=EmergencyYieldNode()
@@ -342,8 +333,7 @@ def test_simulated_ros_clock_pause_and_jump_keep_active_stop_held():
     """Synthetic /clock only, execute_actions=false; no stop server or RPC."""
     from rosgraph_msgs.msg import Clock
     from builtin_interfaces.msg import Time
-    rclpy.init(args=['--ros-args', '-p', 'use_sim_time:=true', '-p', 'execute_actions:=false',
-                    '-p', 'projection_mode:=autoware_map'])
+    rclpy.init(args=['--ros-args', '-p', 'use_sim_time:=true', '-p', 'execute_actions:=false'])
     coordinator = EmergencyYieldNode()
     fixture = rclpy.create_node('yield_clock_fixture', use_global_arguments=False)
     executor = SingleThreadedExecutor()

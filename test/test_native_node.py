@@ -70,7 +70,7 @@ def feed(node,boundary,now,*,ego_x=100.,ambulance_x=None,ambulance_y=0.):
     ego.child_frame_id='base_link';ego.pose.pose.position.x=ego_x;ego.pose.pose.orientation.w=1.
     node.on_ego(ego)
     from std_msgs.msg import String
-    # At the projector origin in either supported projection mode.
+    # At the projector origin.
     payload=dict(intersection='fixture',vehicle_type='emergency',lat=35.,lon=-85.,
         request_type='preemptionRequest',srm={'value':['SignalRequestMessage',{
         'requestor':{'id':['stationID',19]},'requests':[{'request':{'inBoundLane':['lane',159],'signalGroup':2}}]}]})
@@ -78,16 +78,15 @@ def feed(node,boundary,now,*,ego_x=100.,ambulance_x=None,ambulance_y=0.):
     node.tick()
 
 
-@pytest.mark.parametrize('mode',['carla_gnss','autoware_map'])
 @pytest.mark.parametrize('execute,dry_run',[(True,True),(False,False),(False,True)])
-def test_real_node_dry_run_or_execute_false_never_commands_and_never_imports_carla(boundary,monkeypatch,mode,execute,dry_run):
+def test_real_node_dry_run_or_execute_false_never_commands_and_never_imports_carla(boundary,monkeypatch,execute,dry_run):
     original=builtins.__import__
     def guarded(name,*a,**kw):
         if name=='carla':raise AssertionError('production coordinator must be CARLA independent')
         return original(name,*a,**kw)
     monkeypatch.setattr(builtins,'__import__',guarded)
     boundary.overrides.update({'native_pull_over.enabled':True,'native_pull_over.dry_run':dry_run,
-        'native_pull_over.route_actions_enabled':True,'execute_actions':execute,'projection_mode':mode})
+        'native_pull_over.route_actions_enabled':True,'execute_actions':execute})
     node=EmergencyYieldNode()
     for t in (1.,1.6,1.7):feed(node,boundary,t)
     assert node.native.policy.state=='FALLBACK_STOP'

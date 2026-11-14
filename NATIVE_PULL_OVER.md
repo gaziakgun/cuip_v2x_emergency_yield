@@ -15,7 +15,7 @@ Phase 1.1's explicit operator resume confirmation remains required. See
 [Phase 2A results and scope](validation/phase2a_20261110/REPORT.md).
 
 The optional native coordinator preserves the current per-source controlled-stop
-fallback and both `carla_gnss` / `autoware_map` projection modes. It imports no CARLA
+fallback and the Autoware map projection. It imports no CARLA
 module and uses no CARLA RPC, RViz rough-goal topic, steering, brake, engage or
 operation-mode service. Default operation is unchanged.
 
@@ -152,7 +152,7 @@ Existing controlled-stop DDS tests retain their private loopback domain and fake
 stop server; they do not contact the running simulation.
 
 Production build and tests are isolated under `/tmp/cuip_native_pull_over.2aSDNs`:
-`CUIP_INSTALL_SIM_TOOLS=OFF`, `AMENT_CMAKE_SYMLINK_INSTALL=OFF`, `BUILD_TESTING=ON`.
+`AMENT_CMAKE_SYMLINK_INSTALL=OFF`, `BUILD_TESTING=ON`.
 The ordinary workspace install, live CARLA, live Autoware and maps are untouched.
 Reproduction from the package workspace (use a fresh temporary build root):
 
@@ -163,7 +163,7 @@ native_check_root="$(mktemp -d /tmp/cuip_native_check.XXXXXX)"
 CCACHE_DISABLE=1 colcon --log-base "$native_check_root/log" build \
   --base-paths src/cuip_v2x_emergency_yield --packages-select cuip_v2x_emergency_yield \
   --build-base "$native_check_root/build" --install-base "$native_check_root/install" \
-  --cmake-args -DCUIP_INSTALL_SIM_TOOLS=OFF -DAMENT_CMAKE_SYMLINK_INSTALL=OFF -DBUILD_TESTING=ON
+  --cmake-args -DAMENT_CMAKE_SYMLINK_INSTALL=OFF -DBUILD_TESTING=ON
 source "$native_check_root/install/setup.bash"
 ROS_LOG_DIR="$native_check_root/ros_logs" colcon --log-base "$native_check_root/log" test \
   --base-paths src/cuip_v2x_emergency_yield --packages-select cuip_v2x_emergency_yield \

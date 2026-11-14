@@ -1,6 +1,6 @@
 /**:
   ros__parameters:
-    use_sim_time: true
+    use_sim_time: false
     srm_topic: /v2x/srm
     station_id: 19
     # One radius for both entry (<=) and release (>). No lane/direction/speed filter.
@@ -18,7 +18,6 @@
     trajectory_topic: /planning/scenario_planning/trajectory
     stop_service: /control/vehicle_cmd_gate/set_stop
     request_source: cuip_v2x_emergency_yield
-    projection_mode: carla_gnss
     execute_actions: false
     # Native routing is a separately gated extension. These defaults issue NO
     # new routing or stop/resume commands, even if native screening is enabled.
@@ -64,7 +63,8 @@
       boundary_margin_m: 0.3
       sample_interval_m: 2.0
       heading_tolerance_rad: 0.6
-      # These are read, never modified. Select files matching the actual vehicle
-      # and deployed planner. Their values remain screening estimates only.
-      vehicle_info_file: /home/gazi/cuip_aai_ws/install/pacifica_vehicle_description/share/pacifica_vehicle_description/config/vehicle_info.param.yaml
-      planner_parameters_file: /home/gazi/cuip_aai_ws/install/autoware_launch/share/autoware_launch/config/planning/scenario_planning/lane_driving/behavior_planning/behavior_path_planner/goal_planner/goal_planner.param.yaml
+      # Read, never modified. Leave empty to let the launch file resolve them
+      # from the installed vehicle description (vehicle_model:=...) and
+      # autoware_launch. Screening stays disabled if either is unavailable.
+      vehicle_info_file: ''
+      planner_parameters_file: ''

@@ -486,7 +486,7 @@ class NativeBridge:
             candidate_assessments=self.candidate_assessments if not f.route_attempted else [],
             planner_feasibility=self.planner_feasibility(),
             runtime_context=dict(map_id=self.node.shoulder_map_id,projection_id=self.node.map_id,
-                projection_mode=self.node.p['projection_mode'],
+                projection_mode='autoware_map',
                 vehicle_limits_id=digest(self.node.shoulder_limits) if self.node.shoulder_limits else None,
                 safety_policy_id=self.safety_policy_id),
             route_result=o.state if o else 'not_requested',intent=self.router.last_intent,

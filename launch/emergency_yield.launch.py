@@ -1,4 +1,4 @@
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
@@ -6,6 +6,36 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 import os
 import yaml
+
+
+PLANNER_PARAMETERS = ('config/planning/scenario_planning/lane_driving/behavior_planning/'
+                      'behavior_path_planner/goal_planner/goal_planner.param.yaml')
+
+
+def limit_files(context):
+    """Resolve the read-only vehicle/planner files from installed packages.
+
+    Explicit arguments win. An unresolved file is left unset, so screening
+    reports 'vehicle/planner limits unavailable' and stays disabled.
+    """
+    def share(package, relative):
+        try:
+            path = os.path.join(get_package_share_directory(package), relative)
+        except PackageNotFoundError:
+            return ''
+        return path if os.path.isfile(path) else ''
+    vehicle = LaunchConfiguration('vehicle_info_file').perform(context)
+    model = LaunchConfiguration('vehicle_model').perform(context)
+    if not vehicle and model:
+        vehicle = share(model + '_description', 'config/vehicle_info.param.yaml')
+    planner = (LaunchConfiguration('planner_parameters_file').perform(context)
+               or share('autoware_launch', PLANNER_PARAMETERS))
+    result = {}
+    if vehicle:
+        result['pull_over.vehicle_info_file'] = vehicle
+    if planner:
+        result['pull_over.planner_parameters_file'] = planner
+    return result
 
 
 def nodes(context):
@@ -37,7 +67,7 @@ def nodes(context):
                                   'execute_actions': ParameterValue(LaunchConfiguration('execute_actions'), value_type=bool),
                                   'pull_over.enabled': enabled,
                                   'native_pull_over.enabled': native,
-                                  'native_pull_over.dry_run': dry_run}]))
+                                  'native_pull_over.dry_run': dry_run, **limit_files(context)}]))
     return result
 
 
@@ -46,7 +76,13 @@ def generate_launch_description():
                           'config', 'emergency_yield.yaml')
     return LaunchDescription([
         DeclareLaunchArgument('params_file', default_value=config),
-        DeclareLaunchArgument('use_sim_time', default_value='true'),
+        DeclareLaunchArgument('use_sim_time', default_value='false'),
+        DeclareLaunchArgument('vehicle_model', default_value='',
+                             description='Autoware vehicle model; reads <vehicle_model>_description vehicle_info'),
+        DeclareLaunchArgument('vehicle_info_file', default_value='',
+                             description='Explicit vehicle_info.param.yaml; overrides vehicle_model'),
+        DeclareLaunchArgument('planner_parameters_file', default_value='',
+                             description='Explicit goal_planner.param.yaml; empty uses autoware_launch'),
         DeclareLaunchArgument('execute_actions', default_value='false'),
         DeclareLaunchArgument('pull_over_enabled', default_value='',
                              description='Override pull_over.enabled; empty uses params_file'),

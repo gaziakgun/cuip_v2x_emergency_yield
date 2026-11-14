@@ -1,44 +1,35 @@
-"""GPS latitude/longitude -> Autoware map XY without CARLA RPC."""
+"""WGS84 latitude/longitude -> Autoware map XY.
+
+Matches Autoware's TransverseMercatorProjector: WGS84 ellipsoid, central
+meridian at the map origin longitude, scaled northing minus origin northing.
+Other projector types and datums are rejected; no map conversion is performed.
+"""
 
 import math
 
+from pyproj import CRS, Transformer
+
 
 class MapInfoProjection:
-    MODES = ('carla_gnss', 'autoware_map')
+    MODE = 'autoware_map'
 
-    def __init__(self, info, mode='carla_gnss'):
-        if mode not in self.MODES:
-            raise ValueError('Unsupported projection mode: ' + str(mode))
-
-        self.mode = mode
+    def __init__(self, info):
+        self.mode = self.MODE
         self.lat0 = float(info.map_origin.latitude)
         self.lon0 = float(info.map_origin.longitude)
         self.scale = float(info.scale_factor)
         self.verify_autoware_info(info)
 
-        if mode == 'carla_gnss':
-            self.radius_scale = (
-                6378137.0 * math.cos(math.radians(self.lat0))
-            )
-            self.y0 = self._northing(self.lat0)
-        else:
-            from pyproj import CRS, Transformer
-
-            local_crs = CRS.from_proj4(
-                f'+proj=tmerc +lat_0={self.lat0:.15g} '
-                f'+lon_0={self.lon0:.15g} '
-                f'+k={self.scale:.12g} '
-                '+x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs'
-            )
-            self.transformer = Transformer.from_crs(
-                CRS.from_epsg(4326),
-                local_crs,
-                always_xy=True
-            )
-
-    def _northing(self, lat):
-        return self.radius_scale * math.log(
-            math.tan(math.radians(90.0 + lat) / 2)
+        local_crs = CRS.from_proj4(
+            f'+proj=tmerc +lat_0={self.lat0:.15g} '
+            f'+lon_0={self.lon0:.15g} '
+            f'+k={self.scale:.12g} '
+            '+x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs'
+        )
+        self.transformer = Transformer.from_crs(
+            CRS.from_epsg(4326),
+            local_crs,
+            always_xy=True
         )
 
     def verify_autoware_info(self, info):
@@ -66,9 +57,6 @@ class MapInfoProjection:
         if not valid:
             raise ValueError('Autoware map projection mismatch')
 
-        if self.mode == 'carla_gnss' and abs(self.scale - 1) > 1e-6:
-            raise ValueError('CARLA GNSS requires scale_factor=1')
-
     def forward(self, lat, lon):
         lat, lon = float(lat), float(lon)
 
@@ -80,11 +68,7 @@ class MapInfoProjection:
         ):
             raise ValueError('Invalid GNSS coordinates')
 
-        if self.mode == 'carla_gnss':
-            x = self.radius_scale * math.radians(lon - self.lon0)
-            y = self._northing(lat) - self.y0
-        else:
-            x, y = self.transformer.transform(lon, lat)
+        x, y = self.transformer.transform(lon, lat)
 
         if (
             not math.isfinite(x)

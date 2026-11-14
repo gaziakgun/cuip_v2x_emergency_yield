@@ -6,7 +6,6 @@ import pytest
 
 from cuip_v2x_emergency_yield.srm_subscriber import parse_srm
 from cuip_v2x_emergency_yield.emergency_tracker import EmergencyTracker
-from cuip_v2x_emergency_yield.projection import CarlaProjection
 from cuip_v2x_emergency_yield.road_geometry import RoadGeometry
 from cuip_v2x_emergency_yield.yield_decision import Config, Observation, YieldDecision
 
@@ -255,28 +254,6 @@ def test_clock_jump_and_route_change_latch_release_inhibit():
 def test_config_validation(key, value):
     with pytest.raises(ValueError):
         Config(**{key: value})
-
-
-def test_projection_matches_actual_carla_library_offline():
-    carla = pytest.importorskip('carla')
-    xml = '''<?xml version="1.0"?><OpenDRIVE><header revMajor="1" revMinor="4">
-    <geoReference>+proj=tmerc +lat_0=35 +lon_0=-85 +k=1 +datum=WGS84 +units=m</geoReference>
-    </header><road name="fixture" length="100" id="1" junction="-1">
-    <planView><geometry s="0" x="0" y="0" hdg="0" length="100"><line/></geometry></planView>
-    <lanes><laneSection s="0"><center><lane id="0" type="none" level="false"/></center>
-    <right><lane id="-1" type="driving" level="false"><width sOffset="0" a="3.5" b="0" c="0" d="0"/></lane></right>
-    </laneSection></lanes></road></OpenDRIVE>'''
-    cmap = carla.Map('projection_fixture', xml)
-    projection = CarlaProjection(cmap, carla.Location)
-    for x, y in ((1250., -800.), (-900., 600.), (0., 0.)):
-        geo = cmap.transform_to_geolocation(carla.Location(x=x, y=y))
-        assert projection.forward(geo.latitude, geo.longitude) == pytest.approx((x, -y), abs=.002)
-    info = NS(map_origin=NS(latitude=35., longitude=-85.), projector_type='TransverseMercator',
-              vertical_datum='WGS84', scale_factor=1.)
-    projection.verify_autoware_info(info)
-    info.map_origin.latitude = 36.
-    with pytest.raises(ValueError):
-        projection.verify_autoware_info(info)
 
 
 def test_duplicate_sim_clock_times_do_not_destroy_velocity_window():

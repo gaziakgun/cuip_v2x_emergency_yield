@@ -7,41 +7,30 @@ from cuip_v2x_emergency_yield.map_info_projection import (
 )
 
 
-def info(lat=35.0422327201, lon=-85.2983169612, scale=1.0):
+def info(lat=35.0422327201, lon=-85.2983169612, scale=1.0,
+         projector='TransverseMercator', datum='WGS84'):
     return NS(
-        projector_type='TransverseMercator',
-        vertical_datum='WGS84',
+        projector_type=projector,
+        vertical_datum=datum,
         map_origin=NS(latitude=lat, longitude=lon),
         scale_factor=scale,
     )
 
 
-def test_origin_is_zero_in_both_modes():
+def test_origin_is_zero():
     src = info()
-
-    for mode in MapInfoProjection.MODES:
-        projection = MapInfoProjection(src, mode)
-        assert projection.forward(
-            src.map_origin.latitude,
-            src.map_origin.longitude,
-        ) == pytest.approx((0, 0), abs=0.00001)
-
-        projection.verify_autoware_info(src)
-
-
-def test_carla_gnss_reference():
-    projection = MapInfoProjection(info(), 'carla_gnss')
+    projection = MapInfoProjection(src)
 
     assert projection.forward(
-        35.0452327201, -85.2933169612
-    ) == pytest.approx(
-        (455.7024983707, 333.9646042148),
-        abs=0.002,
-    )
+        src.map_origin.latitude,
+        src.map_origin.longitude,
+    ) == pytest.approx((0, 0), abs=0.00001)
+
+    projection.verify_autoware_info(src)
 
 
 def test_autoware_tm_reference():
-    projection = MapInfoProjection(info(), 'autoware_map')
+    projection = MapInfoProjection(info())
 
     assert projection.forward(
         35.0452327201, -85.2933169612
@@ -52,16 +41,17 @@ def test_autoware_tm_reference():
 
 
 def test_invalid_inputs_rejected():
-    with pytest.raises(ValueError):
-        MapInfoProjection(info(), 'invalid_mode')
+    with pytest.raises(TypeError):
+        MapInfoProjection(info(), 'carla_gnss')
 
-    projection = MapInfoProjection(info(), 'carla_gnss')
+    projection = MapInfoProjection(info())
 
     with pytest.raises(ValueError):
         projection.verify_autoware_info(info(lat=36))
 
-    with pytest.raises(ValueError):
-        MapInfoProjection(info(scale=0.9996), 'carla_gnss')
+    for kwargs in ({'projector': 'MGRS'}, {'datum': 'EGM2008'}):
+        with pytest.raises(ValueError):
+            MapInfoProjection(info(**kwargs))
 
     with pytest.raises(ValueError):
         projection.forward(float('nan'), -85)
@@ -82,7 +72,7 @@ def test_autoware_tm_matches_installed_projector_and_wire_scale():
         src.map_origin.latitude, src.map_origin.longitude = lat0, lon0
         src = deserialize_message(serialize_message(src), MapProjectorInfo)
         actual = binding.TransverseMercatorProjector(Origin(lat0, lon0))
-        projection = MapInfoProjection(src, 'autoware_map')
+        projection = MapInfoProjection(src)
         for dlat, dlon in [(0., 0.), (.003, .005), (-.1, -.1), (.2, .2)]:
             lat, lon = lat0+dlat, lon0+dlon
             point = actual.forward(GPSPoint(lat, lon, 0.))

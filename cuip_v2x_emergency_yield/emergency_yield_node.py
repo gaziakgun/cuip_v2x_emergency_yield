@@ -49,7 +49,7 @@ class EmergencyYieldNode(Node):
                         route_topic='/planning/mission_planning/route',
                         trajectory_topic='/planning/scenario_planning/trajectory',
                         stop_service='/control/vehicle_cmd_gate/set_stop',
-                        request_source='cuip_v2x_emergency_yield', projection_mode='carla_gnss',
+                        request_source='cuip_v2x_emergency_yield',
                         input_timeout_s=1., execute_actions=False)
         defaults.update({'pull_over.enabled': False, 'pull_over.detection_distance_m': 150.,
                          'pull_over.preferred_shoulder_side': 'right',
@@ -67,8 +67,6 @@ class EmergencyYieldNode(Node):
                 raise ValueError(key + ' must be finite and positive')
         if type(self.p['station_id']) is not int or not 0 <= self.p['station_id'] <= 4294967295:
             raise ValueError('invalid station_id')
-        if self.p['projection_mode'] not in MapInfoProjection.MODES:
-            raise ValueError('invalid projection_mode')
         if self.p['preferred_shoulder_side'] != 'right':
             raise ValueError('only right-side policy is supported; shoulder execution is unavailable')
         self.search_config = SearchConfig(**{key: self.p['pull_over.'+key]
@@ -283,7 +281,7 @@ class EmergencyYieldNode(Node):
                 target.scale.z = .8
                 target.text = f"{row['lanelet_id']}: {row['route_distance_m']:.1f} m; screening only"
                 if row.get('native_lane_type') == 'parking':
-                    target.text += '; simulation parking refuge'
+                    target.text += '; parking refuge'
                 if row == self.shoulder_result.get('selected'):
                     target.text += '; selected'
                 markers.markers.append(target)
@@ -389,9 +387,7 @@ class EmergencyYieldNode(Node):
             return
         try:
             if self.projection is None:
-                self.projection = MapInfoProjection(
-                    msg, self.p['projection_mode']
-                )
+                self.projection = MapInfoProjection(msg)
             else:
                 self.projection.verify_autoware_info(msg)
             ident = fingerprint(message_to_ordereddict(msg))

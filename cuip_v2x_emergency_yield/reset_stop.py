@@ -1,4 +1,4 @@
-"""Explicit own-source STOP recovery independent of CARLA availability."""
+"""Explicit own-source STOP recovery; needs only the Autoware stop interface."""
 import argparse
 import json
 import time

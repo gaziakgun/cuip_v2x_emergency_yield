@@ -1,5 +1,36 @@
 # Emergency vehicle yielding coordinator
 
+## Vehicle deployment
+
+This package is the vehicle runtime. It has no CARLA or simulator dependency:
+nothing it installs imports or references a simulator, and
+`test/test_no_simulation_dependency.py` enforces that. The CARLA runner, the
+simulation tools and all recorded simulation evidence live in the separate
+`cuip_v2x_emergency_yield_sim` package, which must not be installed on a vehicle.
+
+```bash
+colcon build --packages-select cuip_v2x_emergency_yield
+ros2 launch cuip_v2x_emergency_yield emergency_yield.launch.py vehicle_model:=<vehicle_model>
+```
+
+Defaults are for a real vehicle and are non-actuating:
+
+- `use_sim_time:=false`, `execute_actions:=false`, native pull-over disabled and
+  in dry-run. Nothing is commanded until these are changed deliberately.
+- SRM latitude/longitude are treated as true WGS84 and projected with the same
+  Transverse Mercator definition as Autoware's map projector. Only
+  `TransverseMercator` / `WGS84` maps are accepted; anything else is rejected.
+- Vehicle dimensions come from `<vehicle_model>_description` and the Goal Planner
+  limits from the installed `autoware_launch`. Pass `vehicle_info_file:=` or
+  `planner_parameters_file:=` to override. If either is missing, shoulder
+  screening reports `vehicle/planner limits unavailable` and stays disabled.
+- The node subscribes to `/v2x/srm` (`std_msgs/msg/String`, JSON) and tracks the
+  configured `station_id`. See `srm_subscriber.py` for the accepted schema.
+
+The sections below were written during simulation development. They remain as
+the design record; paths to `validation/`, `scripts/run_integration.sh` and
+`scripts/inspect_shoulder_runtime` now refer to `cuip_v2x_emergency_yield_sim`.
+
 The default-disabled native pull-over lifecycle, typed Autoware routing adapter,
 dry-run guarantees and current ARRIVED/clearance blockers are documented in
 [NATIVE_PULL_OVER.md](NATIVE_PULL_OVER.md). Native integration is implemented but
@@ -162,7 +193,7 @@ ros2 topic echo /v2x/emergency_yield/status
 ```
 
 All thresholds and topic overrides are in `config/emergency_yield.yaml`.
-`use_sim_time:=true` is the default. The coordinator uses a steady-clock timer,
+`use_sim_time:=false` is the default; pass `use_sim_time:=true` in simulation. The coordinator uses a steady-clock timer,
 so a paused simulation cannot hide transport timeouts. Use the same ROS domain,
 RMW implementation and clock as Autoware. Do not run legacy V2X action coordinators
 simultaneously. Existing non-V2X stop requesters retain their own authority.
