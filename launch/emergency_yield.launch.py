@@ -50,12 +50,15 @@ def nodes(context):
     native_config=params.get('native_pull_over', {})
     native=LaunchConfiguration('native_pull_over_enabled').perform(context)
     dry_run=LaunchConfiguration('native_pull_over_dry_run').perform(context)
-    if native not in ('','true','false') or dry_run not in ('','true','false'):
+    route_actions=LaunchConfiguration('native_pull_over_route_actions').perform(context)
+    if native not in ('','true','false') or dry_run not in ('','true','false') or route_actions not in ('','true','false'):
         raise ValueError('native pull-over overrides must be true or false')
     native = native=='true' if native else native_config.get('enabled',params.get('native_pull_over.enabled',False))
     dry_run = dry_run=='true' if dry_run else native_config.get('dry_run',params.get('native_pull_over.dry_run',True))
+    route_actions = (route_actions=='true' if route_actions else
+                     native_config.get('route_actions_enabled',params.get('native_pull_over.route_actions_enabled',False)))
     observer = LaunchConfiguration('start_map_observer').perform(context)
-    if any(type(v) is not bool for v in (enabled,native,dry_run)) or observer not in ('true', 'false'):
+    if any(type(v) is not bool for v in (enabled,native,dry_run,route_actions)) or observer not in ('true', 'false'):
         raise ValueError('enabled and start_map_observer must be booleans')
     result = []
     if enabled or native or observer == 'true':
@@ -67,7 +70,8 @@ def nodes(context):
                                   'execute_actions': ParameterValue(LaunchConfiguration('execute_actions'), value_type=bool),
                                   'pull_over.enabled': enabled,
                                   'native_pull_over.enabled': native,
-                                  'native_pull_over.dry_run': dry_run, **limit_files(context)}]))
+                                  'native_pull_over.dry_run': dry_run,
+                                  'native_pull_over.route_actions_enabled': route_actions, **limit_files(context)}]))
     return result
 
 
@@ -88,6 +92,8 @@ def generate_launch_description():
                              description='Override pull_over.enabled; empty uses params_file'),
         DeclareLaunchArgument('native_pull_over_enabled', default_value='',
                              description='Native lifecycle; empty respects default-disabled YAML'),
+        DeclareLaunchArgument('native_pull_over_route_actions', default_value='',
+                             description='Native routing requests; empty respects default-false YAML'),
         DeclareLaunchArgument('native_pull_over_dry_run', default_value='',
                              description='No routing/stop/resume effects; empty respects default-true YAML'),
         DeclareLaunchArgument('start_map_observer', default_value='false',

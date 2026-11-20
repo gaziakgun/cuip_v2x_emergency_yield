@@ -1,5 +1,33 @@
 # Native Autoware integration — disabled, dry-run first
 
+**Update 2026-11-15 (supersedes statements below that request scope is
+unimplemented).** `NativeBridge.request_scope_verified()` is now computed from
+runtime evidence each cycle, with no configuration override:
+
+- *Before a request* it requires an encounter under evaluation, the same SRM
+  track generation, fresh inputs, autonomous mode, route state SET with a valid
+  original route identity, clean stop ownership, no unsettled routing
+  transaction, a preflight-ready refuge candidate, a valid runtime context,
+  planner and reroute availability and a single coordinator. Since 2026-11-16 an
+  established approach side is **not** required: a confirmed SRM inside the
+  detection radius is enough (distance-only admission). The approach side is
+  still recorded when one is known.
+- *After a request* it requires the recorded binding (session, request key, track
+  generation, original mission, selected refuge, map, projection and vehicle
+  limits) to still match, the request to be pending or accepted, autonomous mode
+  and unchanged stop ownership.
+- Each failing item is published in `native_pull_over.request_scope.reasons`.
+
+Autoware's Goal Planner is still not told which refuge was selected. A refinement
+outside the selected refuge is rejected afterwards by the route, goal, path and
+trajectory checks, which lead to a protective stop. Passage is recognised for
+same-direction and head-on encounters and is bound to the approach side recorded
+with the request. Planner paths up to 2.5 m spacing are resampled for validation
+only. Refuge plans must end at the route's refuge goal; return plans must rejoin
+the remaining original route in its direction. Native execution on a vehicle
+clock is refused at startup while the capabilities in `deployment.py` are
+unverified; see [DEPLOYMENT.md](DEPLOYMENT.md).
+
 **Phase 2A:** Shoulder screening now returns a deterministic candidate pool along
 all remaining preferred route sections within the configured horizon. Crossing
 permission, complete route connectivity, actual footprint and the unchanged
@@ -63,6 +91,132 @@ states in `native_pull_over.py`, not aliases for service success.
 
 - Confirmation uses distinct fresh tracker sample times. Repeated samples cannot
   accumulate confirmation or directional clearance. Missing SRMs never prove pass.
+- While PULLING_OVER, a path/trajectory verification loss shorter than
+  `planner_feedback_grace_s` (0.5 s) is tolerated without advancing the maneuver
+  (Goal Planner published an unverifiable plan for a single cycle on 2026-11-16);
+  a longer loss still falls back. Critical distance, ownership and context checks
+  run every cycle. `native_pull_over.plan_checks` in the status reports which
+  path/trajectory sub-check decided each cycle (diagnostics only).
+- `native_pull_over.resume_progress` in the status (2026-11-18, diagnostics
+  only) reports `arrived`, `auto_resume`, `inlane_resume`, the current
+  `restore_step` (RESTORING_MISSION) or `engage_step` (ENGAGING) and
+  `return_anchor_id`. The RViz requirements panel displays it.
+- `native_pull_over.last_failure` (2026-11-18, diagnostics only) is the
+  evidence of the tick that entered ERROR or FALLBACK_STOP: the previous state,
+  the reason, the input freshness reason, the node's context-change causes
+  (`context_change_reasons`: map/projection/route/mode change, ROS clock jump),
+  stale inputs, request-scope reasons, plan checks and the observed input
+  flags. `failure_history` keeps the last five. The record does not change
+  any decision.
+- Operator recovery (2026-11-18): `/v2x/emergency_yield/clear_failure`
+  (`std_srvs/Trigger`, called by the RViz panel button) starts the RECOVERING
+  state from ERROR or FALLBACK_STOP. It is refused unless execution is live (not
+  dry-run, single coordinator), localization is fresh, the ego is at standstill,
+  an AUTONOMOUS ego is held by the own stop, no ambulance is inside the yield
+  radius, no stop/routing call is pending or unknown, no other stop source is
+  active and the original mission is known (captured for the encounter, or the
+  current route when no maneuver changed it). Steps: clear the current route
+  and set the remaining original mission from the ego's original-route
+  lanelet (or the road beside the refuge) when the route was changed; release
+  only the own hold (while AUTONOMOUS only once the node's trajectory check
+  passes); engage AUTONOMOUS when not autonomous; then NORMAL. Each step
+  re-checks the ambulance distance, localization and stop/routing outcomes and
+  times out after `planning_timeout_s`; any failure goes to ERROR. Accepting
+  the request also clears the node's sticky context-change flag of the failed
+  encounter.
+- Arrival (2026-11-16): Goal Planner's lateral shift ends just before its goal,
+  so a pre-arrival stop is often impossible and Autoware reaches ARRIVED and STOP
+  mode with the ego in the refuge. An ego with its full footprint in the refuge
+  within `arrival_reach_m` (1.5 m) of the owned refuge goal has arrived: no forward
+  plan is required there, the own hold is taken and WAITING_FOR_AMBULANCE accepts
+  ARRIVED and STOP mode. After confirmed passage the node releases only its own
+  hold (the ego cannot move: ARRIVED and not AUTONOMOUS, re-checked every tick)
+  and completes. The operator restores the original mission and engages; the node
+  never clears the route or re-engages.
+  While parked after arrival (route ARRIVED), relative motion for passage is
+  measured along the original route saved at the request, with the ego taken at
+  its station on the adjoining road lanelet (the parked ego lies outside every
+  road lanelet). Passage still needs the ambulance on that route corridor beyond
+  the clearance radius; one that leaves the original route before that cannot
+  prove passage and operator recovery is required.
+- The approach until Goal Planner outputs the refuge path is bounded by
+  progress (2026-11-16): it falls back if the arc to the refuge goal has not
+  shrunk by `approach_min_progress_m` (1 m) within `approach_stall_timeout_s`
+  (20 s), with an overall `approach_timeout_s` (180 s). A goal moved forward by
+  Goal Planner restarts the progress baseline. The pull-over itself keeps the
+  60 s `maneuver_timeout_s`.
+  Progress is timed on the SRM sample (ROS) clock since 2026-11-18; the
+  overall bound stays wall-clock.
+- Approach speed (2026-11-16): at 5.4 m/s Goal Planner walked the goal forward
+  and finally chose a lateral candidate half in the lane. While an issued
+  pull-over request is pending/accepted and the policy is REQUESTING_PULL_OVER or
+  PULLING_OVER, the node publishes Goal Planner's `pull_over_velocity` on
+  `/planning/scenario_planning/max_velocity_candidates` (sender
+  `cuip_v2x_emergency_yield`; Autoware's external velocity limit selector takes
+  the minimum, as the MRM comfortable stop does) and clears it in every other
+  state. Never in dry-run or with actions inhibited. A stale limit of this sender
+  is cleared at start; exit does not clear it (like the hold).
+  `approach_velocity_limit_enabled` disables it. This is an internal Autoware
+  interface, not ADAPI.
+- While parked in the refuge (WAITING_FOR_AMBULANCE and the automatic resume
+  states), passage is geometry-free (2026-11-16: the ambulance left the mapped
+  route corridor before route-relative passage could be shown): the fresh SRM
+  track is beyond `yield_radius_m` in a straight line and the range opens faster
+  than `parked_passage_min_opening_mps` (0.5 m/s), for `passed_confirmation_s`.
+  A stationary ambulance never passes. `passage.method: parked_range_rate`.
+- Automatic resume (`auto_resume_after_pass`; true in `emergency_yield.yaml`,
+  false in `vehicle_native_pull_over.yaml`): after an arrival and confirmed
+  passage, RESTORING_MISSION clears the ARRIVED refuge route
+  (`/api/routing/clear_route`) and sets the remaining original mission
+  (`/api/routing/set_route`, verified like a return route); ENGAGING releases
+  only the own hold (STOP mode: the ego cannot move), waits for a verified return
+  path/trajectory and `is_autonomous_mode_available`, calls
+  `/api/operation_mode/change_to_autonomous`, and completes when departure on the
+  original route is observed. A rejected/unknown call, a timeout, an ambulance
+  back inside the radius, a lost standstill or a changed route is an ERROR that
+  re-takes the hold for the operator. This removes the operator from re-engagement.
+- Occupancy (2026-11-17): the SRM ambulance's own predicted path along the ego
+  lane rejected the approach. Exactly one predicted object within
+  `pull_over.ambulance_object_match_m` (10 m) of the fresh SRM track is excluded
+  from the occupancy regions (`exclude_ambulance_from_occupancy`); none if two
+  or more match or the track is unreliable. Safety against the ambulance itself
+  is the SRM critical distance. The status publishes `occupancy_objects`
+  (position, speed, region, distance to the SRM ambulance, excluded flag) and an
+  occupancy rejection names its `intersecting_regions`.
+  Since 2026-11-18 each object is a band of overlapping disks (bounding radius
+  plus margin, at most half a radius apart, inflated 4 %) along its current
+  position and every predicted path, instead of one disk enclosing all of them;
+  `occupancy_objects[].region` reports disk count, extent and `index_range`.
+- Critical distance (2026-11-18): an ambulance inside `critical_distance_m`
+  (50 m) still aborts the evaluation and the approach (REQUESTING_PULL_OVER), but
+  no longer an ongoing PULLING_OVER: the ego is entering the refuge on a verified
+  plan and completing the stop there is safer than stopping across the lane edge
+  (it aborted 2.5 m before the refuge goal). Every other PULLING_OVER check
+  (path/trajectory, ownership, context, timeout) still applies each cycle.
+- No re-trigger (2026-11-18): after COMPLETED, the ambulance of the completed
+  encounter (same SRM acquisition, `track_generation`) inside the radius starts a
+  new yield only while the range closes faster than `retrigger_min_closing_mps`
+  (0.5 m/s). The passed ambulance had stopped ~145 m ahead and re-triggered an
+  in-lane stop. Unknown motion or a new acquisition yields again.
+- Automatic resume after an in-lane fallback (2026-11-18, `auto_resume_after_pass`):
+  * Before any route request (legacy in-lane policy): the own hold is released
+    without operator confirmation once the ambulance is confirmed outside the
+    release radius and every release check holds (unchanged route, AUTONOMOUS,
+    trajectory).
+  * After a route attempt (FALLBACK_STOP on the temporary refuge route): once the
+    ambulance is outside the yield radius for `passed_confirmation_s` (distance
+    only, like the legacy policy) with the ego stopped under the own hold,
+    RESTORING_MISSION changes the route back to the remaining original mission
+    from the ego's current original-route lanelet (`return_anchor_id`), verified
+    like a return route; ENGAGING then waits for a verified plan before releasing
+    (still AUTONOMOUS, the release is the departure) or engages if not
+    AUTONOMOUS, and completes on observed movement. An ambulance back inside the
+    radius, a refusal or a timeout is an ERROR that re-takes the hold.
+- Return needs passage evidence: the ambulance moving away beyond the clearance
+  radius. If an approach side was known at the request, the passage must be on
+  the matching side; if the request was made without one (distance-only
+  admission), moving away on either side counts. A stationary or untracked
+  ambulance never proves passage; operator recovery is required.
 - Candidate selection uses the existing forward route/map search, not fixed lanelet
   IDs. A shared native boundary with explicit `lane_change=yes` is required for
   native execution. Observer metadata adds actual shoulder centerline elevation,
@@ -76,7 +230,10 @@ states in `native_pull_over.py`, not aliases for service success.
   mission after a restart. Snapshots are held in memory; there is no automatic
   restoration after process loss. Existing hold ownership stays conservative.
 - The current ego footprint and current native behavior/trajectory must be safe
-  before requesting a new route. After the request, a different published route,
+  before requesting a new route. The current plan is validated from the ego up to the
+  screened refuge distance plus `current_plan_check_extra_m` (30 m): Autoware's
+  lane path to a far mission goal can end with a short backtracking kink at that
+  goal (2.70 rad yaw step seen live on 2026-11-16) that the ego never reaches. After the request, a different published route,
   a safe modified goal, fresh behavior path and fresh trajectory must be observed.
   Service success or an old route republished with a new timestamp is insufficient.
 - Behavior/trajectory footprints and swept hulls must remain in the original route
@@ -117,10 +274,58 @@ All fields are under `native_pull_over` in `config/emergency_yield.yaml`:
 - `planner_ready_topic`: native Behavior Path Planner `.../output/is_reroute_available`.
 - `maximum_path_gap_m: 1.0` (larger gaps cannot be enabled).
 - Confirmation 0.5 s, directional pass confirmation 2 s, standstill confirmation 1 s.
-- Detection radius 150 m, critical distance 100 m, planning timeout 5 s,
+- Detection radius 150 m, critical distance 50 m (decision and maneuver), planning
+  timeout 5 s from Goal Planner handoff (see the approach phase below),
   execution timeout 60 s, stopped threshold 0.15 m/s.
 - Modified-goal tolerances: 0.5 m horizontal, 0.1 m vertical, 0.3 rad heading.
 - Localization jump guard 2 m above displacement supported by observed motion.
+
+### Approach phase until Goal Planner outputs the refuge path
+
+A refuge is selected at least the 100 m preparation length ahead, so after the
+temporary route is accepted the ego first follows a lane path. Goal Planner
+activates within its request length, may refine the goal, and publishes the
+refuge path only as a candidate (`/planning/path_candidate/goal_planner`) while
+its decision is NOT_DECIDED; its output stays a lane stop path ("too far goal")
+until the ego is within `decide_path_distance` of the pull-over start
+(`decision_state.cpp`, `goal_planner_module.cpp`). During that whole phase:
+
+- The lane path must stay on the original road (never the refuge lanelet), pass
+  the same footprint, obstacle and gap checks as the refuge path, reach within
+  `approach_goal_reach_m` (6 m) of the route goal, and the trajectory must pass
+  its checks too. Missing evidence for longer than `planner_feedback_grace_s`
+  ends in the fallback stop.
+- Within `approach_minimum_goal_arc_m` (10 m) of the goal along a lane path,
+  without the refuge path, the ego can no longer shift in: fallback stop.
+- The whole approach is bounded by `maneuver_timeout_s`. If the lane path stops
+  leading to the goal, the 5 s planning timeout runs again.
+- All other checks (critical distance, autonomy, route ownership, context) run
+  every cycle as before.
+- `goal_planner_request_offset_m`, `goal_planner_deceleration_mps2` and
+  `goal_planner_jerk_mps3` give an informational request-length estimate in the
+  status only; it underestimates while the ego accelerates, so no decision uses it.
+- When Goal Planner activates it may move the refuge goal and Mission Planner
+  republishes the temporary route with the same UUID (1.93 m and 19.4 m forward
+  seen live). A goal more than `goal_tolerance_m` from the requested one is
+  accepted only with an observed modified-goal event for that UUID, stamped
+  after the request, equal to the route goal up to floating-point rounding, with
+  the full footprint inside the selected refuge, within Goal Planner's search
+  window along the requested heading (`modified_goal_max_forward_m` 40 m,
+  `modified_goal_max_backward_m` 20 m), and only if the ambulance timing holds
+  for the refined goal (screening model; distance = last arc measured along the
+  plan plus the shift from that cycle's goal along the requested heading). A goal
+  at most `modified_goal_untimed_extra_m` (7.5 m, half the 5 s margin at 3 m/s)
+  further forward than the last timing-proven goal (initially the screened
+  request) needs no new proof; such small shifts do not move that base, so they
+  cannot accumulate. Goal Planner keeps adjusting the goal by a few metres
+  (-77.6 <-> -79.4) and walks it forward as the ego approaches (19.4 -> 29.3 m
+  seen live). If the relative motion is unreliable (e.g. deliberately while the
+  ambulance crosses an intersection) timing cannot be evaluated; that is not
+  evidence of danger, so a refinement inside Goal Planner's window is accepted
+  without moving the proven base. Since 2026-11-16 the timing comparison for a
+  refined goal is diagnostic only (`goal_refinement.timing.reason`): it never
+  rejects the refinement. Ownership, containment, the refuge window, critical
+  distance and all other checks still run every cycle.
 
 Launch overrides `native_pull_over_enabled` and `native_pull_over_dry_run` respect
 YAML when omitted. Native mode starts the read-only map observer automatically.

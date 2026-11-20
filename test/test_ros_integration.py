@@ -123,9 +123,11 @@ def test_stationary_side_road_radius_entry_timeout_exit_release_and_route_guard(
     mode_pub.publish(OperationModeState(mode=OperationModeState.AUTONOMOUS,
         is_autoware_control_enabled=True, is_autonomous_mode_available=True))
     stop_pub.publish(stop_status)
-    # A stationary ambulance 120 m to the side, outside the fixture road polygon,
-    # must still trigger. No Lanelet2 map or heartbeat is published at all.
-    ambulance_x, ambulance_y = [200.], [120.]
+    # A stationary ambulance to the side, outside the fixture road polygon, must
+    # still trigger. No Lanelet2 map or heartbeat is published at all. Inside the
+    # 100 m trigger radius by default; the shoulder layer keeps its own 150 m.
+    inside_y = 120. if enable_shoulder else 90.
+    ambulance_x, ambulance_y = [200.], [inside_y]
     emit_srm = [True]
     started = time.monotonic()
     def feed():
@@ -168,7 +170,7 @@ def test_stationary_side_road_radius_entry_timeout_exit_release_and_route_guard(
         emit_srm[0] = False
         until(lambda: states and 'SRM timeout' in states[-1]['reason'], 3.)
         assert coordinator.policy.active and stop_status.data
-        # Reacquire outside the same 150 m radius, still stationary on the side.
+        # Reacquire outside the 150 m release radius, still stationary on the side.
         ambulance_y[0] = 200.
         emit_srm[0] = True
         until(lambda: coordinator.policy.passed and coordinator.release_checks_ready, 7.)
@@ -185,7 +187,7 @@ def test_stationary_side_road_radius_entry_timeout_exit_release_and_route_guard(
         assert states[-1]['radius_clearance_confirmed']
         # Reenter, then change the external route: radius exit cannot override it.
         coordinator.tracker.reset('new fixture encounter')
-        ambulance_y[0] = 120.
+        ambulance_y[0] = inside_y
         until(lambda: coordinator.policy.state == 'WAITING_FOR_AMBULANCE', 7.)
         route.uuid.uuid[0] = 2
         route_pub.publish(route)
@@ -308,7 +310,10 @@ def test_optional_shoulder_screening_monitoring_only_never_calls_services(monkey
             if predicate():return
         pytest.fail('monitor fixture timeout: '+str(statuses[-1] if statuses else None))
     try:
-        until(lambda: any(s.get('selected_shoulder_candidate') for s in statuses))
+        # Admission is distance-only, so a candidate can be selected before the
+        # stop policy confirms the SRM; the original route is saved on activation.
+        until(lambda: any(s.get('selected_shoulder_candidate') for s in statuses)
+              and coordinator.policy.active)
         until(lambda: markers and any(m.type==m.TEXT_VIEW_FACING for m in markers[-1].markers))
         assert not calls
         assert statuses[-1]['planning_result']=='not_requested'

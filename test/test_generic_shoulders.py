@@ -154,14 +154,18 @@ def test_curved_native_shoulders_use_local_tangent_and_footprint(width,accepted)
     if accepted:assert .4<result['selected']['target']['yaw']<1.1
 
 
-def test_no_timely_candidate_retains_native_controlled_stop_fallback():
+def test_late_ambulance_is_reported_and_no_candidate_retains_native_controlled_stop_fallback():
     source,route=scenario()
     result=screen(source,route,motion=dict(motion(),conflict_time_s=1.))
-    assert result['selected'] is None
+    # Catch-up timing is diagnostic only: the candidate is still admitted.
+    assert result['selected'] is not None
+    assert result['selected']['safety_checks']['pre_arrival_timing']['evidence'][
+        'ambulance_timing'] == 'insufficient'
     from cuip_v2x_emergency_yield.native_pull_over import NativePullOver
     f=NativePullOver()
     f.step(0.,observation(candidate={},candidate_verified=False))
-    intent=f.step(.6,observation(sample_time=.6,candidate={},candidate_verified=False))
+    f.step(.6,observation(sample_time=.6,candidate={},candidate_verified=False))
+    intent=f.step(1.1,observation(sample_time=1.1,candidate={},candidate_verified=False))
     assert intent.kind=='request_stop' and f.state=='FALLBACK_STOP' and not f.route_attempted
 
 
@@ -190,7 +194,7 @@ def test_preflight_evaluates_farther_candidate_if_nearest_is_unsafe(boundary,mon
 def test_preflight_current_plan_check_is_not_hypothetical_planner_acceptance(boundary,monkeypatch):
     node=preflight_node(boundary,monkeypatch)
     first=node.shoulder_search.shoulders[821]
-    monkeypatch.setattr(node.native,'current_plan_safe',lambda now,route,shoulder,ego:shoulder is not first)
+    monkeypatch.setattr(node.native,'current_plan_safe',lambda now,route,shoulder,ego,*a:shoulder is not first)
     chosen=node.native.preflight_candidates(1.,{},pose())
     assert chosen['lanelet_id']==10821
     assert node.native.planner_feasibility()['feasible'] is None

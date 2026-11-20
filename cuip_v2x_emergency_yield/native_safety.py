@@ -26,14 +26,18 @@ def pose_tuple(pose):
     return p['x'], p['y'], p['z'], yaw
 
 
-def footprint(pose, limits, margin):
+COVERAGE_TOLERANCE_M = 1e-6
+
+
+def footprint(pose, limits, margin, road_side_margin=None):
     x,y,_,yaw = pose_tuple(pose)
-    return Polygon(envelope(x,y,yaw,limits,margin))
+    return Polygon(envelope(x,y,yaw,limits,margin,road_side_margin))
 
 
-def covered(pose, polygon, limits, margin):
+def covered(pose, polygon, limits, margin, road_side_margin=None):
+    """Footprint containment. Pass road_side_margin only for shoulder containment."""
     region = Polygon(polygon)
-    return region.is_valid and region.covers(footprint(pose,limits,margin))
+    return region.is_valid and region.covers(footprint(pose,limits,margin,road_side_margin))
 
 
 def path_from_ego(points, ego_pose, maximum_distance=.75, heading_tolerance=.3):
@@ -84,7 +88,8 @@ def path_from_ego(points, ego_pose, maximum_distance=.75, heading_tolerance=.3):
 
 def prearrival_stop_ready(points, ego_pose, goal_pose, shoulder, limits, margin,
                           obstacles, speed, deceleration, response_time, reserve,
-                          max_gap=1., *, diagnostics=None):
+                          max_gap=1., *, diagnostics=None, source_gap_limit=None,
+                          road_side_margin=None):
     """Prove a conservative stop remains in the shoulder, before ARRIVED bounds.
 
     This is a stop-request eligibility check, never a synthetic trajectory or a
@@ -114,7 +119,7 @@ def prearrival_stop_ready(points, ego_pose, goal_pose, shoulder, limits, margin,
                         required_gap_m=reserve+stopping_distance)
         if goal_gap < reserve+stopping_distance:
             return finish(False, 'Native goal gap is below reserve plus response/braking distance')
-        if not covered(ego_pose,shoulder,limits,margin) or obstacles is None:
+        if not covered(ego_pose,shoulder,limits,margin,road_side_margin) or obstacles is None:
             return finish(False, 'Shoulder containment or fresh occupancy prerequisite unavailable')
         tail=path_from_ego(points,ego_pose)
         if not tail:
@@ -124,7 +129,9 @@ def prearrival_stop_ready(points, ego_pose, goal_pose, shoulder, limits, margin,
             a=pose_tuple(prefix[-1]['pose']);b=pose_tuple(value['pose'])
             distance+=math.dist(a[:2],b[:2]);prefix.append(value)
             if distance >= stopping_distance:
-                return finish(safe_path(prefix,[shoulder],limits,margin,obstacles,max_gap),
+                return finish(safe_path(prefix,[shoulder],limits,margin,obstacles,max_gap,
+                                        source_gap_limit=source_gap_limit,
+                                        road_side_margin=road_side_margin),
                               'Native pre-arrival stop-prefix containment and clearance check')
         return finish(False, 'Native path does not cover the required stopping distance')
     except (ValueError, KeyError, TypeError, ShapelyError):
@@ -148,14 +155,158 @@ def target_pose(candidate, shoulder):
                 orientation=dict(x=0.,y=0.,z=math.sin(yaw/2),w=math.cos(yaw/2)))
 
 
-def safe_path(points, polygons, limits, margin, obstacles, max_gap=1., *, diagnostics=None):
+MAX_YAW_STEP_RAD = .25
+
+
+def resample_for_validation(points, max_gap, source_gap_limit):
+    """Validation-only densification of a sparse native path; never a replacement plan.
+
+    Every original sample is kept, in order. A segment longer than max_gap (but
+    not longer than source_gap_limit) receives linearly interpolated poses so the
+    footprint and swept-body checks are evaluated at no more than max_gap apart.
+    The original segment must still satisfy the yaw-step bound, and the chord
+    approximation is paid for: each inserted sub-segment carries the sagitta of
+    a constant-curvature arc over the ORIGINAL segment as an extra outward sweep
+    allowance. Returns (points, evidence) or raises ValueError.
+    """
+    values = (max_gap, source_gap_limit)
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in values) or not 0 < max_gap <= source_gap_limit:
+        raise ValueError('invalid resampling limits')
+    result = [points[0]]
+    resampled = 0
+    longest = 0.
+    for previous, value in zip(points, points[1:]):
+        ax, ay, az, ayaw = pose_tuple(previous['pose'])
+        bx, by, bz, byaw = pose_tuple(value['pose'])
+        gap = math.hypot(bx-ax, by-ay)
+        longest = max(longest, gap)
+        if gap <= max_gap:
+            result.append(value)
+            continue
+        turn = math.remainder(byaw-ayaw, 2*math.pi)
+        if gap > source_gap_limit or abs(turn) > MAX_YAW_STEP_RAD:
+            raise ValueError('native path gap or yaw step exceeds the source bound')
+        velocities = [previous['longitudinal_velocity_mps'], value['longitudinal_velocity_mps']]
+        if any(not math.isfinite(v) or v < 0 for v in velocities):
+            raise ValueError('invalid or reverse native path velocity')
+        count = math.ceil(gap/max_gap)
+        if gap/count > max_gap*(1-1e-9):
+            count += 1      # rounding must never leave a sub-segment above max_gap
+        allowance = (gap/2)*math.tan(abs(turn)/4)
+        resampled += 1
+        for index in range(1, count+1):
+            t = index/count
+            if index == count:
+                item = copy.copy(value)
+            else:
+                yaw = ayaw+turn*t
+                item = dict(pose=dict(
+                    position=dict(x=ax+(bx-ax)*t, y=ay+(by-ay)*t, z=az+(bz-az)*t),
+                    orientation=dict(x=0., y=0., z=math.sin(yaw/2), w=math.cos(yaw/2))),
+                    longitudinal_velocity_mps=velocities[0]+(velocities[1]-velocities[0])*t,
+                    validation_interpolated=True)
+            item['validation_sweep_allowance_m'] = allowance
+            result.append(item)
+    return result, dict(resampled_segment_count=resampled, source_max_gap_m=longest,
+                        source_gap_limit_m=source_gap_limit,
+                        inserted_point_count=len(result)-len(points))
+
+
+def rejoins_route(end_pose, lanes, lane_ids, heading_tolerance):
+    """Is this pose on one of the given route lanes, pointing along its centerline?"""
+    try:
+        x, y, _, yaw = pose_tuple(end_pose)
+        for ident in lane_ids:
+            lane = lanes.get(ident)
+            if not lane or not Polygon(lane['polygon']).covers(Point(x, y)):
+                continue
+            tangent = project(lane['center'], x, y)['yaw']
+            if abs(math.remainder(yaw-tangent, 2*math.pi)) <= heading_tolerance:
+                return True
+        return False
+    except (ValueError, KeyError, TypeError, ShapelyError):
+        return False
+
+
+def ends_at(end_pose, goal_pose, position_tolerance, heading_tolerance):
+    """Does a path end at the intended goal, within the existing goal tolerances?"""
+    try:
+        x, y, _, yaw = pose_tuple(end_pose)
+        gx, gy, _, gyaw = pose_tuple(goal_pose)
+        return (math.hypot(x-gx, y-gy) <= position_tolerance and
+                abs(math.remainder(yaw-gyaw, 2*math.pi)) <= heading_tolerance)
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def truncate_by_arc(points, max_arc):
+    """Prefix of a path up to max_arc metres from its first point.
+
+    Keeps every point within max_arc and the first point beyond it, so the
+    validated prefix always covers the whole horizon. Never interpolates.
+    """
+    if not points or not math.isfinite(max_arc):
+        return list(points)
+    kept = [points[0]]
+    arc = 0.
+    for previous, value in zip(points, points[1:]):
+        a, b = pose_tuple(previous['pose']), pose_tuple(value['pose'])
+        arc += math.hypot(b[0]-a[0], b[1]-a[1])
+        kept.append(value)
+        if arc > max_arc:
+            break
+    return kept
+
+
+def arc_to_goal(points, goal_pose, reach):
+    """Distance along a path from its first point to the goal.
+
+    The goal is taken at the path point nearest to it, plus that point's signed
+    offset towards the goal along its heading. If no path point lies within
+    ``reach`` of the goal, the path does not lead there: the result is inf.
+    """
+    try:
+        gx, gy, _, _ = pose_tuple(goal_pose)
+        poses = [pose_tuple(p['pose']) for p in points]
+    except (ValueError, KeyError, TypeError):
+        return math.inf
+    if not poses:
+        return math.inf
+    nearest = min(range(len(poses)), key=lambda i: math.hypot(poses[i][0]-gx, poses[i][1]-gy))
+    x, y, _, yaw = poses[nearest]
+    if not math.hypot(x-gx, y-gy) <= reach:
+        return math.inf
+    arc = sum(math.hypot(b[0]-a[0], b[1]-a[1]) for a, b in zip(poses[:nearest], poses[1:nearest+1]))
+    return arc+(gx-x)*math.cos(yaw)+(gy-y)*math.sin(yaw)
+
+
+def _protrusion(index, x, y, yaw, body, sweep, corridor, hull):
+    """Diagnostics only: where and how far a rejected sweep leaves the corridor."""
+    outside = sweep.difference(corridor)
+    parts = [g for g in getattr(outside, 'geoms', [outside]) if not g.is_empty and hasattr(g, 'exterior')]
+    depth = max((corridor.distance(Point(c)) for g in parts for c in g.exterior.coords), default=0.)
+    result = dict(failed_point_index=index, failed_pose=dict(x=round(x, 3), y=round(y, 3), yaw=round(yaw, 4)),
+                  outside_area_m2=outside.area, outside_depth_m=depth,
+                  footprint_outside_area_m2=body.difference(corridor).area, sweep_is_segment_hull=hull)
+    if not outside.is_empty:
+        c = outside.centroid
+        dx, dy = c.x-x, c.y-y
+        result.update(outside_ahead_m=round(dx*math.cos(yaw)+dy*math.sin(yaw), 3),
+                      outside_left_m=round(-dx*math.sin(yaw)+dy*math.cos(yaw), 3))
+    return result
+
+
+def safe_path(points, polygons, limits, margin, obstacles, max_gap=1., *, diagnostics=None,
+              source_gap_limit=None, road_side_margin=None):
     """Check footprints and conservative linear-position/yaw-interpolated sweeps.
 
-    Request-scoped planner authorization is required separately for execution.
+    source_gap_limit=None keeps the strict max_gap rule for the supplied samples.
+    A larger limit validates a sparser native path through resample_for_validation;
+    nothing is relaxed for a path that already satisfies max_gap.
     This check cannot authorize a region or replace Autoware safety.
     """
     evidence = dict(point_count=_observed_count(points), polygon_count=_observed_count(polygons), margin_m=margin,
-                    max_gap_m=max_gap, max_yaw_step_rad=.25,
+                    max_gap_m=max_gap, max_yaw_step_rad=MAX_YAW_STEP_RAD,
                     obstacle_region_count=_observed_count(obstacles))
     def fail(reason):
         record(diagnostics, 'swept_body', 'REJECT', reason, evidence,
@@ -173,26 +324,36 @@ def safe_path(points, polygons, limits, margin, obstacles, max_gap=1., *, diagno
                    evidence, source='native_safety.safe_path', scope='runtime')
             return False
         return fail('Native path needs at least two points and a map corridor')
+    if source_gap_limit is not None:
+        try:
+            points, resampling = resample_for_validation(points, max_gap, source_gap_limit)
+            evidence.update(resampling)
+        except (ValueError, KeyError, TypeError) as exc:
+            return fail('Native path cannot be resampled for validation: '+str(exc))
     try:
         shapes=[Polygon(p) for p in polygons]
         if any(not p.is_valid or p.area<=0 for p in shapes):return fail('Invalid native corridor polygon')
         corridor=unary_union(shapes)
-        obstacles=[Point(x,y).buffer(radius) for x,y,radius in obstacles]
+        # Floating-point noise only: a sweep exactly at the margin touched the
+        # corridor edge by 1.2e-14 m (2026-11-17). 1 um never changes a real margin.
+        covering=corridor.buffer(COVERAGE_TOLERANCE_M)
+        regions=[(x,y,radius) for x,y,radius in obstacles]
+        obstacles=[Point(x,y).buffer(radius) for x,y,radius in regions]
         previous=None
         radius=math.hypot(max(limits['front'],limits['length']-limits['rear'])+margin,limits['width']/2+margin)
-        for value in points:
+        for index,value in enumerate(points):
             pose=value['pose'];velocity=value['longitudinal_velocity_mps']
             if not math.isfinite(velocity) or velocity<0:return fail('Invalid or reverse native path velocity')
             for key in ('lateral_velocity_mps','acceleration_mps2','heading_rate_rps',
                         'front_wheel_angle_rad','rear_wheel_angle_rad'):
                 if key in value and not math.isfinite(value[key]):return fail('Nonfinite native path field: '+key)
-            x,y,_,yaw=pose_tuple(pose);body=footprint(pose,limits,margin)
+            x,y,_,yaw=pose_tuple(pose);body=footprint(pose,limits,margin,road_side_margin)
             sweep=body
             if previous:
                 px,py,pyaw,pbody=previous;angle=abs(math.remainder(yaw-pyaw,2*math.pi))
                 gap=math.hypot(x-px,y-py)
                 evidence.update(observed_gap_m=gap, observed_yaw_step_rad=angle)
-                if gap>max_gap or angle>.25:return fail('Native path gap or yaw step exceeds the existing bound')
+                if gap>max_gap or angle>MAX_YAW_STEP_RAD:return fail('Native path gap or yaw step exceeds the existing bound')
                 # Convex swept hull plus the maximum angular sagitta bounds corner
                 # arcs for this segment's linear translation and shortest rotation.
                 sweep=unary_union([pbody,body]).convex_hull
@@ -204,9 +365,21 @@ def safe_path(points, polygons, limits, margin, obstacles, max_gap=1., *, diagno
                 if angle>0:
                     magnitude=max(1.,*(abs(v) for v in sweep.bounds))
                     sweep=sweep.buffer(max(allowance,1e-8,16*math.ulp(magnitude)))
+                extra=value.get('validation_sweep_allowance_m',0.)
+                if extra>0:
+                    # Same outward rounding as above: a sub-ULP buffer can collapse
+                    # the polygon, and the allowance must never shrink the sweep.
+                    magnitude=max(1.,*(abs(v) for v in sweep.bounds))
+                    sweep=sweep.buffer(max(extra,1e-8,16*math.ulp(magnitude)))
                 if sweep.is_empty or not sweep.is_valid:return fail('Swept hull is empty or invalid')
-            if not corridor.covers(sweep):return fail('Swept vehicle body leaves the native map corridor')
-            if any(sweep.intersects(o) for o in obstacles):
+            if not covering.covers(sweep):
+                evidence.update(_protrusion(index,x,y,yaw,body,sweep,corridor,previous is not None))
+                return fail('Swept vehicle body leaves the native map corridor')
+            hits=[i for i,o in enumerate(obstacles) if sweep.intersects(o)]
+            if hits:
+                # Diagnostics: which occupancy regions (node status occupancy_objects).
+                evidence.update(intersecting_regions=[dict(index=i,x=round(regions[i][0],2),y=round(regions[i][1],2),
+                    radius_m=round(regions[i][2],2)) for i in hits],intersection_point_index=index)
                 record(diagnostics, 'obstacle_clearance', 'REJECT', 'Predicted occupancy intersects the swept body',
                        evidence, source='native_safety.safe_path', scope='runtime')
                 record(diagnostics, 'swept_body', 'BLOCKED',

@@ -13,6 +13,11 @@ colcon build --packages-select cuip_v2x_emergency_yield
 ros2 launch cuip_v2x_emergency_yield emergency_yield.launch.py vehicle_model:=<vehicle_model>
 ```
 
+[DEPLOYMENT.md](DEPLOYMENT.md) is the vehicle deployment guide: the deployable
+profile (`vehicle.launch.py profile:=in_lane_stop`), required Autoware
+interfaces, startup order, the status schema, and why native pull-over execution
+is refused on a vehicle until three Autoware-side capabilities are validated.
+
 Defaults are for a real vehicle and are non-actuating:
 
 - `use_sim_time:=false`, `execute_actions:=false`, native pull-over disabled and
@@ -127,11 +132,13 @@ cannot be established from this format.
 ## State and route handling
 
 `IDLE → MONITORING → STOPPING → WAITING_FOR_AMBULANCE → RESUMING → IDLE`.
-The single `yield_trigger_distance_m` parameter is the entry and exit radius
-(default 150 m): distance <= radius enters MONITORING, and presence confirmed for
-`yield_confirmation_s` (0.5 s) requests STOP. Fresh distance > the same radius
-continuously for `passed_confirmation_s` (2 s) authorizes clearance. Boundary
-equality remains inside. Reentry resets clearance confirmation and reasserts a
+`yield_trigger_distance_m` (default 100 m) is the entry radius: horizontal
+distance <= radius enters MONITORING from any direction, and presence confirmed
+for `yield_confirmation_s` (0.5 s) requests STOP. `yield_release_distance_m`
+(default 150 m) is the exit radius: fresh distance > it continuously for
+`passed_confirmation_s` (2 s) authorizes clearance. Boundary equality remains
+inside for both. With `pull_over.enabled` or `native_pull_over.enabled`, both
+radii are replaced by that mode's own detection radius (150 m). Reentry resets clearance confirmation and reasserts a
 stop if release is in progress. No time-to-arrival shortcut or direction filter
 is used. Station 19 updates one position track at 10 Hz.
 

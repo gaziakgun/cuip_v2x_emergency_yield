@@ -3,16 +3,22 @@
     use_sim_time: false
     srm_topic: /v2x/srm
     station_id: 19
-    # One radius for both entry (<=) and release (>). No lane/direction/speed filter.
-    yield_trigger_distance_m: 150.0
+    # Trigger: horizontal distance <= this radius, from any direction. No
+    # lane/corridor/heading/speed filter.
+    yield_trigger_distance_m: 100.0
+    # Release: distance > this radius (unchanged clearance radius).
+    yield_release_distance_m: 150.0
     srm_timeout_s: 1.0
     control_update_rate_hz: 10.0
     preferred_shoulder_side: right
     yield_confirmation_s: 0.5
-    # Fresh samples must stay outside the same radius for this duration.
+    # Fresh samples must stay outside the release radius for this duration.
     passed_confirmation_s: 2.0
     stopped_confirmation_s: 1.0
     input_timeout_s: 1.0
+    # Inputs may be stamped up to this far ahead of the node clock (the node's
+    # /clock update can lag the data by a few sim ticks under load).
+    future_stamp_tolerance_s: 0.2
     ego_topic: /localization/kinematic_state
     route_topic: /planning/mission_planning/route
     trajectory_topic: /planning/scenario_planning/trajectory
@@ -25,15 +31,28 @@
       enabled: false
       dry_run: true
       route_actions_enabled: false
+      # Limit the ego to Goal Planner's pull_over_velocity while an issued pull-over runs
+      # (max_velocity_candidates, sender cuip_v2x_emergency_yield).
+      approach_velocity_limit_enabled: true
+      # After arrival and confirmed passage: clear the refuge route, set the remaining
+      # original mission and engage autonomous without an operator.
+      auto_resume_after_pass: true
       behavior_path_topic: /planning/scenario_planning/lane_driving/behavior_planning/path_with_lane_id
       planner_ready_topic: /planning/scenario_planning/lane_driving/behavior_planning/behavior_path_planner/output/is_reroute_available
       modified_goal_topic: /planning/scenario_planning/modified_goal
       maximum_path_gap_m: 1.0
+      # A sparser native path (up to this spacing between planner samples) is
+      # resampled for validation only; the resampled result must pass every check.
+      maximum_source_path_gap_m: 2.5
       confirmation_s: 0.5
+      # Wait up to this long after confirmation for a cycle with complete evidence.
+      decision_window_s: 0.5
+      # During a maneuver, how long planner-readiness feedback may be missing.
+      planner_feedback_grace_s: 0.5
       passed_confirmation_s: 2.0
       stopped_confirmation_s: 1.0
       yield_radius_m: 150.0
-      critical_distance_m: 100.0
+      critical_distance_m: 50.0
       planning_timeout_s: 5.0
       maneuver_timeout_s: 60.0
       stopped_speed_mps: 0.15
@@ -46,6 +65,34 @@
       prearrival_reserve_m: 3.0
       stop_deceleration_mps2: 1.0
       stop_response_time_s: 1.0
+      # Informational estimate of the Goal Planner request length (status only);
+      # mirrors its installed parameters. The ego approaches on a lane path that
+      # must pass every check until Goal Planner outputs the refuge path.
+      goal_planner_request_offset_m: 40.0
+      goal_planner_deceleration_mps2: 1.0
+      goal_planner_jerk_mps3: 1.0
+      approach_goal_reach_m: 6.0
+      # Without the Goal Planner refuge path this close to the goal, fall back.
+      approach_minimum_goal_arc_m: 10.0
+      # A Goal Planner refinement of the refuge goal (1.93 m, 19.4 m seen live) is
+      # accepted only as an owned native event inside the selected refuge, within
+      # Goal Planner's search window (mirrors forward/backward_goal_search_length,
+      # read only), and only if the ambulance timing holds for the refined goal.
+      modified_goal_max_forward_m: 40.0
+      modified_goal_max_backward_m: 20.0
+      # Without a new timing proof, a refined goal may be at most this much further
+      # forward than the last timing-proven goal (half of the 5 s margin at 3 m/s).
+      modified_goal_untimed_extra_m: 7.5
+      # Pre-request current-plan validation horizon beyond the refuge distance.
+      current_plan_check_extra_m: 30.0
+      # Ego this close to the owned refuge goal, fully in the refuge, has arrived.
+      arrival_reach_m: 1.5
+      # Approach until the Goal Planner refuge path: stalled without 1 m progress in 20 s; 180 s cap.
+      approach_stall_timeout_s: 20.0
+      approach_min_progress_m: 1.0
+      approach_timeout_s: 180.0
+      # After COMPLETED, the same SRM acquisition re-triggers only while closing faster than this.
+      retrigger_min_closing_mps: 0.5
     # Optional read-only shoulder decision milestone. No route/control writer is
     # enabled until native entry, stop and mission-rejoin acceptance are verified.
     pull_over:
@@ -53,15 +100,26 @@
       preferred_shoulder_side: right
       detection_distance_m: 150.0
       search_distance_m: 4000.0
-      minimum_ambulance_distance_m: 100.0
+      minimum_ambulance_distance_m: 50.0
       ambulance_confirmation_sec: 0.5
       fallback_to_in_lane_stop: true
       publish_candidates: true
       map_timeout_s: 3.0
       objects_topic: /perception/object_recognition/objects
+      # The SRM ambulance is not an obstacle to its own yield: exclude the one object
+      # within ambulance_object_match_m of the SRM track (none if ambiguous).
+      exclude_ambulance_from_occupancy: true
+      ambulance_object_match_m: 10.0
+      # Swept-body margin of the moving refuge entry/exit path and trajectory
+      # (parked footprint checks keep boundary_margin_m).
+      maneuver_sweep_margin_m: 0.2
       safety_margin_s: 5.0
       boundary_margin_m: 0.3
       sample_interval_m: 2.0
+      # Requested target along the admissible shoulder stations: [0, 1]; 0 = entry, 0.5 = middle.
+      target_position_fraction: 0.5
+      # Shoulder containment margin on the side facing the road (capped at boundary_margin_m).
+      road_side_margin_m: 0.1
       heading_tolerance_rad: 0.6
       # Read, never modified. Leave empty to let the launch file resolve them
       # from the installed vehicle description (vehicle_model:=...) and

@@ -1,11 +1,17 @@
-"""Distance-radius coordinator using Autoware's per-source moderate stop."""
+"""Distance-radius coordinator using Autoware's per-source moderate stop.
+
+Entry: horizontal distance <= yield_trigger_distance_m, from any direction.
+Release: distance > yield_release_distance_m. The band between the two holds
+whatever state is current, so the boundary cannot oscillate.
+"""
 from dataclasses import dataclass
 import math
 
 
 @dataclass(frozen=True)
 class Config:
-    yield_trigger_distance_m: float = 150.
+    yield_trigger_distance_m: float = 100.
+    yield_release_distance_m: float = 150.
     yield_confirmation_s: float = .5
     passed_confirmation_s: float = 2.
     stopped_confirmation_s: float = 1.
@@ -13,6 +19,8 @@ class Config:
     def __post_init__(self):
         if any(not math.isfinite(v) or v <= 0 for v in self.__dict__.values()):
             raise ValueError('decision parameters must be finite and positive')
+        if self.yield_release_distance_m < self.yield_trigger_distance_m:
+            raise ValueError('release radius must not be smaller than trigger radius')
 
 
 @dataclass
@@ -63,7 +71,7 @@ class YieldDecision:
         self.last_time = now
         position_valid = o.valid and math.isfinite(o.distance) and o.distance >= 0
         inside = position_valid and o.distance <= self.c.yield_trigger_distance_m
-        outside = position_valid and o.distance > self.c.yield_trigger_distance_m
+        outside = position_valid and o.distance > self.c.yield_release_distance_m
         if not self.active:
             ready = position_valid and o.route_ready and o.autonomous
             self.state = 'MONITORING' if ready and inside else 'IDLE'
@@ -73,7 +81,7 @@ class YieldDecision:
                 self.reason = 'mission route not ready'
             elif not o.autonomous:
                 self.reason = 'autonomous control not active'
-            elif outside:
+            elif not inside:
                 self.reason = 'ambulance outside yield radius'
             else:
                 self.reason = 'ambulance inside yield radius; confirming presence'

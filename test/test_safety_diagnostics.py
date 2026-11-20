@@ -135,7 +135,8 @@ def test_smaller_configured_screen_margin_never_proves_the_030_requirement():
 
 def test_actual_timing_failure_does_not_reject_other_checks():
     row = evaluate(motion=dict(motion(), conflict_time_s=1.))['candidates'][0]
-    assert row['safety_checks']['pre_arrival_timing']['status'] == 'REJECT'
+    timing = row['safety_checks']['pre_arrival_timing']
+    assert timing['status'] == 'OK' and timing['evidence']['ambulance_timing'] == 'insufficient'
     assert row['safety_checks']['full_footprint']['status'] == 'OK'
     assert row['safety_checks']['crossing_permission']['status'] == 'OK'
     assert row['safety_checks']['native_elevation']['status'] == 'NOT_ASSESSED'
@@ -362,3 +363,77 @@ def test_nonfinite_rejection_evidence_is_json_safe():
     assert not safe_path(points, [[[-10,-2],[100,-2],[100,2],[-10,2]]], limits(), .3, [], diagnostics=values)
     assert values['swept_body']['status'] == 'REJECT'
     json.dumps(values, allow_nan=False)
+
+
+# ---- shoulder containment: smaller margin only on the side facing the road ----
+
+def _pose(x, y, yaw=0.):
+    return dict(position=dict(x=x, y=y, z=0.),
+                orientation=dict(x=0., y=0., z=math.sin(yaw/2), w=math.cos(yaw/2)))
+
+
+# A 3.5 m shoulder right of a road heading +x: the road side is y = -1.5.
+SHOULDER_35 = [[0., -1.5], [80., -1.5], [80., -5.], [0., -5.]]
+
+
+@pytest.mark.parametrize('offset,road_margin,inside', [
+    (0., None, True),          # centered: 0.44 m each side
+    (.495, None, False),       # live 2026-11-16: Goal Planner grid, 0.245 m to the road side
+    (.495, .2, True),          # accepted with the road-side margin
+    (.56, .2, False),          # 0.18 m to the road side is still rejected
+    (-.495, .2, False),        # the outer side keeps 0.30 m
+])
+def test_road_side_margin_relaxes_only_the_side_facing_the_road(offset, road_margin, inside):
+    from cuip_v2x_emergency_yield.native_safety import covered
+    lim = dict(limits(), parking_policy='right_side')
+    assert covered(_pose(40., -3.25+offset), SHOULDER_35, lim, .3, road_margin) is inside
+
+
+def test_road_side_is_mirrored_for_left_side_parking_and_capped_at_the_margin():
+    from cuip_v2x_emergency_yield.native_safety import covered
+    left_shoulder = [[0., 1.5], [80., 1.5], [80., 5.], [0., 5.]]  # road side is y = 1.5
+    lim = dict(limits(), parking_policy='left_side')
+    assert covered(_pose(40., 3.25-.495), left_shoulder, lim, .3, .2)
+    assert not covered(_pose(40., 3.25+.495), left_shoulder, lim, .3, .2)
+    # A road-side value above the margin never enlarges the envelope.
+    from cuip_v2x_emergency_yield.shoulder_search import envelope
+    assert envelope(0., 0., 0., limits(), .3, .5) == envelope(0., 0., 0., limits(), .3)
+
+
+def test_screening_target_uses_the_road_side_margin_and_reports_it():
+    s = snapshot()
+    # Narrow shoulder 10 to 2.5 m; a centerline 0.165 m off center toward the road
+    # leaves 0.30 m outside and 0.155 m to the road side.
+    s['shoulders']['10']['polygon'] = [[100,-1.5],[190,-1.5],[190,-4.],[100,-4.]]
+    s['shoulders']['10']['center'] = [[100,-2.675],[190,-2.675]]
+    strict = ShoulderSearch(s, SearchConfig(road_side_margin_m=.3)).evaluate(
+        [1,2], (0.,0.,0.,3.), (490.,0.), motion(), limits(), [])
+    assert strict['selected'] is None
+    relaxed = ShoulderSearch(s, SearchConfig(road_side_margin_m=.15)).evaluate(
+        [1,2], (0.,0.,0.,3.), (490.,0.), motion(), limits(), [])
+    assert relaxed['selected'] is not None
+    evidence = relaxed['selected']['safety_checks']['full_footprint']['evidence']
+    assert evidence['road_side_margin_m'] == .15 and evidence['margin_m'] == .3
+
+
+def test_occupancy_rejection_names_the_intersecting_region():
+    points=[dict(pose=_pose(float(x),0.),longitudinal_velocity_mps=2.) for x in range(0,20)]
+    corridor=[[[-10.,-5.],[40.,-5.],[40.,5.],[-10.,5.]]]
+    diagnostics=checks(10)
+    assert not safe_path(points,corridor,limits(),.3,[(100.,0.,1.),(10.,0.,1.)],1.,diagnostics=diagnostics)
+    evidence=diagnostics['obstacle_clearance']['evidence']
+    assert [r['index'] for r in evidence['intersecting_regions']]==[1]
+    assert evidence['intersecting_regions'][0]['x']==10.
+
+
+def test_a_sweep_exactly_at_the_margin_is_not_rejected_by_floating_point_noise():
+    # 2026-11-17: the return path's corner sat exactly at the 0.2 m margin and the
+    # corridor coverage failed by 1.2e-14 m. A real protrusion still fails.
+    from cuip_v2x_emergency_yield.native_safety import COVERAGE_TOLERANCE_M
+    half=limits()['width']/2+.2
+    points=[dict(pose=_pose(float(x),0.),longitudinal_velocity_mps=2.) for x in range(0,10)]
+    def corridor(edge):
+        return [[[-10.,-edge],[30.,-edge],[30.,edge],[-10.,edge]]]
+    assert safe_path(points,corridor(half-1e-12),limits(),.2,[],1.)
+    assert not safe_path(points,corridor(half-1e-3),limits(),.2,[],1.)
+    assert COVERAGE_TOLERANCE_M<=1e-6

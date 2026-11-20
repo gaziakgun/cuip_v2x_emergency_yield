@@ -31,7 +31,8 @@ def limits():
 
 
 def motion():
-    return dict(reliable=True, approaching_from_behind=True, conflict_time_s=100.,distance_m=450.)
+    return dict(reliable=True, approaching_from_behind=True, approaching_from_ahead=False,
+                converging=True, conflict_time_s=100.,distance_m=450.)
 
 
 def evaluate(s=None, **kw):
@@ -42,12 +43,33 @@ def evaluate(s=None, **kw):
 
 
 def test_nearest_native_right_candidate_is_only_a_screened_target():
-    result=evaluate()
+    result=ShoulderSearch(snapshot(),SearchConfig(target_position_fraction=0.)).evaluate(
+        route_ids=[1,2],ego=(0.,0.,0.,3.),goal=(490.,0.),motion=motion(),limits=limits(),obstacles=[])
     assert result['selected']['lanelet_id']==10
     assert 100 < result['route_distance_m'] < 110
     assert result['estimated_feasible']
     assert not result['planning_available'] and result['planning_reason']==PLANNING_BLOCKER
     assert result['selected_yield_behavior']=='in_lane_stop'
+
+
+@pytest.mark.parametrize('fraction', [0., .25, .5, .75, 1.])
+def test_target_position_fraction_selects_along_the_admissible_shoulder(fraction):
+    # Shoulder 10 spans road stations 100..190; with a 100 m prepare length every
+    # fitting pose from ~101 m up to the shoulder end minus the vehicle front is admissible.
+    result=ShoulderSearch(snapshot(),SearchConfig(target_position_fraction=fraction)).evaluate(
+        route_ids=[1,2],ego=(0.,0.,0.,3.),goal=(490.,0.),motion=motion(),limits=limits(),obstacles=[])
+    timing=result['selected']['safety_checks']['pre_arrival_timing']['evidence']
+    count=timing['admissible_target_count']
+    assert count > 10 and timing['selected_target_index']==round(fraction*(count-1))
+    first=100.+1.13+.3+1.
+    assert result['route_distance_m']==pytest.approx(first+2.*timing['selected_target_index'],abs=1e-6)
+    footprint=result['selected']['safety_checks']['full_footprint']
+    assert footprint['status']=='OK' and footprint['evidence']['target']==result['selected']['target']
+
+
+@pytest.mark.parametrize('fraction', [-.1, 1.01, math.nan])
+def test_target_position_fraction_outside_unit_interval_fails_closed(fraction):
+    with pytest.raises(ValueError):SearchConfig(target_position_fraction=fraction)
 
 
 def test_simulation_parking_refuge_is_explicit_in_selected_candidate():
@@ -59,15 +81,37 @@ def test_simulation_parking_refuge_is_explicit_in_selected_candidate():
     assert not result['planning_available']
 
 
-@pytest.mark.parametrize('change,reason', [
-    ({'conflict_time_s':2.}, 'insufficient_time_or_prepare_distance'),
-    ({'distance_m':100.}, 'ambulance_within_minimum_distance'),
-    ({'reliable':False}, 'relative_motion_unknown'),
-    ({'approaching_from_behind':False}, 'ambulance_not_approaching_from_behind')])
-def test_distance_and_motion_do_not_imply_feasibility(change,reason):
+def admitted_on_distance(motion_result, s=None):
+    """Admission is distance-only: motion and catch-up timing never reject."""
+    screened = evaluate(s, motion=motion_result)
+    row = screened['candidates'][0]
+    d = motion_result.get('distance_m')
+    if d is None:
+        assert screened['selected'] is None and 'ambulance_distance_invalid' in row['rejection_reasons']
+    elif d <= SearchConfig().minimum_ambulance_distance_m:
+        assert screened['selected'] is None and 'ambulance_within_minimum_distance' in row['rejection_reasons']
+    else:
+        assert screened['selected']['lanelet_id'] == 10 and row['rejection_reasons'] == []
+    return screened
+
+
+@pytest.mark.parametrize('change', [{'conflict_time_s':2.}, {'conflict_time_s':None},
+    {'reliable':False}, {'converging':False}, {'approaching_from_behind':False,'converging':False}])
+def test_motion_and_catch_up_timing_are_diagnostic_only(change):
     m=motion();m.update(change)
+    r=admitted_on_distance(m)
+    timing=r['candidates'][0]['safety_checks']['pre_arrival_timing']
+    assert timing['status']=='OK' and timing['evidence']['ambulance_timing'] in (
+        'sufficient','insufficient','not_evaluable')
+
+
+@pytest.mark.parametrize('distance', [50., None, float('nan'), -1.])
+def test_ambulance_distance_is_still_required(distance):
+    m=motion();m['distance_m']=distance
     r=evaluate(motion=m)
-    assert r['selected'] is None and reason in r['candidates'][0]['rejection_reasons']
+    assert r['selected'] is None
+    assert r['candidates'][0]['rejection_reasons'] == [
+        'ambulance_within_minimum_distance' if distance == 50. else 'ambulance_distance_invalid']
 
 
 @pytest.mark.parametrize('obstacles,reason', [
@@ -189,14 +233,13 @@ def test_behind_adjacent_and_unmatched_srm_need_only_an_ego_match(monkeypatch, y
     ({'vx': 0.}, 'relative_motion_speed_below_minimum', False),
     ({'vx': .099}, 'relative_motion_speed_below_minimum', False),
     ({'reliable': False}, 'relative_motion_tracking_unavailable', False),
-    ({'y': 7.}, 'ambulance_outside_ego_road_corridor', False)])
+    ({'y': 8.}, 'ambulance_outside_ego_road_corridor', False),
+    ({'y': 50.}, 'ambulance_outside_ego_road_corridor', False)])
 def test_motion_rejections_distinguish_direction_speed_and_spatial_relevance(values, reason, reliable):
     result = tracked_motion(**values)
     assert result['reliable'] is reliable and result['reason'] == reason
     assert not result['approaching_from_behind'] and result['conflict_time_s'] is None
-    screened = evaluate(motion=result)
-    assert screened['selected'] is None
-    assert reason in screened['candidates'][0]['rejection_reasons']
+    admitted_on_distance(result)
 
 
 @pytest.mark.parametrize('field', ['x', 'y', 'vx', 'vy', 'speed', 'ego_yaw',
@@ -208,9 +251,7 @@ def test_nonfinite_motion_inputs_fail_closed_and_remain_json_safe(field, value):
     assert not result['reliable'] and result['reason'] == 'relative_motion_invalid_data'
     assert result['conflict_time_s'] is None
     json.dumps(result, allow_nan=False)
-    screened = evaluate(motion=result)
-    assert screened['selected'] is None
-    assert 'relative_motion_invalid_data' in screened['candidates'][0]['rejection_reasons']
+    admitted_on_distance(result)
 
 
 @pytest.mark.parametrize('values', [dict(ego=NS(x=math.nan, y=0.)),
@@ -244,7 +285,10 @@ def test_nearby_disconnected_parallel_road_does_not_inherit_ego_motion(opposing)
         s['lanes']['3']['center'].reverse()
     result = tracked_motion(ShoulderSearch(s), y=3.5, vx=-5. if opposing else 5.)
     assert not result['reliable'] and not result['approaching_from_behind']
-    assert result['reason'] == 'ambulance_outside_ego_road_corridor'
+    # Lateral membership is no longer required, but a mapped road that is not
+    # the ego road and matches the SRM better still makes the reference ambiguous.
+    assert result['reason'] == 'relative_motion_geometry_ambiguous'
+    assert not result['converging'] and result['conflict_time_s'] is None
 
 
 def test_overlapping_unrelated_road_geometry_fails_closed_even_with_preferred_ego_route():
@@ -282,7 +326,8 @@ def test_parallel_road_connected_by_a_remote_junction_is_not_preferred_route_evi
     s['lanes']['3'] = lane(0, 200, 3.5, [4])
     s['lanes']['4'] = lane(-200, 0, 20., [1])
     result = tracked_motion(ShoulderSearch(s), y=3.5)
-    assert not result['reliable'] and result['reason'] == 'ambulance_outside_ego_road_corridor'
+    assert not result['reliable'] and result['reason'] == 'relative_motion_geometry_ambiguous'
+    assert not result['converging'] and result['conflict_time_s'] is None
 
 
 def test_preferred_upstream_section_supplies_signed_arc_distance():
@@ -351,7 +396,7 @@ def obs(**kwargs):
     return Observation(**values)
 
 
-def test_stationary_srm_screens_geometry_without_accepting_a_maneuver():
+def test_stationary_srm_is_admitted_on_distance_alone():
     search=ShoulderSearch(snapshot())
     track=NS(x=-125.,y=0.,vx=0.,vy=0.,speed=0.,reliable=True)
     stationary=relative_motion(search,track,NS(x=0.,y=0.),0.,3.,125.)
@@ -360,15 +405,15 @@ def test_stationary_srm_screens_geometry_without_accepting_a_maneuver():
     assert not stationary['reliable'] and stationary['conflict_time_s'] is None
     assert result['geometry_evaluated'] and result['geometry_suitable']
     assert result['geometry_target']==row['geometry_target'] and not result['geometry_rejection_reasons']
-    assert not row['accepted'] and row['target'] is None
-    assert 'relative_motion_speed_below_minimum' in row['rejection_reasons']
-    assert result['selected'] is None and not result['estimated_feasible']
+    assert stationary['reason'] == 'relative_motion_speed_below_minimum'
+    assert row['accepted'] and row['rejection_reasons'] == []
+    assert result['selected']['lanelet_id'] == 10 and result['estimated_feasible']
     assert not result['planning_available']
 
 
 @pytest.mark.parametrize('observation', [
     None, obs(valid=False,reason='invalid SRM'), obs(valid=False,reason='SRM timeout'),
-    obs(route_ready=False), obs(distance=100.), obs(distance=150.01),
+    obs(route_ready=False), obs(distance=50.), obs(distance=150.01),
     obs(distance=float('nan')), obs(distance=float('inf'))])
 def test_geometry_requires_valid_srm_in_distance_window(observation):
     result=evaluate(motion=dict(reliable=False,distance_m=125.),geometry_observation=observation)
@@ -397,7 +442,7 @@ def test_geometry_requires_complete_route_and_forward_prepared_target(case):
     assert result['geometry_target'] is None and result['geometry_rejection_reasons']
 
 
-def test_diagnostic_geometry_preserves_moving_candidate_and_conflict_time_requirement():
+def test_diagnostic_geometry_preserves_moving_candidate_without_conflict_time():
     moving=motion();moving['distance_m']=125.
     original=evaluate(motion=moving)
     screened=evaluate(motion=moving,geometry_observation=obs(distance=125.))
@@ -406,12 +451,13 @@ def test_diagnostic_geometry_preserves_moving_candidate_and_conflict_time_requir
         assert screened['selected'][key]==original['selected'][key]
     moving['conflict_time_s']=None
     untimed=evaluate(motion=moving,geometry_observation=obs(distance=125.))
-    assert untimed['geometry_suitable'] and untimed['selected'] is None
-    assert not untimed['estimated_feasible']
+    assert untimed['geometry_suitable'] and untimed['selected']['lanelet_id']==10
+    assert untimed['estimated_feasible']
 
 
 def test_optional_search_has_bounded_fallback_and_keeps_existing_stop_contract():
-    p=ShoulderYieldDecision(Config(),enabled=True)
+    # The node replaces both radii by pull_over.detection_distance_m in this mode.
+    p=ShoulderYieldDecision(Config(yield_trigger_distance_m=150.),enabled=True)
     assert p.step(0,obs())=='none'
     assert p.step(.5,obs(sample_time=.5))=='none' and p.state=='SEARCHING_SHOULDER'
     assert p.step(.6,obs(sample_time=.6))=='request_stop' and p.state=='STOPPING'
@@ -436,8 +482,8 @@ def test_critical_distance_goes_directly_to_existing_stop():
 
 def test_disabled_optional_layer_retains_original_transition():
     p=ShoulderYieldDecision(Config(),enabled=False)
-    p.step(0,obs())
-    assert p.step(.5,obs(sample_time=.5))=='request_stop' and p.state=='STOPPING'
+    p.step(0,obs(distance=100.))
+    assert p.step(.5,obs(distance=100.,sample_time=.5))=='request_stop' and p.state=='STOPPING'
 
 
 def test_disabled_fallback_never_acquires_new_hold():
@@ -462,3 +508,305 @@ def test_vehicle_and_planner_limits_are_read_only_and_not_guessed(tmp_path):
     assert result['width']==2.02 and result['length']==pytest.approx(5.179)
     assert before==(vehicle.read_bytes(),planner.read_bytes())
     with pytest.raises(OSError): load_limits(tmp_path/'missing',planner)
+
+
+# ---- two admissible approach geometries: behind/same direction, ahead/opposite ----
+
+def long_snapshot():
+    s = snapshot()
+    s['lanes']['2'] = lane(200, 1500, 0)
+    return s
+
+
+def test_behind_same_direction_case_is_numerically_unchanged():
+    result = tracked_motion()
+    assert result['reliable'] and result['converging'] and result['approaching_from_behind']
+    assert not result['approaching_from_ahead'] and result['reason'] == ''
+    assert result['longitudinal_m'] == -130. and result['closing_speed_mps'] == 2.
+    assert result['heading_error_rad'] == 0.
+    # min(distance, |longitudinal|) / max(track speed, closing speed), as before.
+    assert result['conflict_time_s'] == 130./5. == 26.
+    fast = tracked_motion(vx=20., ego_velocity=3.)
+    assert fast['closing_speed_mps'] == 17. and fast['conflict_time_s'] == 130./20.
+
+
+def test_head_on_ahead_closing_is_a_valid_approach():
+    result = tracked_motion(x=180., vx=-5.)
+    assert result['reliable'] and result['converging'] and result['approaching_from_ahead']
+    assert not result['approaching_from_behind'] and result['reason'] == ''
+    assert result['longitudinal_m'] == pytest.approx(30.)
+    assert result['closing_speed_mps'] == pytest.approx(-8.)      # sign convention unchanged
+    assert result['heading_error_rad'] == pytest.approx(math.pi)
+    # 30 m gap closed at the combined 8 m/s, not at the ambulance's 5 m/s alone.
+    assert result['conflict_time_s'] == pytest.approx(30./8.)
+    assert math.isfinite(result['conflict_time_s']) and result['conflict_time_s'] > 0
+
+
+@pytest.mark.parametrize('angle,valid', [(math.pi, True), (math.pi-.59, True), (math.pi+.59, True),
+                                         (math.pi-.61, False), (math.pi+.61, False)])
+def test_head_on_uses_the_existing_heading_tolerance_about_pi(angle, valid):
+    result = tracked_motion(x=180., vx=5.*math.cos(angle), vy=5.*math.sin(angle))
+    assert result['reliable']
+    assert result['approaching_from_ahead'] is valid and result['converging'] is valid
+    assert (result['conflict_time_s'] is not None) is valid
+    assert result['reason'] == ('' if valid else 'ambulance_heading_incompatible')
+
+
+def test_head_on_with_stationary_ego_uses_ambulance_speed():
+    result = tracked_motion(x=180., vx=-5., ego_velocity=0.)
+    assert result['approaching_from_ahead'] and result['closing_speed_mps'] == pytest.approx(-5.)
+    assert result['conflict_time_s'] == pytest.approx(6.)
+
+
+@pytest.mark.parametrize('values,reason', [
+    (dict(x=180., vx=5.), 'ambulance_not_behind'),                 # ahead, same direction
+    (dict(x=180., vx=2.), 'ambulance_not_behind'),                 # ahead, same direction, slower
+    (dict(x=20., vx=-5.), 'ambulance_heading_incompatible'),       # behind, opposite direction
+    (dict(x=20., vx=2.), 'ambulance_not_closing'),                 # behind, falling back
+    (dict(x=150., vx=-5.), 'ambulance_heading_incompatible'),      # abeam, not ahead
+    (dict(x=180., vx=0., vy=5.), 'ambulance_heading_incompatible'),   # crossing ahead
+    (dict(x=180., vx=0., vy=-5.), 'ambulance_heading_incompatible'),
+    (dict(x=20., vx=0., vy=5.), 'ambulance_heading_incompatible'),    # crossing behind
+    (dict(x=180., vx=-3., vy=4.), 'ambulance_heading_incompatible'),  # oblique, beyond tolerance
+])
+def test_non_converging_geometries_have_no_conflict_time_but_are_admitted(values, reason):
+    result = tracked_motion(**values)
+    assert result['reliable'] and result['reason'] == reason
+    assert not result['converging'] and not result['approaching_from_behind']
+    assert not result['approaching_from_ahead'] and result['conflict_time_s'] is None
+    admitted_on_distance(result)
+
+
+@pytest.mark.parametrize('values,reason', [
+    (dict(y=8., x=180., vx=-5.), 'ambulance_outside_ego_road_corridor'),
+    (dict(reliable=False, x=180., vx=-5.), 'relative_motion_tracking_unavailable'),
+    (dict(x=180., vx=-.099), 'relative_motion_speed_below_minimum'),
+    (dict(x=180., vx=-5., route_ids=[2, 1]), 'relative_motion_route_geometry_unknown'),
+    (dict(x=180., vx=-5., route_ids=[1, 99]), 'relative_motion_route_geometry_unknown'),
+    (dict(x=180., vx=-5., ego=NS(x=150., y=50.)), 'relative_motion_ego_map_unknown'),
+])
+def test_head_on_heading_does_not_bypass_tracking_route_or_corridor_checks(values, reason):
+    result = tracked_motion(**values)
+    assert not result['reliable'] and result['reason'] == reason
+    assert not result['converging'] and not result['approaching_from_ahead']
+    assert result['conflict_time_s'] is None
+    admitted_on_distance(result)
+
+
+@pytest.mark.parametrize('kind', ['opposing_lane', 'disconnected_parallel', 'overlapping', 'intersection'])
+def test_head_on_on_opposing_disconnected_or_ambiguous_geometry_fails_closed(kind):
+    s = snapshot()
+    y = 3.5
+    if kind == 'opposing_lane':            # a mapped oncoming lanelet that matches the SRM better
+        s['lanes']['3'] = lane(0, 200, 3.5); s['lanes']['3']['center'].reverse()
+        reason = 'relative_motion_geometry_ambiguous'
+    elif kind == 'disconnected_parallel':
+        s['lanes']['3'] = lane(0, 200, 3.5)
+        reason = 'relative_motion_geometry_ambiguous'
+    elif kind == 'overlapping':
+        s['lanes']['3'] = lane(0, 200, .1); s['lanes']['3']['center'].reverse(); y = .05
+        reason = 'relative_motion_geometry_ambiguous'
+    else:
+        s['lanes']['1']['intersection'] = True; y = 0.
+        reason = 'relative_motion_geometry_ambiguous'
+    result = tracked_motion(ShoulderSearch(s), x=180., y=y, vx=-5.)
+    assert not result['reliable'] and result['reason'] == reason
+    assert not result['converging'] and result['conflict_time_s'] is None
+    assert evaluate(s, motion=result)['selected'] is None
+
+
+def test_stale_track_is_rejected_for_a_head_on_ambulance():
+    from cuip_v2x_emergency_yield.emergency_tracker import EmergencyTracker
+    tracker = EmergencyTracker()
+    search = ShoulderSearch(snapshot())
+    ego = NS(x=150., y=0.)
+    for i in range(7):
+        tracker.update(1.+i*.1, 190.-i*.5, 0.)
+    fresh = relative_motion(search, tracker.estimate(1.6), ego, 0., 3., 37., route_ids=[1, 2])
+    assert fresh['approaching_from_ahead'] and fresh['converging']
+    stale = relative_motion(search, tracker.estimate(2.61), ego, 0., 3., 37., route_ids=[1, 2])
+    assert not stale['reliable'] and not stale['converging'] and stale['conflict_time_s'] is None
+
+
+def test_head_on_candidate_is_screened_when_geometry_and_timing_permit():
+    s = long_snapshot()
+    result = tracked_motion(ShoulderSearch(s), x=1400., vx=-5., ego=NS(x=0., y=0.))
+    assert result['approaching_from_ahead'] and result['conflict_time_s'] == pytest.approx(175.)
+    screened = evaluate(s, motion=result)
+    assert screened['selected']['lanelet_id'] == 10 and not screened['planning_available']
+    assert screened['selected']['estimated_required_time_s'] < result['conflict_time_s']
+    assert screened['selected_yield_behavior'] == 'in_lane_stop'
+    # Every other gate still applies to a valid head-on approach.
+    for obstacles in (None, [(150., -3.5, 1.)]):
+        assert evaluate(s, motion=result, obstacles=obstacles)['selected'] is None
+    blocked = long_snapshot()
+    blocked['lanes']['1']['right_shoulder_permissions']['10'] = False
+    assert evaluate(blocked, motion=result)['selected'] is None
+    narrow = long_snapshot()
+    narrow['shoulders']['10']['polygon'] = [[100,-2.9],[190,-2.9],[190,-4.1],[100,-4.1]]
+    assert evaluate(narrow, motion=result)['selected'] is None
+    junction = long_snapshot(); junction['lanes']['1']['intersection'] = True
+    assert evaluate(junction, motion=result)['selected'] is None
+
+
+def test_head_on_with_insufficient_conflict_time_is_reported_not_rejected():
+    s = long_snapshot()
+    result = tracked_motion(ShoulderSearch(s), x=400., vx=-15., ego=NS(x=0., y=0.))
+    assert result['approaching_from_ahead'] and result['converging']
+    assert result['conflict_time_s'] == pytest.approx(400./18.)
+    screened = evaluate(s, motion=result)
+    assert screened['selected']['lanelet_id'] == 10
+    row = screened['candidates'][0]
+    assert row['rejection_reasons'] == []
+    timing = row['safety_checks']['pre_arrival_timing']
+    assert timing['status'] == 'OK' and timing['evidence']['ambulance_timing'] == 'insufficient'
+
+
+def test_head_on_within_minimum_distance_is_rejected():
+    s = long_snapshot()
+    result = tracked_motion(ShoulderSearch(s), x=50., vx=-5., ego=NS(x=0., y=0.))
+    assert result['converging'] and result['distance_m'] == 50.
+    screened = evaluate(s, motion=result)
+    assert screened['selected'] is None
+    assert 'ambulance_within_minimum_distance' in screened['candidates'][0]['rejection_reasons']
+
+
+@pytest.mark.parametrize('change', [dict(converging=False), dict(reliable=False),
+    dict(converging=None), dict(converging='yes'), dict(converging=1)])
+def test_candidate_gate_does_not_read_reliable_or_converging(change):
+    m = motion(); m.update(change)
+    admitted_on_distance(m)
+    legacy = dict(reliable=True, approaching_from_behind=True, conflict_time_s=100., distance_m=450.)
+    admitted_on_distance(legacy)
+
+
+def test_candidate_gate_does_not_read_the_behind_flag():
+    m = motion(); m.update(approaching_from_behind=False, approaching_from_ahead=True)
+    assert evaluate(motion=m)['selected']['lanelet_id'] == 10
+
+
+# ---- lateral membership of the ego road corridor is no longer required ----
+
+@pytest.mark.parametrize('y', [-7.99, -3.5, 1.6, 3.5, 5., 7.99])
+def test_converging_ambulance_beside_the_route_is_not_rejected_for_corridor_membership(y):
+    # Outside the ego lane polygon (|y| > 1.5), e.g. where an oncoming lane runs.
+    search = ShoulderSearch(snapshot())
+    assert search.geometry.match(180., y, math.pi) is None
+    ahead = tracked_motion(search, x=180., y=y, vx=-5.)
+    assert ahead['reliable'] and ahead['converging'] and ahead['approaching_from_ahead']
+    assert ahead['reason'] == '' and ahead['longitudinal_m'] == pytest.approx(30.)
+    assert ahead['closing_speed_mps'] == pytest.approx(-8.)
+    assert ahead['conflict_time_s'] == pytest.approx(30./8.)
+    behind = tracked_motion(search, y=y)
+    assert behind['reliable'] and behind['converging'] and behind['approaching_from_behind']
+    assert behind['longitudinal_m'] == pytest.approx(-130.)
+    assert behind['conflict_time_s'] == pytest.approx(26.)
+
+
+@pytest.mark.parametrize('y', [8., -8., 12., 50.])
+def test_existing_8m_route_relevance_cap_is_unchanged(y):
+    for values in (dict(x=180., vx=-5.), dict()):
+        result = tracked_motion(y=y, **values)
+        assert not result['reliable'] and not result['converging']
+        assert result['reason'] == 'ambulance_outside_ego_road_corridor'
+        assert result['conflict_time_s'] is None
+        admitted_on_distance(result)
+
+
+@pytest.mark.parametrize('values,reason,reliable', [
+    (dict(x=180., vx=5.), 'ambulance_not_behind', True),               # moving away ahead
+    (dict(x=20., vx=-5.), 'ambulance_heading_incompatible', True),     # moving away behind
+    (dict(x=20., vx=2.), 'ambulance_not_closing', True),
+    (dict(x=180., vx=0., vy=5.), 'ambulance_heading_incompatible', True),   # crossing
+    (dict(x=180., vx=0., vy=-5.), 'ambulance_heading_incompatible', True),
+    (dict(x=180., vx=-3., vy=4.), 'ambulance_heading_incompatible', True),
+    (dict(x=180., vx=-5., reliable=False), 'relative_motion_tracking_unavailable', False),
+    (dict(x=180., vx=-.05), 'relative_motion_speed_below_minimum', False),
+    (dict(x=180., vx=-5., route_ids=[1, 99]), 'relative_motion_route_geometry_unknown', False),
+    (dict(x=-20., vx=5.), 'ambulance_outside_ego_road_corridor', False),    # beyond the mapped route
+])
+def test_motion_checks_beside_the_route_are_diagnostic_only(values, reason, reliable):
+    result = tracked_motion(y=5., **values)
+    assert result['reliable'] is reliable and result['reason'] == reason
+    assert not result['converging'] and result['conflict_time_s'] is None
+    admitted_on_distance(result)
+
+
+@pytest.mark.parametrize('kind', ['intersection', 'folded', 'missing_adjacency'])
+def test_indeterminate_road_geometry_still_fails_closed_beside_the_route(kind):
+    s = adjacent_snapshot()
+    values = dict(x=180., y=5., vx=-5.)
+    if kind == 'intersection':
+        s['lanes']['1']['intersection'] = True
+    elif kind == 'folded':
+        s['lanes']['1'].update(center=[[0, 0], [200, 0], [200, 4], [0, 4]],
+            polygon=[[0, -2], [202, -2], [202, 6], [0, 6]], following=[])
+        values.update(y=2., route_ids=[1])
+    else:
+        del s['lanes']['3']
+    result = tracked_motion(ShoulderSearch(s), **values)
+    assert not result['reliable'] and not result['converging']
+    assert result['conflict_time_s'] is None
+
+
+def test_opposing_lane_ambulance_still_passes_every_shoulder_check_to_be_selected():
+    s = long_snapshot()
+    result = tracked_motion(ShoulderSearch(s), x=1400., y=3.5, vx=-5., ego=NS(x=0., y=0.))
+    assert result['reliable'] and result['approaching_from_ahead'] and result['converging']
+    screened = evaluate(s, motion=result)
+    assert screened['selected']['lanelet_id'] == 10 and not screened['planning_available']
+    for obstacles in (None, [(150., -3.5, 1.)]):
+        assert evaluate(s, motion=result, obstacles=obstacles)['selected'] is None
+    for change in ('permission', 'narrow', 'intersection', 'crosswalk', 'no_shoulder'):
+        other = long_snapshot()
+        if change == 'permission':
+            other['lanes']['1']['right_shoulder_permissions']['10'] = False
+        elif change == 'narrow':
+            other['shoulders']['10']['polygon'] = [[100,-2.9],[190,-2.9],[190,-4.1],[100,-4.1]]
+        elif change == 'intersection':
+            other['shoulders']['10']['intersection'] = True
+        elif change == 'crosswalk':
+            other['crosswalks'] = [[[120,-8],[125,-8],[125,3],[120,3]]]
+        else:
+            other['lanes']['1']['right_shoulders'] = []
+        assert evaluate(other, motion=result)['selected'] is None, change
+    # Too close in time is reported only; inside the minimum ambulance distance rejects.
+    fast = tracked_motion(ShoulderSearch(s), x=400., y=3.5, vx=-15., ego=NS(x=0., y=0.))
+    assert fast['converging']
+    assert evaluate(s, motion=fast)['candidates'][0]['rejection_reasons'] == []
+    near = tracked_motion(ShoulderSearch(s), x=49., y=3.5, vx=-5., ego=NS(x=0., y=0.))
+    assert near['converging'] and 'ambulance_within_minimum_distance' in evaluate(
+        s, motion=near)['candidates'][0]['rejection_reasons']
+
+
+# ---- request placement for Goal Planner's forward goal search (2026-11-16) ----
+
+def test_target_leaves_goal_planner_forward_window_inside_the_admissible_shoulder():
+    lim=dict(limits(),goal_search_forward=40.)
+    result=evaluate(limits=lim)
+    timing=result['selected']['safety_checks']['pre_arrival_timing']['evidence']
+    assert timing['target_selection_rule']=='goal_planner_forward_window'
+    last=timing['last_admissible_route_distance_m']
+    # The farthest request whose 40 m forward window ends at an admissible pose.
+    assert last-40.-2. < result['route_distance_m'] <= last-40.
+    assert timing['goal_search_forward_m']==40.
+
+
+def test_short_shoulder_falls_back_to_the_position_fraction():
+    lim=dict(limits(),goal_search_forward=200.)     # longer than any admissible span
+    result=evaluate(limits=lim)
+    timing=result['selected']['safety_checks']['pre_arrival_timing']['evidence']
+    assert timing['target_selection_rule']=='target_position_fraction'
+    assert timing['selected_target_index']==round(.5*(timing['admissible_target_count']-1))
+
+
+def test_unknown_goal_search_window_uses_the_position_fraction():
+    timing=evaluate()['selected']['safety_checks']['pre_arrival_timing']['evidence']
+    assert timing['target_selection_rule']=='target_position_fraction' and timing['goal_search_forward_m'] is None
+
+
+def test_goal_search_window_is_read_from_the_planner_file(tmp_path):
+    vehicle=tmp_path/'vehicle.yaml'; planner=tmp_path/'planner.yaml'
+    vehicle.write_text('/**:\n  ros__parameters:\n    wheel_tread: 1.73\n    left_overhang: 0.1\n    right_overhang: 0.1\n    wheel_base: 3.089\n    front_overhang: 0.96\n    rear_overhang: 1.13\n    width: 2.02\n    length: 5.17\n')
+    planner.write_text('/**:\n  ros__parameters:\n    goal_planner:\n      goal_search:\n        parking_policy: right_side\n        forward_goal_search_length: 40.0\n      pull_over:\n        pull_over_velocity: 3.0\n        maximum_deceleration: 1.0\n        pull_over_prepare_length: 100.0\n        approximate_pull_over_distance: 20.0\n')
+    assert load_limits(vehicle,planner)['goal_search_forward']==40.
