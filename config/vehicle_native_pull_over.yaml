@@ -98,6 +98,8 @@
       modified_goal_untimed_extra_m: 7.5
       # Pre-request current-plan validation horizon beyond the refuge distance.
       current_plan_check_extra_m: 30.0
+      # Return path/trajectory validated this far ahead of the ego when leaving the refuge.
+      return_check_horizon_m: 100.0
       # Ego this close to the owned refuge goal, fully in the refuge, has arrived.
       arrival_reach_m: 1.5
       # Approach until the Goal Planner refuge path: stalled without 1 m progress in 20 s; 180 s cap.

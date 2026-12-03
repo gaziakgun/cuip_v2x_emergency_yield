@@ -792,6 +792,8 @@ class NativeBridge:
             body=path_from_ego([pt['point'] for pt in points],pose,
                                heading_tolerance=f.c.heading_tolerance_rad)
             near=bool(body)
+            if kind=='return':
+                body=truncate_by_arc(body,f.c.return_check_horizon_m)
             trimmed=0
             if kind=='pull_over' and candidate['lanelet_id'] not in lane_ids:
                 body,trimmed=trim_goal_connection_tail(body,data.get('goal_pose',{}),f.c.approach_goal_reach_m)
@@ -834,6 +836,8 @@ class NativeBridge:
                                  heading_tolerance=f.c.heading_tolerance_rad)
             near=bool(points)
             beyond_stop=0
+            if kind=='return':
+                points=truncate_by_arc(points,f.c.return_check_horizon_m)
             if kind=='pull_over' and approach_path:
                 # Approach only (verified lane path, refuge path not yet output):
                 # the ego stops at the trajectory's first stopped point.

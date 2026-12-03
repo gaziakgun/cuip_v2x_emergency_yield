@@ -241,7 +241,12 @@ states in `native_pull_over.py`, not aliases for service success.
   before requesting a new route. The current plan is validated from the ego up to the
   screened refuge distance plus `current_plan_check_extra_m` (30 m): Autoware's
   lane path to a far mission goal can end with a short backtracking kink at that
-  goal (2.70 rad yaw step seen live on 2026-11-16) that the ego never reaches. After the request, a different published route,
+  goal (2.70 rad yaw step seen live on 2026-11-16) that the ego never reaches.
+  Leaving the refuge, the return path and trajectory are validated up to
+  `return_check_horizon_m` (100 m) ahead of the ego, every cycle, and must still
+  end on a route lane along its heading: the full ~300 m behavior path reached a
+  0.1 rad lanelet kink on edney_fhwa whose 0.2 m validation margin blocked every
+  departure (2026-12-03). After the request, a different published route,
   a safe modified goal, fresh behavior path and fresh trajectory must be observed.
   Service success or an old route republished with a new timestamp is insufficient.
 - Behavior/trajectory footprints and swept hulls must remain in the original route

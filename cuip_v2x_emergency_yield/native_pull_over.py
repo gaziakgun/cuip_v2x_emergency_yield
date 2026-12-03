@@ -72,6 +72,12 @@ class NativeConfig:
     # mission goal can carry a short backtracking kink at that goal (2026-11-16:
     # a 2.70 rad yaw step 0.2-0.4 m before it), which the ego never reaches.
     current_plan_check_extra_m: float = 30.
+    # Leaving the refuge (ENGAGING/RETURNING), the return path and trajectory are
+    # validated from the ego up to this arc length, re-checked every cycle: the
+    # shift back into the lane plus the stopping distance at the return speed.
+    # The full ~300 m behavior path reached a 0.1 rad lanelet kink on edney_fhwa
+    # (2026-12-03) whose 0.2 m validation margin blocked every departure.
+    return_check_horizon_m: float = 100.
     # Arrival in the refuge (2026-11-16): Goal Planner's lateral shift ends just
     # before its goal, so a pre-arrival stop is often impossible and Autoware
     # reaches ARRIVED (and STOP mode) with the full footprint in the refuge. An
