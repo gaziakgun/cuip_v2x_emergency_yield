@@ -19,6 +19,7 @@ from .native_safety import (target_pose, covered, pose_tuple, footprint, safe_pa
                             path_from_ego, prearrival_stop_ready, rejoins_route, ends_at,
                             arc_to_goal)
 from .shoulder_search import passage_evidence, available_time
+from .shoulder_rules import intersection_conflict
 from .routing_adapter import RoutingAdapter
 from .safety_diagnostics import checks, record, candidate_key, combine
 
@@ -83,6 +84,14 @@ def same_requested_goal(published, requested, vertical_tolerance):
 
 def candidate_identity(candidate):
     return digest({key: candidate[key] for key in ('lanelet_id', 'road_lanelet_id', 'goal_pose')})
+
+
+def _intersection_conflict(node, pose, limits, margin, road_margin):
+    """Intersection-proximity conflict of the vehicle footprint at pose, else None (shoulder_rules)."""
+    search = node.shoulder_search
+    features = search.snapshot.get('intersection_features', []) if search is not None else []
+    corners = [list(p) for p in footprint(pose, limits, margin, road_margin).exterior.coords][:-1]
+    return intersection_conflict(corners, features, node.search_config.intersection_clearance_m)
 
 
 class NativeBridge:
@@ -413,6 +422,9 @@ class NativeBridge:
                             vehicle_limits=n.shoulder_limits),source='native_safety.covered',scope='map')
                 if not contained:
                     reasons.append('target_footprint_not_contained')
+                conflict=_intersection_conflict(n,chosen['goal_pose'],n.shoulder_limits,margin,road_margin)
+                if conflict:
+                    reasons.append('near_intersection')
                 validation=None
                 if self.router.future is not None or any(v.state=='unknown' for v in self.router.ledger.values()):
                     reasons.append('routing_request_pending_or_unknown')
@@ -632,9 +644,14 @@ class NativeBridge:
                 expected_ids={item['id'] for s in original['segments'] for item in s['primitives']}
                 current_ids={item['id'] for s in data['segments'] for item in s['primitives']}
                 goal_contained=covered(goal,shoulder['polygon'],limits,margin,road_margin)
+                # A refined goal moved into the intersection clearance is not accepted either.
+                goal_conflict=_intersection_conflict(n,goal,limits,margin,road_margin) if goal_contained else None
+                goal_contained=bool(goal_contained and not goal_conflict)
                 record(safety,'full_footprint','OK' if goal_contained else 'REJECT',
-                       'Observed native goal full-footprint containment',
-                       dict(goal_pose=goal,margin_m=margin,required_margin_m=.30,road_side_margin_m=road_margin,vehicle_limits=limits),
+                       'Observed native goal full-footprint containment and intersection clearance',
+                       dict(goal_pose=goal,margin_m=margin,required_margin_m=.30,road_side_margin_m=road_margin,vehicle_limits=limits,
+                            intersection_conflict=None if not goal_conflict else
+                            dict(kind=goal_conflict[0],distance_m=round(goal_conflict[1],2))),
                        source='native_safety.covered',scope='runtime')
                 # Native-map elevation at the observed goal itself: a refined goal
                 # lies elsewhere on a sloped refuge (0.23 m over 19.4 m seen live).

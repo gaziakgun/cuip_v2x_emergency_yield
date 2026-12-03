@@ -12,6 +12,12 @@ import yaml
 
 from .road_geometry import RoadGeometry, in_polygon, project
 from .safety_diagnostics import checks, record
+from .shoulder_rules import (DEFAULT_ALLOWED_BOUNDARY_SUBTYPES, DEFAULT_ALLOWED_BOUNDARY_TYPES,
+                             DEFAULT_REJECTED_BOUNDARY_TYPES, DEFAULT_REJECTED_TURN_DIRECTIONS,
+                             apply_map_rules, crossing_road, intersection_conflict)
+
+LIST_FIELDS = ('allowed_boundary_types', 'allowed_boundary_subtypes', 'rejected_boundary_types',
+               'rejected_turn_directions')
 
 
 PLANNING_BLOCKER = ('native_goal_and_start_planners_present_but_temporary_shoulder_route_'
@@ -35,10 +41,32 @@ class SearchConfig:
     # 3.5 m shoulder (2026-11-16). Front, rear and the outer side keep boundary_margin_m;
     # a value above boundary_margin_m has no effect.
     road_side_margin_m: float = .1
+    # Shared road <-> shoulder boundary (shoulder_rules.py): painted lines of an
+    # allowed type and subtype may be crossed; the rejected types are labelled
+    # physical_barrier/virtual; any other type is rejected as not allowed.
+    allowed_boundary_types: tuple = DEFAULT_ALLOWED_BOUNDARY_TYPES
+    allowed_boundary_subtypes: tuple = DEFAULT_ALLOWED_BOUNDARY_SUBTYPES
+    rejected_boundary_types: tuple = DEFAULT_REJECTED_BOUNDARY_TYPES
+    # Road/shoulder lanelets with these turn_direction values are rejected;
+    # 'straight' and no tag are accepted, other values fail closed.
+    rejected_turn_directions: tuple = DEFAULT_REJECTED_TURN_DIRECTIONS
+    # Footprint clearance to intersection areas, left/right turn lanelets and stop lines.
+    intersection_clearance_m: float = 10.
 
     def __post_init__(self):
+        for key in LIST_FIELDS:
+            value = getattr(self, key)
+            if isinstance(value, str) or not all(isinstance(v, str) and v for v in value):
+                raise ValueError(key+' must be a list of non-empty strings')
+            object.__setattr__(self, key, tuple(value))
+        if set(self.allowed_boundary_types) & set(self.rejected_boundary_types):
+            raise ValueError('a boundary type cannot be both allowed and rejected')
+        if not self.allowed_boundary_types or not self.allowed_boundary_subtypes:
+            raise ValueError('allowed boundary type and subtype lists must not be empty')
+        if set(self.rejected_turn_directions) & {'straight', ''}:
+            raise ValueError('straight (or untagged) lanelets cannot be rejected by turn_direction')
         if any(not math.isfinite(v) or v <= 0 for k, v in self.__dict__.items()
-               if k != 'target_position_fraction'):
+               if k != 'target_position_fraction' and k not in LIST_FIELDS):
             raise ValueError('shoulder screening parameters must be finite and positive')
         if not (math.isfinite(self.target_position_fraction) and 0 <= self.target_position_fraction <= 1):
             raise ValueError('target_position_fraction must lie in [0, 1]')
@@ -132,6 +160,7 @@ def geometry_status(evaluated=False, reasons=()):
 
 class ShoulderSearch:
     def __init__(self, snapshot, config=SearchConfig()):
+        apply_map_rules(snapshot, config)
         self.geometry = RoadGeometry(snapshot)
         self.snapshot, self.config = snapshot, config
         self.shoulders = {int(k): v for k,v in snapshot.get('shoulders', {}).items()}
@@ -226,8 +255,12 @@ class ShoulderSearch:
                             route_remaining=remaining), source='map_observer/ShoulderSearch.evaluate')
                 row.update(native_lane_type=shoulder.get('native_lane_type', 'shoulder'),
                            simulation_refuge=shoulder.get('simulation_refuge', False))
-                if road.get('intersection') or shoulder.get('intersection'):
-                    reasons.append('intersection_or_turn_lane')
+                for lane in (road, shoulder):
+                    if lane.get('intersection'):
+                        # Raw-field snapshots carry the specific rule; older ones only the flag.
+                        reason = lane.get('intersection_reason') or 'intersection_or_turn_lane'
+                        if reason not in reasons:
+                            reasons.append(reason)
                 if any(overlaps(shoulder['polygon'], crosswalk)
                        for crosswalk in self.snapshot.get('crosswalks', [])):
                     reasons.append('crosswalk_overlap')
@@ -261,8 +294,9 @@ class ShoulderSearch:
                 # Geometry may fit while crossing remains prohibited or unknown.
                 # Permission affects candidate selection, not the geometry diagnostic.
                 if permission is not True:
-                    reasons.append('shoulder_crossing_prohibited' if permission is False else
-                                   'shoulder_crossing_permission_unknown')
+                    specific = road.get('right_shoulder_boundary_reasons', {}).get(str(shoulder_id))
+                    reasons.append(specific or ('shoulder_crossing_prohibited' if permission is False else
+                                                'shoulder_crossing_permission_unknown'))
                 # Distance-only admission: a confirmed SRM inside the trigger radius
                 # is enough. Ambulance speed, heading and closing are not required;
                 # relative motion is diagnostic only (and timing below likewise).
@@ -288,6 +322,9 @@ class ShoulderSearch:
                 station += min(self.config.sample_interval_m/2, max(0., (end_station-station)/2))
                 found_fit = False
                 footprint_tested = 0
+                near_samples = crossed_samples = 0
+                nearest_conflict = crossed_by = None
+                features = self.snapshot.get('intersection_features', [])
                 fits = []
                 while station <= end_station:
                     x,y,yaw = point_at(shoulder['center'], station)
@@ -303,6 +340,18 @@ class ShoulderSearch:
                     footprint_tested += 1
                     if not all(in_polygon(shoulder['polygon'],*p) for p in footprint) or any(
                             intersects(a,b,c,d) for a,b in edges(footprint) for c,d in edges(shoulder['polygon'])):
+                        continue
+                    # Intersection proximity and side roads/driveways crossing the
+                    # shoulder are judged per footprint, not per shoulder.
+                    conflict = intersection_conflict(footprint, features, self.config.intersection_clearance_m)
+                    if conflict:
+                        near_samples += 1
+                        nearest_conflict = min(nearest_conflict or conflict, conflict, key=lambda c: c[1])
+                        continue
+                    crossing = crossing_road(footprint, self.geometry.lanes, ident)
+                    if crossing is not None:
+                        crossed_samples += 1
+                        crossed_by = crossed_by or crossing
                         continue
                     found_fit = True
                     # The ego drives to the target at the pull-over speed; a slower
@@ -381,9 +430,23 @@ class ShoulderSearch:
                     record(safety, 'full_footprint', 'REJECT', 'No evaluated full-vehicle footprint fits the shoulder',
                            dict(samples_checked=footprint_tested, margin_m=self.config.boundary_margin_m,
                                 required_margin_m=.30, vehicle_limits=limits))
+                row.update(intersection_clearance_m=self.config.intersection_clearance_m,
+                           samples_near_intersection=near_samples, samples_crossed_by_road=crossed_samples,
+                           nearest_intersection_feature=None if nearest_conflict is None else
+                           dict(kind=nearest_conflict[0], distance_m=round(nearest_conflict[1], 2)),
+                           crossing_road_lanelet_id=crossed_by)
                 if not row['accepted'] and not reasons:
-                    reasons.append('insufficient_time_or_prepare_distance' if found_fit else
-                                   'no_forward_target_fits_vehicle_envelope')
+                    if not found_fit and near_samples:
+                        reasons.append('near_intersection')
+                    if not found_fit and crossed_samples:
+                        reasons.append('shoulder_crossed_by_road_lanelet')
+                    if not reasons:
+                        reasons.append('insufficient_time_or_prepare_distance' if found_fit else
+                                       'no_forward_target_fits_vehicle_envelope')
+                    if diagnostic and not row['geometry_suitable']:
+                        for reason in ('near_intersection', 'shoulder_crossed_by_road_lanelet'):
+                            if reason in reasons and reason not in geometry_reasons:
+                                geometry_reasons.append(reason)
             offset += road_length
         if not result['candidates']:
             result['safety_checks'] = checks(status='BLOCKED', reason='No candidate shoulder exists for evaluation')

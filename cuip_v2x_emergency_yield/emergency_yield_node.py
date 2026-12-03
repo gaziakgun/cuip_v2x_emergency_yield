@@ -90,7 +90,9 @@ class EmergencyYieldNode(Node):
                          # Swept-body margin while entering/leaving the refuge (moving).
                          'pull_over.maneuver_sweep_margin_m': .2,
                          'pull_over.map_timeout_s': 3.})
-        defaults.update({'pull_over.'+k: v for k,v in SearchConfig().__dict__.items()})
+        # Tuples become ROS string-array parameters (shoulder_rules type lists).
+        defaults.update({'pull_over.'+k: (list(v) if isinstance(v, tuple) else v)
+                         for k,v in SearchConfig().__dict__.items()})
         defaults.update(NATIVE_DEFAULTS)
         self.p = {key: self.declare_parameter(key, value).value for key, value in defaults.items()}
         for key in ('srm_timeout_s', 'control_update_rate_hz', 'input_timeout_s'):

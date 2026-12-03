@@ -131,6 +131,18 @@
       target_position_fraction: 0.5
       # Shoulder containment margin on the side facing the road (capped at boundary_margin_m).
       road_side_margin_m: 0.1
+      # Shoulder eligibility (shoulder_rules.py, README "Shoulder eligibility"):
+      # the shared road<->shoulder boundary must be a painted line of an allowed
+      # type and subtype (a solid edge line may be crossed to yield); physical
+      # barriers, virtual and unknown types are rejected. turn_direction left/right
+      # rejects a lanelet, straight is accepted. Footprints closer than
+      # intersection_clearance_m to a stop line, intersection_area or lanelet
+      # conflict area are not admissible.
+      allowed_boundary_types: [line_thin, line_thick]
+      allowed_boundary_subtypes: [solid, dashed]
+      rejected_boundary_types: [road_border, curbstone, guard_rail, wall, fence, virtual, keepout, stop_line, zebra_marking, pedestrian_marking, bike_marking]
+      rejected_turn_directions: [left, right]
+      intersection_clearance_m: 10.0
       heading_tolerance_rad: 0.6
       vehicle_info_file: ''
       planner_parameters_file: ''

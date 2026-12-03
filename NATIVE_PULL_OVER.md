@@ -218,9 +218,12 @@ states in `native_pull_over.py`, not aliases for service success.
   admission), moving away on either side counts. A stationary or untracked
   ambulance never proves passage; operator recovery is required.
 - Candidate selection uses the existing forward route/map search, not fixed lanelet
-  IDs. A shared native boundary with explicit `lane_change=yes` is required for
-  native execution. Observer metadata adds actual shoulder centerline elevation,
-  crossing permission and the existing parking/refuge distinction. Maps are not edited.
+  IDs. Since 2026-12-03 the shared native boundary must be a painted line of an
+  allowed type (`pull_over.allowed_boundary_types`, default line_thin/line_thick,
+  solid or dashed); physical barriers, virtual and unknown types are rejected. The
+  earlier explicit `lane_change=yes` requirement is gone (README, "Shoulder
+  eligibility"). Observer metadata adds actual shoulder centerline elevation, raw
+  boundary/turn facts and the existing parking/refuge distinction. Maps are not edited.
 - Before a route request, the complete published LaneletRoute (UUID, start, goal,
   segments, every alternative and goal-modification permission) is serialized into
   an immutable mission snapshot. Return trims passed prefix sections at the unique
@@ -427,7 +430,7 @@ Updated integration files:
 
 - `cuip_v2x_emergency_yield/emergency_yield_node.py`: optional native orchestration,
   default legacy fallback, reset inhibition and additive status.
-- `src/map_observer.cpp`: read-only crossing permission and native centerline Z metadata.
+- `src/map_observer.cpp`: read-only raw boundary type/subtype, turn_direction, intersection areas, stop lines and native centerline Z metadata (policy in `shoulder_rules.py`).
 - `launch/emergency_yield.launch.py`, `config/emergency_yield.yaml`: default-off native overrides.
 - `CMakeLists.txt`, `package.xml`: production build/test registration and dependencies.
 - `README.md`, `SHOULDER_PULL_OVER.md`, `NATIVE_PULL_OVER.md`: scope and current limitations.
