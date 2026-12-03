@@ -17,6 +17,7 @@ from .shoulder_rules import (DEFAULT_ALLOWED_BOUNDARY_SUBTYPES, DEFAULT_ALLOWED_
                              apply_map_rules, crossing_road, intersection_conflict,
                              nearby_map_context)
 
+TARGET_DISTANCE_POLICIES = ('prepare_length', 'goal_planner_request')
 LIST_FIELDS = ('allowed_boundary_types', 'allowed_boundary_subtypes', 'rejected_boundary_types',
                'rejected_turn_directions')
 
@@ -53,6 +54,25 @@ class SearchConfig:
     rejected_turn_directions: tuple = DEFAULT_REJECTED_TURN_DIRECTIONS
     # Footprint clearance to intersection areas, left/right turn lanelets and stop lines.
     intersection_clearance_m: float = 10.
+    # Nearby shoulders only (2026-12-03): a candidate whose usable segment starts
+    # farther than this along the route from the ego is rejected as too_far.
+    # The default (the search horizon) disables the limit.
+    max_shoulder_distance_m: float = 4000.
+    # Minimum distance to the requested target:
+    #  prepare_length: Goal Planner's pull_over_prepare_length (legacy, 100 m on
+    #    edney: the target is 100-126 m ahead and the approach takes ~33 s at 3 m/s);
+    #  goal_planner_request: what Goal Planner itself needs to plan the shift:
+    #    slowing from the current speed to the approach speed, then 1.2 x the stop
+    #    distance at the approach speed plus approximate_pull_over_distance
+    #    (GoalPlannerModule::calcModuleRequestLength), all at Goal Planner's
+    #    maximum_deceleration; the nearest admissible target is requested.
+    #    pull_over_prepare_length only starts Goal Planner's candidate
+    #    precomputation (immediately for a nearer goal).
+    target_distance_policy: str = 'prepare_length'
+    # Approach speed until Goal Planner takes over: > 0 caps the ego at this speed
+    # (the node publishes it as a velocity limit); 0 keeps the current speed and
+    # relies on the distance policy above for a comfortable deceleration.
+    approach_speed_mps: float = 3.
 
     def __post_init__(self):
         for key in LIST_FIELDS:
@@ -66,8 +86,14 @@ class SearchConfig:
             raise ValueError('allowed boundary type and subtype lists must not be empty')
         if set(self.rejected_turn_directions) & {'straight', ''}:
             raise ValueError('straight (or untagged) lanelets cannot be rejected by turn_direction')
+        if self.target_distance_policy not in TARGET_DISTANCE_POLICIES:
+            raise ValueError('target_distance_policy must be one of '+', '.join(TARGET_DISTANCE_POLICIES))
+        if not (isinstance(self.approach_speed_mps, (int, float)) and math.isfinite(self.approach_speed_mps)
+                and self.approach_speed_mps >= 0):
+            raise ValueError('approach_speed_mps must be finite and >= 0 (0 = current speed)')
         if any(not math.isfinite(v) or v <= 0 for k, v in self.__dict__.items()
-               if k != 'target_position_fraction' and k not in LIST_FIELDS):
+               if k not in ('target_position_fraction', 'target_distance_policy', 'approach_speed_mps')
+               and k not in LIST_FIELDS):
             raise ValueError('shoulder screening parameters must be finite and positive')
         if not (math.isfinite(self.target_position_fraction) and 0 <= self.target_position_fraction <= 1):
             raise ValueError('target_position_fraction must lie in [0, 1]')
@@ -345,6 +371,13 @@ class ShoulderSearch:
                     reasons.append('insufficient_shoulder_length')
                     if diagnostic:
                         geometry_reasons.append('insufficient_shoulder_length')
+                # Nearby shoulders only: route distance to the start of the usable
+                # segment (the first station a full footprint could occupy).
+                usable_start = point_at(shoulder['center'], limits['rear']+self.config.boundary_margin_m)
+                start_distance = max(0., offset+project(road['center'], *usable_start[:2])['station'])
+                row['usable_start_route_distance_m'] = round(start_distance, 2)
+                if start_distance > self.config.max_shoulder_distance_m:
+                    reasons.append('too_far')
                 if reasons and not (diagnostic and not geometry_reasons):
                     continue
                 # Sample actual centerline; containment includes the full asymmetric
@@ -390,11 +423,19 @@ class ShoulderSearch:
                     found_fit = True
                     # The ego drives to the target at the pull-over speed; a slower
                     # ego first accelerates to it (bounded by the deceleration limit).
-                    speed = limits['velocity']
-                    stop_distance = ego[3]**2/(2*limits['deceleration'])
-                    required = (distance/speed + max(0., speed-ego[3])/limits['deceleration'] +
-                                ego[3]/limits['deceleration'] +
+                    speed = (self.config.approach_speed_mps if self.config.approach_speed_mps > 0
+                             else max(ego[3], limits['velocity']))
+                    decel = limits['deceleration']
+                    stop_distance = ego[3]**2/(2*decel)
+                    required = (distance/speed + max(0., speed-ego[3])/decel +
+                                ego[3]/decel +
                                 limits['maneuver_length']/limits['velocity'] + self.config.safety_margin_s)
+                    if self.config.target_distance_policy == 'goal_planner_request':
+                        approach = min(ego[3], speed)
+                        minimum_target = (max(0., ego[3]**2-approach**2)/(2*decel)
+                                          + 1.2*approach**2/(2*decel) + limits['maneuver_length'])
+                    else:
+                        minimum_target = limits['prepare_length']
                     timing = dict(route_distance_m=distance, required_time_s=required,
                                   available_time_s=available,
                                   stationary_ego_conflict_time_s=motion.get('conflict_time_s'),
@@ -403,8 +444,11 @@ class ShoulderSearch:
                                   prepare_length_m=limits['prepare_length'],
                                   deceleration_mps2=limits['deceleration'],
                                   maneuver_length_m=limits['maneuver_length'],
-                                  pull_over_velocity_mps=limits['velocity'])
-                    if distance < max(stop_distance, limits['prepare_length']):
+                                  pull_over_velocity_mps=limits['velocity'],
+                                  target_distance_policy=self.config.target_distance_policy,
+                                  minimum_target_distance_m=round(minimum_target, 2),
+                                  approach_speed_mps=self.config.approach_speed_mps)
+                    if distance < max(stop_distance, minimum_target):
                         record(safety, 'pre_arrival_timing', 'REJECT',
                                'Evaluated target lacks stopping/preparation distance', timing)
                         continue
@@ -421,8 +465,12 @@ class ShoulderSearch:
                     window = limits.get('goal_search_forward')
                     contained = ([i for i, fit in enumerate(fits) if fit[3] <= fits[-1][3]-window]
                                  if window else [])
+                    nearest = self.config.target_distance_policy == 'goal_planner_request'
                     if contained:
-                        index, rule = contained[-1], 'goal_planner_forward_window'
+                        # Nearest (goal_planner_request) or farthest admissible pose
+                        # whose forward window stays admissible.
+                        index, rule = ((contained[0], 'nearest_goal_planner_forward_window') if nearest
+                                       else (contained[-1], 'goal_planner_forward_window'))
                     else:
                         index = min(len(fits)-1, max(0, round(self.config.target_position_fraction*(len(fits)-1))))
                         rule = 'target_position_fraction'

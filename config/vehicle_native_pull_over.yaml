@@ -146,6 +146,16 @@
       rejected_boundary_types: [road_border, curbstone, guard_rail, wall, fence, virtual, keepout, stop_line, zebra_marking, pedestrian_marking, bike_marking]
       rejected_turn_directions: [left, right]
       intersection_clearance_m: 10.0
+      # Nearby shoulders only (NATIVE_PULL_OVER.md). max_shoulder_distance_m:
+      # route distance to the start of a shoulder's usable segment; farther
+      # candidates are rejected as too_far (4000 = off). target_distance_policy:
+      # prepare_length (legacy: target >= pull_over_prepare_length ahead) or
+      # goal_planner_request (deceleration to the approach speed + Goal Planner's
+      # request length; nearest admissible target). approach_speed_mps: approach
+      # velocity limit (3.0 = pull_over_velocity); 0 = keep the current speed.
+      max_shoulder_distance_m: 4000.0
+      target_distance_policy: prepare_length
+      approach_speed_mps: 3.0
       heading_tolerance_rad: 0.6
       vehicle_info_file: ''
       planner_parameters_file: ''

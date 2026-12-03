@@ -564,8 +564,12 @@ class EmergencyYieldNode(Node):
                 and f.state in ('REQUESTING_PULL_OVER', 'PULLING_OVER') and f.route_attempted
                 and self.shoulder_limits):
             outcome = self.native.router.ledger.get(f'{f.session}:pull_over')
-            if outcome is not None and outcome.state in ('pending', 'accepted'):
-                desired = float(self.shoulder_limits['velocity'])
+            # pull_over.approach_speed_mps: > 0 caps the approach (default 3.0 =
+            # Goal Planner's pull_over_velocity); 0 keeps the current speed, the
+            # screening then requires room for a comfortable deceleration.
+            speed = float(self.search_config.approach_speed_mps)
+            if outcome is not None and outcome.state in ('pending', 'accepted') and speed > 0:
+                desired = speed
         if desired != self.velocity_limit:
             self.publish_velocity_limit(desired)
 
