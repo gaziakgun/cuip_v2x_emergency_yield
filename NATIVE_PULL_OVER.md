@@ -246,7 +246,12 @@ states in `native_pull_over.py`, not aliases for service success.
   `return_check_horizon_m` (100 m) ahead of the ego, every cycle, and must still
   end on a route lane along its heading: the full ~300 m behavior path reached a
   0.1 rad lanelet kink on edney_fhwa whose 0.2 m validation margin blocked every
-  departure (2026-12-03). After the request, a different published route,
+  departure (2026-12-03). While the ego drives the validated entry/exit
+  (PULLING_OVER, ENGAGING, RETURNING), its live footprint is checked with the
+  same `maneuver_sweep_margin_m` (0.2 m) the plan was swept with; other states
+  keep 0.3 m. With 0.3 m the node rejected, without grace, the plan it had just
+  accepted when the ego passed 0.25 m from an unmapped wedge at a shoulder end.
+  After the request, a different published route,
   a safe modified goal, fresh behavior path and fresh trajectory must be observed.
   Service success or an old route republished with a new timestamp is insufficient.
 - Behavior/trajectory footprints and swept hulls must remain in the original route

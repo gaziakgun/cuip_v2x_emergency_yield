@@ -131,8 +131,9 @@
       # within ambulance_object_match_m of the SRM track (none if ambiguous).
       exclude_ambulance_from_occupancy: true
       ambulance_object_match_m: 10.0
-      # Swept-body margin of the moving refuge entry/exit path and trajectory
-      # (parked footprint checks keep boundary_margin_m).
+      # Swept-body margin of the moving refuge entry/exit path and trajectory, and of
+      # the live ego footprint while driving it (PULLING_OVER, ENGAGING, RETURNING);
+      # approach, parked and waiting footprint checks keep boundary_margin_m.
       maneuver_sweep_margin_m: 0.2
       safety_margin_s: 5.0
       boundary_margin_m: 0.3

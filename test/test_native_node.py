@@ -985,3 +985,22 @@ def test_clear_failure_refused_in_dry_run(boundary):
     node=EmergencyYieldNode()
     result=node.clear_failure(Trigger.Request(),Trigger.Response())
     assert not result.success and 'dry-run' in result.message
+
+
+@pytest.mark.parametrize('state,contained',[('ENGAGING',True),('RETURNING',True),('PULLING_OVER',True),
+                                            ('WAITING_FOR_AMBULANCE',False),('REQUESTING_PULL_OVER',False)])
+def test_live_footprint_uses_the_sweep_margin_only_while_driving_the_maneuver(boundary,state,contained):
+    # Ego 0.25 m from the corridor edge (lane 1: |y| <= 1.5, width 2.02): inside the
+    # 0.2 m maneuver sweep margin, outside the 0.3 m parked margin (2026-12-03).
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    import copy
+    ego=copy.deepcopy(node.ego);ego.pose.pose.position.x=60.;ego.pose.pose.position.y=.24
+    node.on_ego(ego)
+    node.native.policy.state=state
+    node.native.make_input(1.,base)
+    check=node.native.runtime_safety['safety_checks']['full_footprint']
+    record=next(v for v in [check]+check.get('validations',[])
+                if v.get('reason')=='Current ego full-footprint corridor containment')
+    assert (record['status']=='OK')==contained
+    assert record['evidence']['margin_m']==(.2 if contained else .3)

@@ -40,6 +40,8 @@ DEFAULTS = {
     'native_pull_over.modified_goal_topic': '/planning/scenario_planning/modified_goal',
 }
 DEFAULTS.update({'native_pull_over.'+k:v for k,v in NativeConfig().__dict__.items()})
+# States in which the ego drives a validated refuge entry/exit plan.
+MANEUVER_STATES=('PULLING_OVER','ENGAGING','RETURNING')
 STATUS_TOPIC = '/v2x/emergency_yield/status'
 FAILURE_STATES = ('ERROR', 'FALLBACK_STOP')
 
@@ -775,9 +777,17 @@ class NativeBridge:
         road_polygons=[search.geometry.lanes[i]['polygon'] for i in road_ids if i in search.geometry.lanes]
         o.inside_return_road=any(covered(pose,poly,limits,margin) for poly in road_polygons)
         polygons=road_polygons+[shoulder['polygon']]
-        contained=unary_union([Polygon(poly) for poly in polygons]).covers(footprint(pose,limits,margin))
+        # While the ego drives a validated refuge entry/exit, its live footprint
+        # gets the margin that plan was swept with; otherwise (approach in lane,
+        # parked, waiting) the parked/footprint margin. Returning from a shoulder
+        # end the ego passed 0.25 m from an unmapped wedge and the 0.3 m check
+        # ended the departure with no grace (edney_fhwa, 2026-12-03).
+        moving=f.state in MANEUVER_STATES
+        corridor_margin=sweep_margin if moving else margin
+        contained=unary_union([Polygon(poly) for poly in polygons]).covers(footprint(pose,limits,corridor_margin))
         record(safety,'full_footprint','OK' if contained else 'REJECT','Current ego full-footprint corridor containment',
-               dict(pose=pose,margin_m=margin,required_margin_m=.30,vehicle_limits=limits),
+               dict(pose=pose,margin_m=corridor_margin,required_margin_m=.30,parked_margin_m=margin,
+                    maneuver_sweep_margin_applied=moving,vehicle_limits=limits),
                source='native_bridge.NativeBridge._make_input',scope='runtime')
         o.context_valid &= contained
         occupancy=n.obstacle_regions(ros_now)
