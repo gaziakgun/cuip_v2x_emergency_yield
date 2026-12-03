@@ -408,6 +408,155 @@ route intent/outcome, original/owned route identity and observed route/path/
 trajectory/shoulder/pass evidence. New state names replace the top-level state
 only when the native extension is explicitly enabled.
 
+## Nearby shoulders only (2026-12-03)
+
+### Parameters (`pull_over.*`)
+
+- `max_shoulder_distance_m` (default 4000 = off): a candidate is rejected as
+  `too_far` when the start of its usable segment (shoulder start plus rear
+  overhang and boundary margin, projected on the route) is further ahead of the
+  ego along the route. A shoulder the ego is already beside counts as 0 m.
+- `target_distance_policy`:
+  * `prepare_length` (default, legacy): the target is at least
+    `pull_over_prepare_length` (100 m) ahead, and the farthest admissible
+    target is requested.
+  * `goal_planner_request`: the target only needs room to slow from the
+    current speed to the approach speed at the comfortable deceleration, plus
+    Goal Planner's own request length (1.2 × stop distance at the approach
+    speed + `approximate_pull_over_distance`), and the nearest admissible
+    target is requested. `pull_over_prepare_length` only starts Goal Planner's
+    candidate precomputation; it is not a minimum target distance.
+- `approach_speed_mps` (default 3.0 = Goal Planner `pull_over_velocity`):
+  the external velocity limit while the request is pending or being executed.
+  0 keeps the current speed; the screening then requires the comfortable
+  deceleration distance from that speed.
+- No admissible candidate at trigger time: after the 0.5 s decision window the
+  node goes directly to the in-lane stop. No route is requested, so the
+  fallback-restore path is not involved.
+
+### Where the 33 s went (legacy policy, run 1, 2026-12-03 00:02 bag)
+
+| Phase | Time |
+|---|---|
+| SRM confirmation (EVALUATING → REQUESTING) | 0.5 s |
+| Approach to the target 126 m ahead until Goal Planner's refuge path is verified | 32.4 s (100 m, 27.4 s of it at 3.0 m/s) |
+| Goal Planner decision → PULLING_OVER | 0.1 s |
+| Lateral maneuver until stopped in the shoulder | 11.2 s (25.8 m) |
+| Total trigger → stopped | 44.3 s |
+
+The 33 s is the prepare-length approach at 3 m/s: the target has to be at least
+100 m ahead, and the approach limit holds the ego at 3 m/s for the whole of it.
+With `goal_planner_request` (run e, ego at 11.1 m/s, target 94.6 m ahead):
+approach 11.7 s (70.6 m, mostly decelerating), maneuver 10.5 s, total 22.8 s.
+
+### Sweep on edney_fhwa (planning simulator, lanelet ambulance)
+
+Setup:
+- The goal is sent when the ego has driven 270 m from the start pose. With an
+  initial gap of 140 m, inside the 150 m radius, the trigger is immediate.
+- The ambulance drives the original route's lane centerline
+  (`ambulance_path_source: lanelet`).
+- Ego 5 m/s is set by a sim-only velocity-limit sender.
+- Nearest usable shoulder at trigger: 2007400, with its usable start 61–68 m
+  ahead (it varies with ego speed). The shoulder beside the ego (2007690) is
+  too short for the timing.
+- Gap = ambulance distance behind the ego along the lane when the ego has been
+  stopped for 1 s; negative means it had already passed.
+
+| ego m/s | max_shoulder_distance_m | approach | ambulance m/s | outcome | route requested | trigger→stopped s | gap when stopped m |
+|---|---|---|---|---|---|---|---|
+| 11 | 30 | 3.0 | 6 | in-lane stop (direct) | no | 10.1 | 139.0 |
+| 11 | 30 | 3.0 | 10 | in-lane stop (direct) | no | 10.1 | 94.2 |
+| 11 | 30 | 3.0 | 15 | in-lane stop (direct) | no | 10.0 | 38.6 |
+| 11 | 30 | current | 6 | in-lane stop (direct) | no | 10.0 | 138.5 |
+| 11 | 30 | current | 10 | in-lane stop (direct) | no | 10.0 | 94.6 |
+| 11 | 30 | current | 15 | in-lane stop (direct) | no | 10.1 | 38.0 |
+| 11 | 60 | 3.0 | 6 | pull over | yes | 18.6 | 117.3 |
+| 11 | 60 | 3.0 | 10 | pull over | yes | 18.7 | 39.8 |
+| 11 | 60 | 3.0 | 15 | pull over, ambulance passed first | yes | 18.5 | -57.4 |
+| 11 | 60 | current | 6 | pull over | yes | 19.6 | 121.6 |
+| 11 | 60 | current | 10 | pull over | yes | 19.7 | 36.2 |
+| 11 | 60 | current | 15 | pull over, ambulance passed first | yes | 19.8 | -66.5 |
+| 11 | 100 | 3.0 | 6 | pull over | yes | 19.0 | 116.7 |
+| 11 | 100 | 3.0 | 10 | pull over | yes | 18.4 | 40.3 |
+| 11 | 100 | 3.0 | 15 | pull over, ambulance passed first | yes | 18.7 | -62.4 |
+| 11 | 100 | current | 6 | pull over | yes | 19.9 | 121.4 |
+| 11 | 100 | current | 10 | pull over | yes | 19.2 | 40.0 |
+| 11 | 100 | current | 15 | pull over, ambulance passed first | yes | 19.5 | -67.1 |
+| 5 | 30 | 3.0 | 6 | in-lane stop (direct) | no | 5.2 | 119.9 |
+| 5 | 30 | 3.0 | 10 | in-lane stop (direct) | no | 5.3 | 94.8 |
+| 5 | 30 | 3.0 | 15 | in-lane stop (direct) | no | 5.2 | 63.1 |
+| 5 | 30 | current | 6 | in-lane stop (direct) | no | 5.2 | 120.2 |
+| 5 | 30 | current | 10 | in-lane stop (direct) | no | 5.3 | 94.8 |
+| 5 | 30 | current | 15 | in-lane stop (direct) | no | 5.2 | 63.2 |
+| 5 | 60 | 3.0 | 6 | in-lane stop (direct) | no | 5.3 | 119.9 |
+| 5 | 60 | 3.0 | 10 | in-lane stop (direct) | no | 5.3 | 94.1 |
+| 5 | 60 | 3.0 | 15 | in-lane stop (direct) | no | 5.2 | 64.3 |
+| 5 | 60 | current | 6 | in-lane stop (direct) | no | 5.3 | 120.0 |
+| 5 | 60 | current | 10 | in-lane stop (direct) | no | 5.2 | 95.3 |
+| 5 | 60 | current | 15 | in-lane stop (direct) | no | 5.2 | 64.3 |
+| 5 | 100 | 3.0 | 6 | pull over | yes | 28.8 | 46.6 |
+| 5 | 100 | 3.0 | 10 | in-lane stop (fallback after request) | yes | 16.3 | 16.8 |
+| 5 | 100 | 3.0 | 15 | in-lane stop (fallback after request), ambulance passed first | yes | 10.6 | -3.8 |
+| 5 | 100 | current | 6 | pull over | yes | 26.4 | 60.9 |
+| 5 | 100 | current | 10 | in-lane stop (fallback after request) | yes | 17.2 | 16.2 |
+| 5 | 100 | current | 15 | in-lane stop (fallback after request), ambulance passed first | yes | 11.2 | -2.9 |
+
+Findings:
+- 30 m: no shoulder qualifies at this point; the node goes straight to the
+  in-lane stop without a route request (10 s from 11 m/s, 5 s from 5 m/s).
+- 60 m sits on the edge here: 2007400 qualifies only once the ego is within
+  60 m during the confirmation, which happened at 11 m/s and not at 5 m/s.
+- At 5 m/s with 100 m, the slow approach lets a 10 or 15 m/s ambulance reach
+  the 50 m critical distance before the maneuver, so the node falls back to the
+  in-lane stop (gap 16–17 m). The fallback-restore dwell handled it.
+- Approach speed: at 11 m/s, "current" was about 1 s slower, because the
+  comfortable-deceleration room pushes the target further out. At 5 m/s,
+  "current" was 2.4 s faster, with a 14 m larger gap at 6 m/s.
+
+### Is the 3.0 m/s approach limit still needed?
+
+- Not for Goal Planner. Within its request length it decelerates the ego to
+  `pull_over_velocity` (3 m/s) by itself at `maximum_deceleration`, and the
+  screening already includes that distance.
+- With `approach_speed_mps: 0` (current speed), the safety argument is:
+  * the target is accepted only if the ego can slow from its current speed at
+    the comfortable deceleration (1 m/s²) before Goal Planner's request
+    length, so Goal Planner never has to brake harder than its own limit;
+  * every abort (critical distance, lost plan, timing) is still an in-lane
+    moderate stop;
+  * the cost is a longer abort stop from a higher speed: about 60 m and 10 s
+    from 11 m/s, against about 4.5 m from 3 m/s. The ambulance may therefore be
+    closer when the ego comes to rest.
+- 3.0 m/s keeps aborts short. It cost nothing at 11 m/s in this sweep.
+
+### Recommendation (edney_fhwa)
+
+- Defaults: `target_distance_policy: goal_planner_request`,
+  `max_shoulder_distance_m: 100`, `approach_speed_mps: 3.0`.
+  `approach_speed_mps: 0` is reasonable for slow urban driving (≤ 5 m/s).
+- Supported ambulance speed with the 150 m radius:
+  * Support criterion used here: the ego is stopped in the shoulder while the
+    ambulance is still at least 2 s of its own travel behind.
+  * Ego at 11 m/s: up to 10 m/s (gap 36–40 m at the stop). A linear estimate
+    puts the limit at about 11 m/s.
+  * Ego at 5 m/s: up to 6 m/s (gap 47–61 m); at 10 m/s it falls back to the
+    in-lane stop. A linear estimate puts the limit at about 7 m/s.
+  * 15 m/s is not supported. At 11 m/s the ambulance passed 57–67 m before the
+    ego stopped.
+- Trigger radius needed for 15 m/s, with the same stop times and distances
+  (G − 15·t_stop + d_ego ≥ 2 s × 15 m/s):
+  * ego at 11 m/s (t_stop 18.6 s, 89 m driven): about 220 m;
+  * ego at 5 m/s (t_stop 26.4–28.8 s, about 79 m driven): about 350–385 m.
+
+  The release radius must be at least the trigger radius. Without a larger
+  radius, an in-lane stop is the only response that stops in time at 15 m/s
+  (gap 38 m from 11 m/s, 63 m from 5 m/s), but on a single-lane road it gives
+  the ambulance no lateral room.
+- Lateral clearance with the lanelet ambulance, pulled over in 2007400: 3.20 m
+  centre-to-centre, about 0.99 m edge-to-edge (ego half-width 1.01 m;
+  generator marker 2.4 m wide).
+
 ## Validation and limits
 
 Tests use mocked clients/futures or private-domain fixture services. No live
