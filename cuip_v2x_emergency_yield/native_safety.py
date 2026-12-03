@@ -138,18 +138,24 @@ def prearrival_stop_ready(points, ego_pose, goal_pose, shoulder, limits, margin,
         return finish(False, 'Native pre-arrival stopping validator rejected invalid geometry/data')
 
 
-def target_pose(candidate, shoulder):
-    target = candidate['target']
-    center = shoulder.get('center3d', [])
+def elevation_at(lane, x, y, what='native shoulder'):
+    """Native centerline elevation of a lanelet at the projection of (x, y)."""
+    center = lane.get('center3d', [])
     if len(center) < 2 or any(len(p)!=3 or not all(math.isfinite(v) for v in p) for p in center):
-        raise ValueError('native shoulder elevation unavailable')
-    station = project(shoulder['center'],target['x'],target['y'])['station']
+        raise ValueError(what+' elevation unavailable')
+    station = project(lane['center'],x,y)['station']
     z = center[-1][2]
     for a,b in zip(center,center[1:]):
         length = math.dist(a[:2],b[:2])
         if length > 0 and station <= length:
             z=a[2]+(b[2]-a[2])*station/length;break
         station-=length
+    return z
+
+
+def target_pose(candidate, shoulder):
+    target = candidate['target']
+    z = elevation_at(shoulder, target['x'], target['y'])
     yaw=target['yaw']
     return dict(position=dict(x=target['x'],y=target['y'],z=z),
                 orientation=dict(x=0.,y=0.,z=math.sin(yaw/2),w=math.cos(yaw/2)))

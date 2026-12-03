@@ -15,7 +15,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
 from .native_mission import digest, route_id, Mission, valid_pose, STAMP_ROUNDING_S
 from .native_pull_over import NativeConfig, NativeInput, NativePullOver
-from .native_safety import (target_pose, covered, pose_tuple, footprint, safe_path, truncate_by_arc,
+from .native_safety import (target_pose, elevation_at, covered, pose_tuple, footprint, safe_path, truncate_by_arc,
                             path_from_ego, prearrival_stop_ready, rejoins_route, ends_at,
                             arc_to_goal)
 from .shoulder_search import passage_evidence, available_time
@@ -60,13 +60,15 @@ GOAL_ROUNDING_POSITION_M = 1e-7
 GOAL_ROUNDING_ORIENTATION = 1e-12
 
 
-def same_requested_goal(published, requested, vertical_tolerance):
+def same_requested_goal(published, requested, vertical_tolerance, alternative_z=()):
     """Is the published route goal the unmodified requested goal?
 
     Autoware republishes the requested x, y and orientation unchanged except for
     floating-point rounding, and recomputes z from the map (0.47 mm on the live
     refuge). Horizontal pose and orientation must match to rounding level; z only
-    within the goal vertical tolerance.
+    within the goal vertical tolerance of the requested z or of an alternative
+    native-map elevation at that point (the route road lanelet: Mission Planner
+    takes the route lanelet height, 0.155 m above a sloped edney_fhwa shoulder).
     """
     try:
         p, r = published['position'], requested['position']
@@ -77,13 +79,23 @@ def same_requested_goal(published, requested, vertical_tolerance):
             return False
         return (all(abs(p[k]-r[k]) <= GOAL_ROUNDING_POSITION_M for k in ('x', 'y')) and
                 all(abs(po[k]-ro[k]) <= GOAL_ROUNDING_ORIENTATION for k in ('x', 'y', 'z', 'w')) and
-                abs(p['z']-r['z']) <= vertical_tolerance)
+                any(abs(p['z']-z) <= vertical_tolerance for z in (r['z'], *alternative_z)
+                    if isinstance(z, (int, float)) and math.isfinite(z)))
     except (KeyError, TypeError):
         return False
 
 
 def candidate_identity(candidate):
     return digest({key: candidate[key] for key in ('lanelet_id', 'road_lanelet_id', 'goal_pose')})
+
+
+def road_elevations(node, candidate, x, y):
+    """Native elevation of the candidate's road lanelet at (x, y), as a tuple (empty if unknown)."""
+    try:
+        road = node.shoulder_search.geometry.lanes[int(candidate['road_lanelet_id'])]
+        return (elevation_at(road, x, y, 'native road'),)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return ()
 
 
 def _intersection_conflict(node, pose, limits, margin, road_margin):
@@ -330,7 +342,11 @@ class NativeBridge:
                 event['header']['frame_id']==route['header']['frame_id']=='map' and
                 self.temporary_route_uuid is not None and
                 event['uuid']==route['uuid']==self.temporary_route_uuid and
-                same_requested_goal(route['goal_pose'],event['pose'],f.c.goal_vertical_tolerance_m) and
+                same_requested_goal(route['goal_pose'],event['pose'],f.c.goal_vertical_tolerance_m,
+                                    road_elevations(n,f.candidate,route['goal_pose']['position']['x'],
+                                                    route['goal_pose']['position']['y'])+
+                                    (target_pose(dict(target=dict(x=event['pose']['position']['x'],
+                                        y=event['pose']['position']['y'],yaw=0.)),shoulder)['position']['z'],)) and
                 covered(event['pose'],shoulder['polygon'],n.shoulder_limits,
                         max(.30,n.search_config.boundary_margin_m),
                         n.search_config.road_side_margin_m))
@@ -656,10 +672,12 @@ class NativeBridge:
                 # Native-map elevation at the observed goal itself: a refined goal
                 # lies elsewhere on a sloped refuge (0.23 m over 19.4 m seen live).
                 ez=target_pose(dict(target=dict(x=gx,y=gy,yaw=ga)),shoulder)['position']['z']
-                vertical_error=abs(gz-ez)
+                road_z=road_elevations(n,candidate,gx,gy)
+                vertical_error=min(abs(gz-z) for z in (ez,*road_z))
                 record(safety,'native_elevation','OK' if vertical_error<=f.c.goal_vertical_tolerance_m else 'REJECT',
-                       'Observed native goal elevation compared with the native-map elevation at that goal',
-                       dict(observed_goal_z_m=gz,map_z_m=ez,requested_target_z_m=tz,vertical_error_m=vertical_error,
+                       'Observed native goal elevation compared with the native-map shoulder and route-road elevation at that goal',
+                       dict(observed_goal_z_m=gz,map_z_m=ez,road_map_z_m=road_z[0] if road_z else None,
+                            requested_target_z_m=tz,vertical_error_m=vertical_error,
                             vertical_tolerance_m=f.c.goal_vertical_tolerance_m),
                        source='native_bridge.NativeBridge._make_input',scope='runtime')
                 shift=math.hypot(gx-tx,gy-ty)
@@ -709,7 +727,8 @@ class NativeBridge:
                 # cannot replace this UUID while the request is still pending.
                 uuid=data.get('uuid',{}).get('uuid',[])
                 if (self.temporary_route_uuid is None and
-                    same_requested_goal(data['goal_pose'], candidate['goal_pose'], f.c.goal_vertical_tolerance_m) and
+                    same_requested_goal(data['goal_pose'], candidate['goal_pose'], f.c.goal_vertical_tolerance_m,
+                                        road_elevations(n,candidate,candidate['target']['x'],candidate['target']['y'])) and
                     len(uuid)==16 and any(uuid) and
                     all(type(v) is int and 0<=v<=255 for v in uuid)):
                     self.temporary_route_uuid=copy.deepcopy(data['uuid'])

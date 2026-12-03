@@ -83,6 +83,16 @@ private:
         first = false;
         s << '"' << lane.id() << "\":{\"center\":[";
         points(lane.centerline());
+        // Road elevation: Autoware's mission planner gives a route goal the
+        // height of the route lanelet, not of the (possibly sloped) shoulder.
+        s << "],\"center3d\":[";
+        bool first_road_point = true;
+        for (const auto & point : lane.centerline()) {
+          if (!std::isfinite(point.z())) throw std::runtime_error("nonfinite road elevation");
+          if (!first_road_point) s << ',';
+          first_road_point = false;
+          s << '[' << point.x() << ',' << point.y() << ',' << point.z() << ']';
+        }
         s << "],\"polygon\":["; points(lane.polygon2d());
         s << "],\"following\":[";
         bool initial = true;

@@ -281,6 +281,11 @@ All fields are under `native_pull_over` in `config/emergency_yield.yaml`:
   timeout 5 s from Goal Planner handoff (see the approach phase below),
   execution timeout 60 s, stopped threshold 0.15 m/s.
 - Modified-goal tolerances: 0.5 m horizontal, 0.1 m vertical, 0.3 rad heading.
+  The vertical check accepts either the shoulder centerline height or the
+  route road lanelet's height at the goal's xy: Mission Planner gives the goal
+  the road lanelet's z (edney_fhwa's shoulders sit up to 0.15 m below the road).
+  Horizontal position and heading are never relaxed. The road height needs the
+  observer's road `center3d`; without it only the shoulder height is accepted.
 - Localization jump guard 2 m above displacement supported by observed motion.
 
 ### Approach phase until Goal Planner outputs the refuge path
