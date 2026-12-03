@@ -888,6 +888,12 @@ class EmergencyYieldNode(Node):
             # Operator recovery changes the route and mode on purpose; the policy
             # checks every step itself.
             return True
+        restore = getattr(f, 'fallback_restore', None)
+        if (f.state == 'FALLBACK_STOP' and restore is not None) or (f.state == 'ENGAGING' and restore == 'done'):
+            # In-lane fallback after a pull-over request: the pull-over route is
+            # cleared and the original mission set again at standstill under the
+            # own stop, then released; the policy checks every step itself.
+            return True
         if f.arrived and f.state in ('RESTORING_MISSION', 'ENGAGING'):
             # Automatic resume: the refuge route is cleared/replaced and the ego is
             # in STOP mode until engaged; the policy checks every step itself.

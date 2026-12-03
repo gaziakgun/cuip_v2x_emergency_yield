@@ -671,9 +671,13 @@ class NativeBridge:
             o.at_refuge_goal=bool(o.inside_shoulder and math.hypot(gx-x,gy-y)<=f.c.arrival_reach_m)
         except (ValueError,KeyError,TypeError):o.at_refuge_goal=False
         original=f.mission.data()
-        pending=f.state in ('REQUESTING_PULL_OVER','REQUESTING_RETURN','RESTORING_MISSION')
+        # In-lane fallback after a pull-over request: the original mission is put
+        # back in place (clear, set_return) and then verified as a return route.
+        restoring=f.state=='FALLBACK_STOP' and getattr(f,'fallback_restore',None) in ('clear','set')
+        restored=f.state=='FALLBACK_STOP' and getattr(f,'fallback_restore',None) in ('set','done')
+        pending=f.state in ('REQUESTING_PULL_OVER','REQUESTING_RETURN','RESTORING_MISSION') or restoring
         kind='return' if f.state in ('REQUESTING_RETURN','AWAITING_RESUME_CONFIRMATION','RETURNING',
-                                     'RESTORING_MISSION','ENGAGING') else 'pull_over'
+                                     'RESTORING_MISSION','ENGAGING') or restored else 'pull_over'
         allowed_id=f.owned_route_id or f.mission.identity
         if o.route_identity!=allowed_id and not (pending and o.route_version>f.request_route_version):o.unexpected_route=True
         if kind=='pull_over':
@@ -889,7 +893,10 @@ class NativeBridge:
         self.observation=self.make_input(ros_now,base)
         previous=(self.policy.state,self.policy.reason)
         intent=self.policy.step(time.monotonic(),self.observation)
-        if self.policy.state in FAILURE_STATES and (self.policy.state,self.policy.reason)!=previous:
+        restore_progress=(previous[0]==self.policy.state=='FALLBACK_STOP'
+                          and getattr(self.policy,'fallback_restore',None) is not None)
+        if (self.policy.state in FAILURE_STATES and (self.policy.state,self.policy.reason)!=previous
+                and not restore_progress):
             self.record_failure(previous[0],ros_now,base)
         if intent.kind in ('pull_over','return'):
             candidate=self.policy.candidate
@@ -924,6 +931,16 @@ class NativeBridge:
             data=(f.mission.remaining(f.recover_anchor) if intent.kind=='set_return' else {})
             self.router.submit(intent.key,intent.kind,data,time.monotonic(),
                 authorized=bool(authorized),
+                stop_pending=self.node.adapter.future is not None)
+        elif intent.kind in ('clear','set_return') and self.policy.state=='FALLBACK_STOP':
+            # In-lane fallback after a pull-over request: the policy checked
+            # standstill, the own accepted stop and that nothing is pending.
+            f=self.policy
+            restore_authorized=bool(authorized and self.observation.context_valid
+                                    and self.observation.stop_observed and self.observation.stop_accepted)
+            data=(f.mission.remaining(f.return_anchor) if intent.kind=='set_return' else {})
+            self.router.submit(intent.key,intent.kind,data,time.monotonic(),
+                authorized=restore_authorized,
                 stop_pending=self.node.adapter.future is not None)
         elif intent.kind in ('clear','set_return','engage'):
             # Automatic resume after an arrival: only for this encounter's own

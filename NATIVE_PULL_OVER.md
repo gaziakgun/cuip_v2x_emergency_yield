@@ -208,15 +208,27 @@ states in `native_pull_over.py`, not aliases for service success.
     without operator confirmation once the ambulance is confirmed outside the
     release radius and every release check holds (unchanged route, AUTONOMOUS,
     trajectory).
-  * After a route attempt (FALLBACK_STOP on the temporary refuge route): once the
-    ambulance is outside the yield radius for `passed_confirmation_s` (distance
-    only, like the legacy policy) with the ego stopped under the own hold,
-    RESTORING_MISSION changes the route back to the remaining original mission
-    from the ego's current original-route lanelet (`return_anchor_id`), verified
-    like a return route; ENGAGING then waits for a verified plan before releasing
-    (still AUTONOMOUS, the release is the departure) or engages if not
-    AUTONOMOUS, and completes on observed movement. An ambulance back inside the
-    radius, a refusal or a timeout is an ERROR that re-takes the hold.
+  * After a route attempt (FALLBACK_STOP on the temporary refuge route,
+    2026-12-03): Autoware refuses `change_route` while AUTONOMOUS and the Goal
+    Planner of that route is active ("Cannot reroute as the planner is not in
+    lane following"), so the former change_route resume always ended in ERROR.
+    Now, as soon as the ego stands still under the own accepted stop with nothing
+    pending, the fallback puts the original mission back in place, the same way
+    the arrival path does: `clear_route`, then `set_route` with the remaining
+    original mission from the ego's original-route lanelet (`return_anchor_id`),
+    verified like a return route. This runs whether or not the ambulance is still
+    close and independently of `auto_resume_after_pass`; the fallback is then a
+    normal in-lane hold on the original route. Lost standstill or hold, a
+    refusal, an unknown outcome, an unverified route or a timeout is an ERROR
+    (operator recovery). Mode changes during these steps are expected, not a
+    context change.
+  * With `auto_resume_after_pass`, once the ambulance is outside the yield radius
+    for `passed_confirmation_s` (distance only, like the legacy policy), ENGAGING
+    waits for a verified plan on the restored route before releasing (still
+    AUTONOMOUS, the release is the departure) or engages if not AUTONOMOUS, and
+    completes on observed movement. No reroute is needed. An ambulance back
+    inside the radius or a lost restored route is an ERROR that re-takes the hold.
+    Without it, the hold stays until operator recovery.
 - Return needs passage evidence: the ambulance moving away beyond the clearance
   radius. If an approach side was known at the request, the passage must be on
   the matching side; if the request was made without one (distance-only

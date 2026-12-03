@@ -206,6 +206,7 @@ class NativePullOver:
         self.inlane_resume = False
         self.return_anchor = self.clear_since = None
         self.restore_step = self.engage_step = None
+        self.fallback_restore = None
         self.recover_step = self.recover_anchor = None
         self.recover_requested = False
         self.service_requested_at = None
@@ -225,6 +226,8 @@ class NativePullOver:
         self.plan_lost_since = None
 
     def fail(self, reason, now, error=False):
+        if not error and self.state != 'FALLBACK_STOP':
+            self.fallback_restore = None
         self.transition('ERROR' if error else 'FALLBACK_STOP', reason, now)
         return Intent('request_stop')
 
@@ -243,12 +246,73 @@ class NativePullOver:
         self.request_previous_route_id = o.route_identity
         return Intent(kind, f'{self.session}:{kind}')
 
+    def _fallback_restore(self, now, o):
+        """In-lane fallback after a pull-over route request: put the original
+        mission back while the ego stands still under the own accepted stop, so
+        the fallback becomes a normal in-lane hold on the original route.
+
+        Autoware refuses change_route while AUTONOMOUS and the Goal Planner of
+        the pull-over route is active ("planner is not in lane following"), so
+        the route is cleared and the remaining original mission set again, as
+        after an arrival. Starts only at standstill with the hold accepted and
+        nothing pending; any refusal, unknown outcome, timeout or lost
+        standstill/hold is an ERROR (operator recovery), as before.
+        Returns the intent, or None once the mission is restored."""
+        hold = Intent('request_stop')
+        step = self.fallback_restore
+        if step == 'done':
+            return None
+        standstill = bool(math.isfinite(o.ego_speed) and abs(o.ego_speed) < self.c.stopped_speed_mps)
+        held = bool(o.stop_observed and o.stop_accepted)
+        if step is None:
+            if not (standstill and held and o.context_valid and o.return_anchor_id is not None
+                    and o.route_state == 'SET'
+                    and not (o.other_stop or o.stop_unknown or o.stop_pending
+                             or o.routing_pending or o.routing_unknown)):
+                return hold
+            self.inlane_resume = True
+            self.return_anchor = o.return_anchor_id
+            self.fallback_restore = 'clear'
+            self.reason = 'in-lane fallback: clearing the pull-over route at standstill under the own stop'
+            return self._service_request('clear', o, now)
+        if not (standstill and held):
+            return self.fail('standstill/hold lost while restoring the original mission after fallback', now, True)
+        if o.other_stop or o.stop_unknown or o.routing_unknown or not o.context_valid:
+            return self.fail('stop/routing outcome unknown or context invalid while restoring the original '
+                             'mission after fallback', now, True)
+        kind = 'clear' if step == 'clear' else 'set_return'
+        if o.rpc_key == f'{self.session}:{kind}' and o.rpc_state in ('rejected', 'unknown'):
+            return self.fail(f'fallback mission restoration {kind} {o.rpc_state}; operator recovery required',
+                             now, True)
+        waited = now-self.service_requested_at if self.service_requested_at is not None else 0.
+        if (step == 'clear' and o.rpc_key == f'{self.session}:clear' and o.rpc_state == 'accepted'
+                and o.route_state == 'UNSET'):
+            self.fallback_restore = 'set'
+            self.reason = 'in-lane fallback: pull-over route cleared; setting the remaining original mission'
+            return self._service_request('set_return', o, now)
+        if (step == 'set' and o.rpc_key == f'{self.session}:set_return' and o.rpc_state == 'accepted'
+                and o.route_state == 'SET' and o.route_verified
+                and o.route_identity != self.request_previous_route_id):
+            self.owned_route_id = o.route_identity
+            self.fallback_restore = 'done'
+            self.reason = ('in-lane fallback: original mission restored; holding as an in-lane stop until '
+                           'the ambulance is clear')
+            return hold
+        if waited > self.c.planning_timeout_s:
+            return self.fail('fallback mission restoration not observed in time', now, True)
+        return hold
+
     def _fallback_resume(self, now, o):
         """Automatic resume from an in-lane fallback stop after a route attempt:
-        once the ambulance is confirmed outside the yield radius (distance only,
-        like the legacy in-lane policy), restore the remaining original mission
-        from the ego's current lanelet, then release/engage as after an arrival."""
+        first restore the original mission in place (_fallback_restore); once
+        the ambulance is confirmed outside the yield radius (distance only, like
+        the legacy in-lane policy), release the own hold on that route."""
         hold = Intent('request_stop')
+        restoring = self._fallback_restore(now, o)
+        if restoring is not None:
+            return restoring
+        if not self.auto_resume:
+            return hold
         measured = bool(o.fresh and o.track_generation == self.generation
                         and math.isfinite(o.distance) and o.distance > self.c.yield_radius_m)
         granted = bool(o.yield_cleared and (o.fresh or o.srm_hold))
@@ -257,7 +321,7 @@ class NativePullOver:
                      and math.isfinite(o.ego_speed) and abs(o.ego_speed) < self.c.stopped_speed_mps
                      and not (o.other_stop or o.stop_unknown or o.stop_pending
                               or o.routing_pending or o.routing_unknown)
-                     and o.return_anchor_id is not None)
+                     )
         if not clear:
             self.clear_since = None
             return hold
@@ -266,12 +330,16 @@ class NativePullOver:
                 self.clear_since = o.sample_time
             if o.sample_time-self.clear_since < self.c.passed_confirmation_s:
                 return hold
-        self.inlane_resume = True
-        self.return_anchor = o.return_anchor_id
-        self.transition('RESTORING_MISSION', 'ambulance clear of the yield radius; restoring the original '
-                        'mission from the in-lane stop', now)
-        self.restore_step = 'return'
-        return self._service_request('return', o, now)
+        if (o.route_identity != self.owned_route_id or not o.route_verified):
+            return self.fail('restored original mission lost before the in-lane release', now, True)
+        self.transition('ENGAGING', 'ambulance clear of the yield radius; original mission already restored, '
+                        'releasing the own hold', now)
+        self.engage_step = 'release'
+        self.service_requested_at = now
+        self.release_requested = True
+        # Still AUTONOMOUS in-lane: the release is the departure; it waits for a
+        # verified plan (ENGAGING release step).
+        return hold if o.autonomous else Intent('release_stop')
 
     def begin_recovery(self, o, now):
         """Operator recovery from ERROR / FALLBACK_STOP (panel button).
@@ -401,6 +469,7 @@ class NativePullOver:
         self.prearrival_stop_requested = self.arrived = self.inlane_resume = False
         self.return_anchor = self.clear_since = None
         self.restore_step = self.engage_step = None
+        self.fallback_restore = None
         self.recover_step = self.recover_anchor = None
         self.recover_requested = False
         self.pass_sample = self.stop_since = self.route_requested_at = None
@@ -615,8 +684,7 @@ class NativePullOver:
             if self.arrived and self.release_requested and o.stop_observed and not o.stop_pending:
                 return Intent('release_stop')
             return Intent()
-        if (self.state == 'FALLBACK_STOP' and self.auto_resume and self.route_attempted
-                and self.mission is not None):
+        if self.state == 'FALLBACK_STOP' and self.route_attempted and self.mission is not None:
             return self._fallback_resume(now, o)
         if self.state in ('ERROR', 'FALLBACK_STOP'):
             return Intent('request_stop')
