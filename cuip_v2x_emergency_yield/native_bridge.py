@@ -17,7 +17,7 @@ from .native_mission import digest, route_id, Mission, valid_pose, STAMP_ROUNDIN
 from .native_pull_over import NativeConfig, NativeInput, NativePullOver
 from .native_safety import (target_pose, elevation_at, covered, pose_tuple, footprint, safe_path, truncate_by_arc,
                             path_from_ego, prearrival_stop_ready, rejoins_route, ends_at,
-                            arc_to_goal)
+                            arc_to_goal, trim_goal_connection_tail)
 from .shoulder_search import passage_evidence, available_time
 from .shoulder_rules import intersection_conflict
 from .routing_adapter import RoutingAdapter
@@ -451,16 +451,7 @@ class NativeBridge:
                 if distance is None or not math.isfinite(distance) or distance < 0:
                     reasons.append('invalid_screened_route_distance')
                 if not reasons:
-                    self._active_safety_checks=safety
-                    check['current_plan_horizon_m'] = distance+f.c.current_plan_check_extra_m
-                    check['current_plan_verified'] = self.current_plan_safe(
-                        ros_now, route, shoulder, pose, check['current_plan_horizon_m'])
-                    self._active_safety_checks=None
-                    if not check['current_plan_verified']:
-                        reasons.append('current_plan_or_ego_footprint_unsafe')
-                if not reasons:
-                    check['preflight_ready'] = True
-                    eligible.append(chosen)
+                    eligible.append((chosen, check, shoulder, distance))
             except (ValueError, KeyError, TypeError):
                 if validation:
                     record(safety,validation,'REJECT','Existing native validator rejected elevation/target data',
@@ -469,7 +460,37 @@ class NativeBridge:
                 reasons.append('native_target_elevation_or_clearance_unavailable')
             finally:
                 self._active_safety_checks=None
-        return min(eligible, key=lambda r:(r['route_distance_m'],r['road_lanelet_id'],r['lanelet_id'])) if eligible else None
+        # The current-plan sweep is the expensive part (whole corridor, every
+        # tick). Only the nearest passing candidate is ever selected, so check in
+        # selection order and stop at the first pass: same choice, and farther
+        # candidates are reported as not assessed rather than as rejected.
+        eligible.sort(key=lambda e:(e[0]['route_distance_m'],e[0]['road_lanelet_id'],e[0]['lanelet_id']))
+        selected = None
+        for chosen, check, shoulder, distance in eligible:
+            if selected is not None:
+                check['current_plan_assessment'] = 'not_assessed_nearer_candidate_selected'
+                record(check['safety_checks'],'swept_body','NOT_ASSESSED',
+                       'Current-route sweep not run: a nearer candidate passed preflight',
+                       dict(selected_lanelet_id=selected['lanelet_id']),
+                       source='native_bridge.NativeBridge.preflight_candidates',scope='runtime')
+                continue
+            try:
+                self._active_safety_checks=check['safety_checks']
+                check['current_plan_horizon_m'] = distance+f.c.current_plan_check_extra_m
+                check['current_plan_verified'] = self.current_plan_safe(
+                    ros_now, route, shoulder, pose, check['current_plan_horizon_m'])
+                check['current_plan_assessment'] = 'assessed'
+            except (ValueError, KeyError, TypeError):
+                check['rejection_reasons'].append('native_target_elevation_or_clearance_unavailable')
+                continue
+            finally:
+                self._active_safety_checks=None
+            if not check['current_plan_verified']:
+                check['rejection_reasons'].append('current_plan_or_ego_footprint_unsafe')
+                continue
+            check['preflight_ready'] = True
+            selected = chosen
+        return selected
 
     def planner_feasibility(self):
         """Describe observed plan evidence, never infer hypothetical target feasibility."""
@@ -771,12 +792,16 @@ class NativeBridge:
             body=path_from_ego([pt['point'] for pt in points],pose,
                                heading_tolerance=f.c.heading_tolerance_rad)
             near=bool(body)
+            trimmed=0
+            if kind=='pull_over' and candidate['lanelet_id'] not in lane_ids:
+                body,trimmed=trim_goal_connection_tail(body,data.get('goal_pose',{}),f.c.approach_goal_reach_m)
             labelled=all(pt['lane_ids'] for pt in points)
             unexpected=sorted(lane_ids-(road_ids|{candidate['lanelet_id']}))
             prerequisites=bool(near and labelled and not unexpected)
             o.path_verified=bool(prerequisites and
                 self._checked_path(body,polygons,limits,sweep_margin,occupancy,p['native_pull_over.maximum_path_gap_m'],safety,'owned_candidate_path'))
             pc.update(path_point_count=len(points),path_near_ego=near,path_all_points_labelled=labelled,
+                      approach_goal_tail_trimmed_points=trimmed,
                       path_lane_ids=sorted(lane_ids),path_unexpected_lane_ids=unexpected,
                       path_swept_ok=o.path_verified if prerequisites else None)
             if kind=='pull_over':

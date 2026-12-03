@@ -32,8 +32,13 @@ unverified; see [DEPLOYMENT.md](DEPLOYMENT.md).
 all remaining preferred route sections within the configured horizon. Crossing
 permission, complete route connectivity, actual footprint and the unchanged
 0.30 m margin are required for selection. Before a route attempt, the bridge
-checks every screened candidate against native elevation and the current plan;
-it can choose a farther eligible shoulder. These checks do not establish
+checks every screened candidate against native elevation and target
+containment, then runs the current-plan sweep in selection order (route
+distance, road id, shoulder id) and stops at the first pass; it can choose a
+farther eligible shoulder when nearer ones fail. Candidates behind a passing one
+report `current_plan_assessment: not_assessed_nearer_candidate_selected` (not a
+rejection). One full-corridor sweep per candidate per 10 Hz cycle overran the
+cycle on edney_fhwa (8 candidates), delaying SRM callbacks past `srm_timeout_s`. These checks do not establish
 hypothetical planner feasibility. `planner_feasibility` describes
 correlated feedback for the current owned route only. Selection is locked once a
 route change is attempted; no alternative routing trial or unknown-outcome retry
@@ -303,6 +308,13 @@ until the ego is within `decide_path_distance` of the pull-over start
   `approach_goal_reach_m` (6 m) of the route goal, and the trajectory must pass
   its checks too. Missing evidence for longer than `planner_feedback_grace_s`
   ends in the fallback stop.
+- Behavior Path Planner's lane path to an off-lane refuge goal can overshoot the
+  goal's projection and double back with a flipped heading (edney_fhwa: 3
+  points, +2.3 m). If the first reversed point and all later points lie within
+  `approach_goal_reach_m` of the goal, the approach check validates the path up
+  to that point (`plan_checks.approach_goal_tail_trimmed_points`); a reversal
+  elsewhere still fails. The tail lies beyond the 10 m bound below, so it is
+  never driven under the approach. The refuge path is validated in full.
 - Within `approach_minimum_goal_arc_m` (10 m) of the goal along a lane path,
   without the refuge path, the ego can no longer shift in: fallback stop.
 - The whole approach is bounded by `maneuver_timeout_s`. If the lane path stops

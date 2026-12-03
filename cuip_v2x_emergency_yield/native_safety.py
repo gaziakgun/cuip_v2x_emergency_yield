@@ -264,6 +264,34 @@ def truncate_by_arc(points, max_arc):
     return kept
 
 
+def trim_goal_connection_tail(points, goal_pose, reach):
+    """Approach-phase lane path: drop a reversed goal-connection tail at the end.
+
+    Behavior Path Planner's lane-following path to a refuge goal off the lane
+    can overshoot the goal's projection and double back (edney_fhwa 2026-12-03:
+    +2.3 m, heading flipped 179 deg). Returns (prefix, trimmed_count): the path
+    before the first reversed point (heading flipped by more than 90 deg from the
+    previous point, or reached by a step against the previous heading) when it
+    and every later point lie within ``reach`` of the goal; otherwise unchanged
+    (a reversal anywhere else is still rejected by safe_path). The approach
+    ends before approach_minimum_goal_arc_m, so the tail is never driven
+    under the approach; the Goal Planner refuge path is validated in full."""
+    try:
+        gx, gy, _, _ = pose_tuple(goal_pose)
+        poses = [pose_tuple(p['pose']) for p in points]
+    except (ValueError, KeyError, TypeError):
+        return list(points), 0
+    for i, (a, b) in enumerate(zip(poses, poses[1:]), 1):
+        dx, dy = b[0]-a[0], b[1]-a[1]
+        backward = math.hypot(dx, dy) > 1e-6 and dx*math.cos(a[3])+dy*math.sin(a[3]) < 0
+        if not backward and abs(math.remainder(b[3]-a[3], 2*math.pi)) <= math.pi/2:
+            continue
+        if all(math.hypot(x-gx, y-gy) <= reach for x, y, _, _ in poses[i:]):
+            return list(points[:i]), len(points)-i
+        break
+    return list(points), 0
+
+
 def arc_to_goal(points, goal_pose, reach):
     """Distance along a path from its first point to the goal.
 
