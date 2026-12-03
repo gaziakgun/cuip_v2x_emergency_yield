@@ -6,7 +6,7 @@ import math
 import pytest
 
 from cuip_v2x_emergency_yield.native_mission import Mission, route_id
-from cuip_v2x_emergency_yield.native_pull_over import NativeInput, NativePullOver, STATES
+from cuip_v2x_emergency_yield.native_pull_over import NativeConfig, NativeInput, NativePullOver, STATES
 from cuip_v2x_emergency_yield.native_safety import (covered, safe_path, target_pose,
                                                  path_from_ego, prearrival_stop_ready)
 
@@ -710,11 +710,21 @@ CLEAR = dict(distance=160.,stop_observed=True,stop_accepted=True,ego_speed=0.,re
              route_identity='temporary')
 
 
-def fallen_back(auto=True):
+def fallen_back(auto=True,dwell=.3):
+    """In-lane fallback after a pull-over request. ``dwell`` shortens the
+    standstill dwell before the restoration clear so the timeline below fits
+    (the default 2 s dwell has its own tests)."""
     f=requested();f.auto_resume=auto
+    f.c=replace(f.c,fallback_restore_standstill_s=dwell)
     f.step(.6,observation(sample_time=.6,rpc_key='1:pull_over',rpc_state='pending',distance=40.))
     assert f.state=='FALLBACK_STOP' and f.route_attempted
     return f
+
+
+def dwell(f,**obs):
+    """Standstill under the own accepted stop starts the dwell (t=0.7)."""
+    command=f.step(.7,observation(sample_time=.7,**dict(dict(HELD,distance=40.),**obs)))
+    assert command.kind=='request_stop' and f.fallback_restore is None
 
 
 HELD = dict(stop_observed=True,stop_accepted=True,ego_speed=0.,return_anchor_id=1,route_identity='temporary')
@@ -725,6 +735,7 @@ def fallback_restored(f, distance=40.):
     standstill under the own stop (clear, then set_return), with the ambulance
     still close (2026-12-03: change_route is refused while the Goal Planner of
     the pull-over route is active)."""
+    dwell(f,distance=distance)
     command=f.step(1.,observation(sample_time=1.,**dict(HELD,distance=distance)))
     assert f.state=='FALLBACK_STOP' and command.kind=='clear' and command.key=='1:clear'
     assert f.fallback_restore=='clear' and f.inlane_resume and f.return_anchor==1
@@ -762,11 +773,13 @@ def test_in_lane_fallback_restores_the_mission_then_resumes_automatically():
                                     dict(other_stop=True), dict(context_valid=False), dict(route_state='ARRIVED')])
 def test_fallback_restoration_starts_only_at_standstill_under_the_own_hold(change):
     f=fallen_back()
+    f.step(.7,observation(sample_time=.7,**dict(HELD,distance=40.,**change)))
     command=f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.,**change)))
     assert command.kind=='request_stop' and f.fallback_restore is None and f.state=='FALLBACK_STOP'
 
 
 @pytest.mark.parametrize('step,obs,why', [
+    # Refused with the route no longer SET: not a no-op refusal, no retry.
     ('clear', dict(rpc_key='1:clear',rpc_state='rejected'), 'clear rejected'),
     ('clear', dict(rpc_key='1:clear',rpc_state='unknown'), 'clear unknown'),
     ('set', dict(rpc_key='1:set_return',rpc_state='rejected'), 'set_return rejected'),
@@ -776,6 +789,7 @@ def test_fallback_restoration_starts_only_at_standstill_under_the_own_hold(chang
 ])
 def test_fallback_restoration_failures_are_errors(step,obs,why):
     f=fallen_back()
+    dwell(f)
     f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.)))
     if step=='set':
         f.step(1.1,observation(sample_time=1.1,**dict(HELD,distance=40.,rpc_key='1:clear',
@@ -787,6 +801,7 @@ def test_fallback_restoration_failures_are_errors(step,obs,why):
 
 def test_fallback_restoration_times_out_into_error():
     f=fallen_back()
+    dwell(f)
     f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.)))
     f.step(1.+f.c.planning_timeout_s+.1,observation(sample_time=7.,**dict(HELD,distance=40.)))
     assert f.state=='ERROR' and 'not observed in time' in f.reason
@@ -794,6 +809,7 @@ def test_fallback_restoration_times_out_into_error():
 
 def test_fallback_restoration_rejects_an_unverified_route():
     f=fallen_back()
+    dwell(f)
     f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.)))
     f.step(1.1,observation(sample_time=1.1,**dict(HELD,distance=40.,rpc_key='1:clear',rpc_state='accepted',
                                                   route_state='UNSET')))
@@ -830,6 +846,74 @@ def test_in_lane_resume_fails_closed_when_the_ambulance_returns():
     assert f.state=='ENGAGING'
     f.step(4.2,observation(sample_time=4.2,**dict(RESTORED,distance=120.)))
     assert f.state=='ERROR' and 'back inside the yield radius' in f.reason
+
+
+def test_fallback_restoration_waits_for_the_adapi_stop_check():
+    """2026-12-03 sim: a clear sent on the first standstill sample was refused
+    ("The route cannot be cleared while it is in use"; ADAPI needs 1 s stopped)."""
+    f=fallen_back(dwell=2.)
+    assert f.c.fallback_restore_standstill_s==NativeConfig().fallback_restore_standstill_s==2.
+    for t in (1.,2.,2.9):
+        assert f.step(t,observation(sample_time=t,**dict(HELD,distance=40.))).kind=='request_stop'
+        assert f.fallback_restore is None
+    assert 'confirming standstill' in f.reason
+    command=f.step(3.,observation(sample_time=3.,**dict(HELD,distance=40.)))
+    assert command.kind=='clear' and command.key=='1:clear'
+
+
+def test_motion_restarts_the_standstill_dwell():
+    f=fallen_back(dwell=2.)
+    f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.)))
+    f.step(2.5,observation(sample_time=2.5,**dict(HELD,distance=40.,ego_speed=.5)))
+    assert f.step(3.,observation(sample_time=3.,**dict(HELD,distance=40.))).kind=='request_stop'
+    assert f.step(4.9,observation(sample_time=4.9,**dict(HELD,distance=40.))).kind=='request_stop'
+    assert f.step(5.,observation(sample_time=5.,**dict(HELD,distance=40.))).kind=='clear'
+
+
+def test_refused_clear_is_retried_after_a_fresh_dwell_then_restores():
+    f=fallen_back()
+    dwell(f)
+    assert f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.))).key=='1:clear'
+    # Refused, route unchanged (still SET): no ERROR, wait for a new dwell.
+    command=f.step(1.1,observation(sample_time=1.1,**dict(HELD,distance=40.,rpc_key='1:clear',rpc_state='rejected')))
+    assert command.kind=='request_stop' and f.state=='FALLBACK_STOP' and f.fallback_restore is None
+    assert 'attempt 1 of 3' in f.reason
+    f.step(1.2,observation(sample_time=1.2,**dict(HELD,distance=40.,rpc_key='1:clear',rpc_state='rejected')))
+    command=f.step(1.5,observation(sample_time=1.5,**dict(HELD,distance=40.,rpc_key='1:clear',rpc_state='rejected')))
+    assert command.kind=='clear' and command.key=='1:clear#2'      # new ledger key
+    command=f.step(1.6,observation(sample_time=1.6,**dict(HELD,distance=40.,rpc_key='1:clear#2',
+                                                          rpc_state='accepted',route_state='UNSET')))
+    assert command.kind=='set_return' and f.fallback_restore=='set'
+    command=f.step(1.7,observation(sample_time=1.7,**dict(HELD,distance=40.,rpc_key='1:set_return',
+                                                          rpc_state='accepted',route_identity='restored')))
+    assert f.fallback_restore=='done' and f.state=='FALLBACK_STOP'
+
+
+def test_clear_refused_on_every_attempt_ends_in_error():
+    f=fallen_back()
+    dwell(f)
+    t=1.
+    for attempt in range(1,f.c.fallback_restore_clear_attempts+1):
+        command=f.step(t,observation(sample_time=t,**dict(HELD,distance=40.)))
+        if command.kind!='clear':
+            t+=.3;command=f.step(t,observation(sample_time=t,**dict(HELD,distance=40.)))
+        assert command.kind=='clear'
+        t+=.1;f.step(t,observation(sample_time=t,**dict(HELD,distance=40.,rpc_key=command.key,rpc_state='rejected')))
+        t+=.1
+    assert f.state=='ERROR' and 'clear rejected' in f.reason and f.fallback_clear_attempts==3
+
+
+def test_unknown_clear_outcome_is_not_retried():
+    f=fallen_back()
+    dwell(f)
+    f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.)))
+    f.step(1.1,observation(sample_time=1.1,**dict(HELD,distance=40.,rpc_key='1:clear',rpc_state='unknown')))
+    assert f.state=='ERROR' and 'clear unknown' in f.reason
+
+
+def test_clear_attempts_must_be_whole():
+    with pytest.raises(ValueError):
+        NativeConfig(fallback_restore_clear_attempts=2.5)
 
 
 def failed_in_refuge():

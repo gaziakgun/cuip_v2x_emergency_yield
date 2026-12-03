@@ -212,16 +212,24 @@ states in `native_pull_over.py`, not aliases for service success.
     2026-12-03): Autoware refuses `change_route` while AUTONOMOUS and the Goal
     Planner of that route is active ("Cannot reroute as the planner is not in
     lane following"), so the former change_route resume always ended in ERROR.
-    Now, as soon as the ego stands still under the own accepted stop with nothing
-    pending, the fallback puts the original mission back in place, the same way
-    the arrival path does: `clear_route`, then `set_route` with the remaining
-    original mission from the ego's original-route lanelet (`return_anchor_id`),
-    verified like a return route. This runs whether or not the ambulance is still
-    close and independently of `auto_resume_after_pass`; the fallback is then a
-    normal in-lane hold on the original route. Lost standstill or hold, a
-    refusal, an unknown outcome, an unverified route or a timeout is an ERROR
-    (operator recovery). Mode changes during these steps are expected, not a
-    context change.
+    Now, once the ego has stood still under the own accepted stop with nothing
+    pending for `fallback_restore_standstill_s` (2.0 s), the fallback puts the
+    original mission back in place, the same way the arrival path does:
+    `clear_route`, then `set_route` with the remaining original mission from the
+    ego's original-route lanelet (`return_anchor_id`), verified like a return
+    route. This runs whether or not the ambulance is still close and
+    independently of `auto_resume_after_pass`; the fallback is then a normal
+    in-lane hold on the original route.
+    The dwell exists because ADAPI's `clear_route` refuses an in-use route in
+    AUTONOMOUS ("The route cannot be cleared while it is in use") until every
+    twist sample of the last `stop_check_duration` (1.0 s) is below 1e-3 m/s.
+    The first sim run cleared on the first standstill sample and was refused
+    (2026-12-03). A refused clear with the route still SET changed nothing; it
+    is retried after a fresh dwell under a new request key, at most
+    `fallback_restore_clear_attempts` (3) times in total. Lost standstill or
+    hold, an unknown clear outcome, a refused or unknown `set_route`, an
+    unverified route or a timeout is an ERROR (operator recovery). Mode changes
+    during these steps are expected, not a context change.
   * With `auto_resume_after_pass`, once the ambulance is outside the yield radius
     for `passed_confirmation_s` (distance only, like the legacy policy), ENGAGING
     waits for a verified plan on the restored route before releasing (still

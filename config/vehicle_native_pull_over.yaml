@@ -108,6 +108,10 @@
       approach_timeout_s: 180.0
       # After COMPLETED, the same SRM acquisition re-triggers only while closing faster than this.
       retrigger_min_closing_mps: 0.5
+      # In-lane fallback after a route request: standstill dwell before clear_route
+      # (> ADAPI stop_check_duration 1.0 s) and total clear attempts.
+      fallback_restore_standstill_s: 2.0
+      fallback_restore_clear_attempts: 3
     pull_over:
       enabled: false
       preferred_shoulder_side: right
