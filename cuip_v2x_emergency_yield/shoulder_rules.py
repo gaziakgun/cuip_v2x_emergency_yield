@@ -182,21 +182,31 @@ def _inside(polygon, x, y):
     return inside
 
 
-def distance_to_feature(footprint, feature):
-    """Minimum distance between a closed footprint polygon and a feature (0 if they overlap)."""
+def distance_to_feature(footprint, feature, limit=math.inf):
+    """Minimum distance between a closed footprint polygon and a feature (0 if they overlap).
+
+    With a finite limit, feature segments and points whose bounding box is at
+    least limit away from the footprint's are skipped: the exact distance is
+    returned whenever it is below limit, otherwise some value >= limit (inf)."""
     points, closed = feature['points'], feature.get('closed', True)
     if len(points) < 2:
         return math.inf
     fp = _segments(footprint, True)
     fs = _segments(points, closed)
+    if math.isfinite(limit):
+        box = _bbox(footprint)
+        fs = [(c, d) for c, d in fs if _bbox_gap(box, _bbox((c, d))) < limit]
+        near_points = [p for p in points if _bbox_gap(box, (p[0], p[1], p[0], p[1])) < limit]
+    else:
+        near_points = points
     if any(_cross(a, b, c, d) for a, b in fp for c, d in fs):
         return 0.
-    if any(_inside(footprint, *p) for p in points):
+    if any(_inside(footprint, *p) for p in near_points):
         return 0.
     if closed and len(points) > 2 and any(_inside(points, *p) for p in footprint):
         return 0.
-    return min(min(_segment_distance(p, c, d) for c, d in fs for p in footprint),
-               min(_segment_distance(p, a, b) for a, b in fp for p in points))
+    return min(min((_segment_distance(p, c, d) for c, d in fs for p in footprint), default=math.inf),
+               min((_segment_distance(p, a, b) for a, b in fp for p in near_points), default=math.inf))
 
 
 def _bbox(points):
@@ -213,12 +223,35 @@ def intersection_conflict(footprint, features, clearance_m):
     nearest = None
     box = _bbox(footprint)
     for feature in features:
-        if len(feature['points']) < 2 or _bbox_gap(box, _bbox(feature['points'])) >= clearance_m:
+        if len(feature['points']) < 2 or _bbox_gap(box, feature.get('bbox') or _bbox(feature['points'])) >= clearance_m:
             continue
-        d = distance_to_feature(footprint, feature)
+        d = distance_to_feature(footprint, feature, clearance_m)
         if d < clearance_m and (nearest is None or d < nearest[1]):
             nearest = (feature['kind'], d)
     return nearest
+
+
+def nearby_map_context(region, features, lanes, clearance_m):
+    """Features within clearance_m and road lanelets touching the bounding box of
+    region (a polygon), each with a cached 'bbox'. A footprint inside region
+    can only conflict with these, so screening its samples against this subset
+    gives the same answer as the whole map at a fraction of the cost."""
+    box = _bbox(region)
+    near = []
+    for feature in features:
+        if len(feature['points']) < 2:
+            continue
+        fbox = _bbox(feature['points'])
+        if _bbox_gap(box, fbox) < clearance_m:
+            near.append(dict(feature, bbox=fbox))
+    roads = {}
+    for ident, lane in lanes.items():
+        if len(lane.get('polygon', [])) < 3:
+            continue
+        lbox = _bbox(lane['polygon'])
+        if _bbox_gap(box, lbox) <= 0.:
+            roads[ident] = dict(polygon=lane['polygon'], bbox=lbox)
+    return near, roads
 
 
 def crossing_road(footprint, lanes, adjacent_id):
@@ -227,8 +260,9 @@ def crossing_road(footprint, lanes, adjacent_id):
     for ident, lane in lanes.items():
         if int(ident) == int(adjacent_id) or len(lane.get('polygon', [])) < 3:
             continue
-        if _bbox_gap(box, _bbox(lane['polygon'])) > 0.:
+        if _bbox_gap(box, lane.get('bbox') or _bbox(lane['polygon'])) > 0.:
             continue
-        if distance_to_feature(footprint, dict(points=lane['polygon'], closed=True)) == 0.:
+        # Only contact matters: a tiny limit keeps 0 exact and skips distant edges.
+        if distance_to_feature(footprint, dict(points=lane['polygon'], closed=True), 1e-9) == 0.:
             return int(ident)
     return None

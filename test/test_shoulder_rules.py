@@ -274,3 +274,57 @@ def test_distance_helpers():
     assert intersection_conflict(square, [dict(kind='a', points=[[5, 0], [5, 2]], closed=False)], 3.) is None
     assert intersection_conflict(square, [dict(kind='a', points=[[5, 0], [5, 2]], closed=False)], 3.5) == ('a', 3.)
     assert crossing_road(square, {1: dict(polygon=[[1, 1], [9, 1], [9, 9]]), 2: dict(polygon=square)}, 2) == 1
+
+
+# --- Pruned geometry (2026-12-03): same answers as the brute-force forms --------
+import math
+import random as _random
+
+from cuip_v2x_emergency_yield.shoulder_rules import nearby_map_context
+from cuip_v2x_emergency_yield.shoulder_search import boxed_edges, edges, edges_cross, intersects
+
+
+def _random_polygon(rng, cx, cy, n, r):
+    angles = sorted(rng.uniform(0, 2*math.pi) for _ in range(n))
+    return [[cx+r*rng.uniform(.5, 1)*math.cos(a), cy+r*rng.uniform(.5, 1)*math.sin(a)] for a in angles]
+
+
+def test_edges_cross_matches_all_pairs():
+    rng = _random.Random(7)
+    for _ in range(400):
+        a = _random_polygon(rng, rng.uniform(-5, 5), rng.uniform(-5, 5), 4, 3)
+        b = _random_polygon(rng, 0, 0, rng.randint(3, 12), 6)
+        brute = any(intersects(p, q, c, d) for p, q in edges(a) for c, d in edges(b))
+        assert edges_cross(a, boxed_edges(b)) == brute
+
+
+def test_edges_cross_touching_collinear_edge_still_counts():
+    square = [[0, 0], [2, 0], [2, 2], [0, 2]]
+    touching = [[2, .5], [3, .5], [3, 1.5], [2, 1.5]]
+    assert edges_cross(touching, boxed_edges(square))
+
+
+def test_distance_limit_is_exact_below_the_limit():
+    rng = _random.Random(11)
+    for _ in range(300):
+        fp = _random_polygon(rng, 0, 0, 4, 2)
+        feature = dict(points=_random_polygon(rng, rng.uniform(-15, 15), rng.uniform(-15, 15), rng.randint(3, 9), 4),
+                       closed=rng.random() < .7)
+        full = distance_to_feature(fp, feature)
+        for limit in (1e-9, 1., 5., 10.):
+            pruned = distance_to_feature(fp, feature, limit)
+            if full < limit:
+                assert pruned == pytest.approx(full, abs=1e-12)
+            else:
+                assert pruned >= limit
+
+
+def test_nearby_map_context_keeps_every_feature_within_reach():
+    region = [[0, 0], [20, 0], [20, 4], [0, 4]]
+    near = dict(kind='stop_line', points=[[25, 2], [26, 2]], closed=False)          # 5 m away
+    far = dict(kind='stop_line', points=[[40, 2], [41, 2]], closed=False)           # 20 m away
+    lanes = {1: dict(polygon=[[0, 4], [20, 4], [20, 8], [0, 8]]),                    # touching
+             2: dict(polygon=[[0, 20], [20, 20], [20, 24], [0, 24]])}                # far
+    features, roads = nearby_map_context(region, [near, far], lanes, 10.)
+    assert [f['points'] for f in features] == [near['points']]
+    assert list(roads) == [1] and roads[1]['bbox'] == (0, 4, 20, 8)

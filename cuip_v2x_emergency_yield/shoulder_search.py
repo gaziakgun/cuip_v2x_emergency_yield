@@ -14,7 +14,8 @@ from .road_geometry import RoadGeometry, in_polygon, project
 from .safety_diagnostics import checks, record
 from .shoulder_rules import (DEFAULT_ALLOWED_BOUNDARY_SUBTYPES, DEFAULT_ALLOWED_BOUNDARY_TYPES,
                              DEFAULT_REJECTED_BOUNDARY_TYPES, DEFAULT_REJECTED_TURN_DIRECTIONS,
-                             apply_map_rules, crossing_road, intersection_conflict)
+                             apply_map_rules, crossing_road, intersection_conflict,
+                             nearby_map_context)
 
 LIST_FIELDS = ('allowed_boundary_types', 'allowed_boundary_subtypes', 'rejected_boundary_types',
                'rejected_turn_directions')
@@ -130,6 +131,28 @@ def intersects(a, b, c, d):
                 ((x,a,b,c), (y,a,b,d), (z,c,d,a), (w,c,d,b))))
 
 
+def boxed_edges(polygon):
+    """Closed-polygon edges with their bounding boxes, for edges_cross."""
+    return [(a, b, (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])))
+            for a, b in edges(polygon)]
+
+
+def edges_cross(polygon, other_edges, tolerance=1e-6):
+    """any(intersects(...)) over polygon's edges x other_edges (from boxed_edges).
+
+    intersects() can only be true for segments whose bounding boxes overlap
+    (its touching case is limited to 1e-9), so pairs whose boxes are further
+    apart than tolerance are skipped without changing the result."""
+    for a, b in edges(polygon):
+        x0, y0, x1, y1 = min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])
+        for c, d, (u0, v0, u1, v1) in other_edges:
+            if u0 > x1+tolerance or x0 > u1+tolerance or v0 > y1+tolerance or y0 > v1+tolerance:
+                continue
+            if intersects(a, b, c, d):
+                return True
+    return False
+
+
 def overlaps(a, b):
     return (any(in_polygon(a, *p) for p in b) or any(in_polygon(b, *p) for p in a) or
             any(intersects(p,q,r,s) for p,q in edges(a) for r,s in edges(b)))
@@ -163,6 +186,7 @@ class ShoulderSearch:
         apply_map_rules(snapshot, config)
         self.geometry = RoadGeometry(snapshot)
         self.snapshot, self.config = snapshot, config
+        self._map_context = {}
         self.shoulders = {int(k): v for k,v in snapshot.get('shoulders', {}).items()}
         for lane in self.shoulders.values():
             for key in ('center', 'polygon', 'left', 'right'):
@@ -172,6 +196,16 @@ class ShoulderSearch:
         for polygon in snapshot.get('crosswalks', []):
             if len(polygon) < 3 or any(not all(math.isfinite(v) for v in p) for p in polygon):
                 raise ValueError('invalid crosswalk geometry')
+
+    def map_context(self, shoulder_id):
+        """Intersection features and road lanelets that can reach footprints in
+        this shoulder (cached: the map snapshot and config are fixed)."""
+        if shoulder_id not in self._map_context:
+            polygon = self.shoulders[shoulder_id]['polygon']
+            self._map_context[shoulder_id] = (*nearby_map_context(
+                polygon, self.snapshot.get('intersection_features', []),
+                self.geometry.lanes, self.config.intersection_clearance_m), boxed_edges(polygon))
+        return self._map_context[shoulder_id]
 
     def evaluate(self, route_ids, ego, goal, motion, limits, obstacles, *,
                  geometry_observation=None, detection_radius_m=150.):
@@ -324,7 +358,7 @@ class ShoulderSearch:
                 footprint_tested = 0
                 near_samples = crossed_samples = 0
                 nearest_conflict = crossed_by = None
-                features = self.snapshot.get('intersection_features', [])
+                features, nearby_roads, shoulder_edges = self.map_context(shoulder_id)
                 fits = []
                 while station <= end_station:
                     x,y,yaw = point_at(shoulder['center'], station)
@@ -338,8 +372,8 @@ class ShoulderSearch:
                     footprint = envelope(x,y,yaw,limits,self.config.boundary_margin_m,
                                          self.config.road_side_margin_m)
                     footprint_tested += 1
-                    if not all(in_polygon(shoulder['polygon'],*p) for p in footprint) or any(
-                            intersects(a,b,c,d) for a,b in edges(footprint) for c,d in edges(shoulder['polygon'])):
+                    if not all(in_polygon(shoulder['polygon'],*p) for p in footprint) or edges_cross(
+                            footprint, shoulder_edges):
                         continue
                     # Intersection proximity and side roads/driveways crossing the
                     # shoulder are judged per footprint, not per shoulder.
@@ -348,7 +382,7 @@ class ShoulderSearch:
                         near_samples += 1
                         nearest_conflict = min(nearest_conflict or conflict, conflict, key=lambda c: c[1])
                         continue
-                    crossing = crossing_road(footprint, self.geometry.lanes, ident)
+                    crossing = crossing_road(footprint, nearby_roads, ident)
                     if crossing is not None:
                         crossed_samples += 1
                         crossed_by = crossed_by or crossing
