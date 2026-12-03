@@ -40,6 +40,9 @@ def covered(pose, polygon, limits, margin, road_side_margin=None):
     return region.is_valid and region.covers(footprint(pose,limits,margin,road_side_margin))
 
 
+COINCIDENT_SAMPLE_M = .01
+
+
 def path_from_ego(points, ego_pose, maximum_distance=.75, heading_tolerance=.3):
     """Validation-only forward suffix of a native path containing a history prefix.
 
@@ -75,10 +78,18 @@ def path_from_ego(points, ego_pose, maximum_distance=.75, heading_tolerance=.3):
         _,index,t,_=best
         # The next original sample is forward of the nearest projection.
         tail=points[index+1:]
+        def behind(value):
+            end=pose_tuple(value['pose'])
+            return (end[0]-ex)*math.cos(ea)+(end[1]-ey)*math.sin(ea)
+        # A sample within 1 cm behind the ego coincides with the ego pose that
+        # replaces it (Goal Planner: ego on a 0.03 m segment's vertex, offset
+        # 0.06 m, heading 0.01 rad off => the next sample reads 0.5 mm behind,
+        # 2026-12-03). Start from the following sample; never further back.
+        if tail and -COINCIDENT_SAMPLE_M <= behind(tail[0]) < -1e-6:
+            tail=tail[1:]
         if not tail:
             return []
-        end=pose_tuple(tail[0]['pose'])
-        if (end[0]-ex)*math.cos(ea)+(end[1]-ey)*math.sin(ea) < -1e-6:
+        if behind(tail[0]) < -1e-6:
             return []
         first=copy.deepcopy(points[index]);first['pose']=copy.deepcopy(ego_pose)
         return [first]+tail
@@ -289,6 +300,19 @@ def trim_goal_connection_tail(points, goal_pose, reach):
         if all(math.hypot(x-gx, y-gy) <= reach for x, y, _, _ in poses[i:]):
             return list(points[:i]), len(points)-i
         break
+    return list(points), 0
+
+
+def truncate_at_stop(points, stopped_speed):
+    """Approach-phase trajectory: the prefix up to and including the first stopped
+    point after the start (the ego stops there; later points are not driven by
+    this trajectory). Returns (prefix, trimmed_count); unchanged if no point
+    after the first is stopped. Goal Planner inserts such a stop while it
+    decides the refuge path (DECIDING, 1 s on edney_fhwa 2026-12-03)."""
+    for i in range(1, len(points)):
+        velocity = points[i].get('longitudinal_velocity_mps')
+        if isinstance(velocity, (int, float)) and math.isfinite(velocity) and abs(velocity) < stopped_speed:
+            return list(points[:i+1]), len(points)-i-1
     return list(points), 0
 
 

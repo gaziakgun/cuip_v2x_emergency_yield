@@ -315,6 +315,16 @@ until the ego is within `decide_path_distance` of the pull-over start
   to that point (`plan_checks.approach_goal_tail_trimmed_points`); a reversal
   elsewhere still fails. The tail lies beyond the 10 m bound below, so it is
   never driven under the approach. The refuge path is validated in full.
+- While Goal Planner decides the refuge path (DECIDING, ~1 s) it inserts a stop
+  ahead of the ego. During the approach the trajectory is validated up to and
+  including its first stopped point (`plan_checks.approach_trajectory_points_beyond_stop`);
+  each later trajectory is validated again as the stop moves. The refuge
+  trajectory is validated in full, including its stop at the goal.
+- `path_from_ego` skips a next sample that lies at most 1 cm behind the ego
+  (it coincides with the ego pose that replaces it). Goal Planner's refuge
+  trajectory has 0.03 m segments; with the ego on a vertex the next sample read
+  0.5 mm behind and the whole trajectory was rejected. A sample further behind
+  is still rejected.
 - Within `approach_minimum_goal_arc_m` (10 m) of the goal along a lane path,
   without the refuge path, the ego can no longer shift in: fallback stop.
 - The whole approach is bounded by `maneuver_timeout_s`. If the lane path stops

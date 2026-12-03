@@ -17,7 +17,7 @@ from .native_mission import digest, route_id, Mission, valid_pose, STAMP_ROUNDIN
 from .native_pull_over import NativeConfig, NativeInput, NativePullOver
 from .native_safety import (target_pose, elevation_at, covered, pose_tuple, footprint, safe_path, truncate_by_arc,
                             path_from_ego, prearrival_stop_ready, rejoins_route, ends_at,
-                            arc_to_goal, trim_goal_connection_tail)
+                            arc_to_goal, trim_goal_connection_tail, truncate_at_stop)
 from .shoulder_search import passage_evidence, available_time
 from .shoulder_rules import intersection_conflict
 from .routing_adapter import RoutingAdapter
@@ -833,8 +833,14 @@ class NativeBridge:
             points=path_from_ego(asdict(n.trajectory)['points'],pose,
                                  heading_tolerance=f.c.heading_tolerance_rad)
             near=bool(points)
+            beyond_stop=0
+            if kind=='pull_over' and approach_path:
+                # Approach only (verified lane path, refuge path not yet output):
+                # the ego stops at the trajectory's first stopped point.
+                points,beyond_stop=truncate_at_stop(points,f.c.stopped_speed_mps)
             o.trajectory_verified=bool(near and self._checked_path(points,polygons,limits,sweep_margin,occupancy,p['native_pull_over.maximum_path_gap_m'],safety,'owned_candidate_trajectory'))
-            pc.update(trajectory_near_ego=near,trajectory_swept_ok=o.trajectory_verified if near else None)
+            pc.update(trajectory_near_ego=near,trajectory_swept_ok=o.trajectory_verified if near else None,
+                      approach_trajectory_points_beyond_stop=beyond_stop)
             if kind=='pull_over':
                 o.approach_verified=bool(approach_path and o.trajectory_verified and
                                          math.isfinite(o.goal_arc_m))
