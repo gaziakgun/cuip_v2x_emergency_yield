@@ -38,6 +38,11 @@
       max_hold_s: 30.0
       min_opening_mps: 0.5
       warn_period_s: 1.0
+    # Re-trigger suppression: after a completed yield or ~/release_yield, the
+    # same station_id starts no new yield until it is seen ahead of the ego
+    # beyond yield_release_distance_m, or no SRM arrives from it for this long.
+    retrigger:
+      srm_silence_s: 10.0
     native_pull_over:
       enabled: true
       dry_run: false

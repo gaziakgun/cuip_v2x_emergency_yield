@@ -30,6 +30,7 @@ from .emergency_tracker import EmergencyTracker
 from .map_info_projection import MapInfoProjection
 from .yield_decision import Config, Observation
 from .srm_hold import SrmHoldConfig, SrmHoldPolicy, classify as classify_ambulance
+from .retrigger import RetriggerConfig, RetriggerSuppression
 from .autoware_adapter import AutowareAdapter
 from types import SimpleNamespace
 from .road_geometry import project
@@ -71,6 +72,10 @@ class EmergencyYieldNode(Node):
                         execute_actions=False)
         # SRM-timeout hold policy (srm_hold.py).
         defaults.update({'srm_hold.'+k: v for k, v in SrmHoldConfig().__dict__.items()})
+        # Re-trigger suppression (retrigger.py): after a completed yield or an
+        # operator release, the same station is ignored until seen ahead beyond
+        # the release radius or silent for this long.
+        defaults['retrigger.srm_silence_s'] = RetriggerConfig().srm_silence_s
         defaults.update({'pull_over.enabled': False, 'pull_over.detection_distance_m': 150.,
                          'pull_over.preferred_shoulder_side': 'right',
                          'pull_over.ambulance_confirmation_sec': .5,
@@ -167,7 +172,11 @@ class EmergencyYieldNode(Node):
                                                         for key in SrmHoldConfig.__dataclass_fields__}))
         self.release_grant = ''
         self.manual_release = None        # dict while an operator release is in progress
-        self.suppressed_generation = None # SRM acquisition released by the operator
+        self.suppressed_generation = None # SRM acquisition at the last suppression arm (status only)
+        self.retrigger = RetriggerSuppression(RetriggerConfig(
+            srm_silence_s=float(self.p['retrigger.srm_silence_s']),
+            release_radius_m=float(self.p['yield_release_distance_m'])))
+        self.yield_was_completed = False
         self.native_srm_hold = self.native_yield_cleared = False
         self.release_checks_ready = False   # set by observe() every tick
         self.adapter = AutowareAdapter(self, self.p['stop_service'], self.p['request_source'])
@@ -622,7 +631,8 @@ class EmergencyYieldNode(Node):
         refuge first and then returns on the original mission. ERROR, and a
         native FALLBACK_STOP without automatic resume, use the operator recovery
         sequence (clear_failure). The ambulance of this SRM acquisition is then
-        ignored until it is outside the release radius or a new acquisition starts.
+        ignored until it is seen ahead of the ego beyond the release radius or no
+        SRM arrives from it for retrigger.srm_silence_s (retrigger.py).
         std_srvs/Trigger carries no caller identity; time and context are logged."""
         now = self.get_clock().now().nanoseconds/1e9
         state = self.native.policy.state if self.native else self.policy.state
@@ -651,7 +661,7 @@ class EmergencyYieldNode(Node):
             self.manual_release = dict(requested_ros_time=round(now, 3),
                                        requested_wall_time=time.strftime('%Y-%m-%dT%H:%M:%S%z'),
                                        state=state, generation=self.last_generation)
-            self.suppressed_generation = self.last_generation
+            self.arm_retrigger('manual_release')
             response.success = True
             response.message = ('release accepted; the normal release path runs (own stop accepted, unchanged '
                                 'route, mode and trajectory)'
@@ -659,14 +669,30 @@ class EmergencyYieldNode(Node):
                                    if self.native and self.native.policy.state in
                                    ('REQUESTING_PULL_OVER', 'PULLING_OVER') else ''))
         elif math.isfinite(self.srm_receipt) and time.monotonic()-self.srm_receipt <= self.p['srm_timeout_s']:
-            self.suppressed_generation = self.last_generation
+            self.arm_retrigger('manual_release')
             response.success = True
-            response.message = 'no yield in progress; this ambulance (SRM acquisition) is ignored from now on'
+            response.message = ('no yield in progress; this station is ignored until it is seen ahead beyond the '
+                                'release radius or sends no SRM for retrigger.srm_silence_s')
         else:
             response.message = 'nothing to release: no yield in progress and no tracked ambulance'
         self.get_logger().warn(f'~/release_yield called: {context} -> success={response.success}: '
                                f'{response.message}')
         return response
+
+    def note_completion(self):
+        """Arm re-trigger suppression once per completed yield (in-lane resume
+        to IDLE, or native COMPLETED including the legacy fallback completion)."""
+        completed = bool(self.native.policy.state == 'COMPLETED' if self.native else
+                         (self.policy.resumed and not self.policy.active))
+        if completed and not self.yield_was_completed:
+            self.arm_retrigger('completed')
+        self.yield_was_completed = completed
+
+    def arm_retrigger(self, cause):
+        """Suppress a new yield for the configured station (retrigger.py)."""
+        self.retrigger.arm(self.p['station_id'], cause, time.monotonic())
+        self.suppressed_generation = self.last_generation
+        self.get_logger().info(f're-trigger suppression armed for station {self.p["station_id"]} ({cause})')
 
     def apply_srm_hold(self, now, observation):
         """SRM-timeout hold policy, operator release and suppression for this tick.
@@ -718,15 +744,20 @@ class EmergencyYieldNode(Node):
             # The grant replaces the clearance evidence; every release check
             # (route, mode, trajectory, own stop, single coordinator) still holds.
             observation.resume_ready = bool(self.release_checks_ready)
-        if self.suppressed_generation is not None:
-            outside = observation.valid and observation.distance > self.policy.c.yield_release_distance_m
-            if not srm_fresh or self.last_generation != self.suppressed_generation or outside:
-                self.suppressed_generation = None
-            elif not self.yield_in_progress():
-                observation.suppressed = True
-                observation.valid = False
-                observation.distance = math.inf
-                observation.reason = 'ambulance released by the operator'
+        longitudinal = None
+        if srm_fresh and ego_ok and observation.valid:
+            longitudinal = (track.x-p.x)*math.cos(yaw)+(track.y-p.y)*math.sin(yaw)
+        suppressed = self.retrigger.step(mono, self.p['station_id'], self.srm_receipt, longitudinal,
+                                         observation.distance if longitudinal is not None else None)
+        if not suppressed and self.retrigger.cleared_reason and self.suppressed_generation is not None:
+            self.get_logger().info('re-trigger suppression cleared: '+self.retrigger.cleared_reason)
+            self.suppressed_generation = None
+        if suppressed and not self.yield_in_progress():
+            observation.suppressed = True
+            observation.valid = False
+            observation.distance = math.inf
+            observation.reason = ('ambulance released by the operator' if self.retrigger.cause == 'manual_release'
+                                  else 'yield for this station already completed')+'; re-trigger suppressed'
         self.native_srm_hold = bool(status.active and not srm_fresh and ego_ok)
         self.native_yield_cleared = bool(grant)
         return observation
@@ -1081,6 +1112,7 @@ class EmergencyYieldNode(Node):
                 action = 'request_stop'
                 if allowed:self.adapter.request(True)
         self.update_velocity_limit(allowed if self.native else False)
+        self.note_completion()
         if self.manual_release is not None and not self.yield_in_progress():
             self.get_logger().warn('operator release completed: '+json.dumps(self.manual_release))
             self.manual_release = None
@@ -1090,6 +1122,7 @@ class EmergencyYieldNode(Node):
                       hold_remaining_s=hold['remaining_s'] if hold['active'] else None,
                       manual_release=self.manual_release,
                       operator_suppressed_generation=self.suppressed_generation,
+                      retrigger_suppression=self.retrigger.status(time.monotonic()),
                       own_velocity_limit_active=self.own_velocity_limit,state=self.policy.state, station_id=self.p['station_id'],
                       decision_policy='distance_only',
                       yield_radius_m=self.policy.c.yield_trigger_distance_m,

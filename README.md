@@ -223,9 +223,8 @@ ros2 service call /emergency_yield/release_yield std_srvs/srv/Trigger
   refuge first. A manual release may also end a stop that is still decelerating.
 - ERROR, and a native FALLBACK_STOP without automatic resume, are handed to the
   operator recovery sequence (`clear_failure`).
-- The ambulance of the current SRM acquisition is then ignored until it is outside
-  the release radius or a new acquisition starts, so the ego does not yield again
-  to the same vehicle. Called with no yield, it only suppresses that ambulance.
+- The station is then ignored (re-trigger suppression, below). Called with no
+  yield, it only suppresses that station.
 - Refused when `execute_actions` is false or actions are inhibited.
 - Refused for a stop adopted after a restart, or after a route/projection/control
   context change: the release checks cannot pass there. Check the scene, stop the
@@ -234,6 +233,20 @@ ros2 service call /emergency_yield/release_yield std_srvs/srv/Trigger
 - Every call is logged at WARN with state, distance, SRM age, ROS and wall time.
   `std_srvs/Trigger` carries no caller identity (`caller=unknown`); record the
   operator in the test log.
+
+## Re-trigger suppression
+
+After a completed yield (in-lane resume, native `COMPLETED`) or an accepted
+`~/release_yield`, the same `station_id` starts no new yield until either:
+
+- it has been seen **ahead** of the ego (positive offset along the ego heading)
+  and beyond `yield_release_distance_m`, or
+- no SRM has arrived from it for `retrigger.srm_silence_s` (default 10 s).
+
+A new SRM acquisition after a short gap does not end the suppression. Without
+this rule, a slow ambulance that the ego catches up with after resuming caused
+a second, unnecessary yield. The suppression only hides the ambulance while no
+yield is in progress. The status topic reports `retrigger_suppression`.
 
 ## Velocity limit ownership
 

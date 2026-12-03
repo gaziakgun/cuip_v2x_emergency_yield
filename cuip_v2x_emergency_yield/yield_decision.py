@@ -49,8 +49,8 @@ class Observation:
     # Release granted without radius clearance: 'srm_timeout_grace',
     # 'srm_timeout_max_hold' or 'manual'. Empty: no grant.
     release_grant: str = ''
-    # The operator released this ambulance (same SRM acquisition, still inside
-    # the release radius): do not start a new yield for it.
+    # Re-trigger suppression (retrigger.py): this station's yield completed or
+    # was released by the operator; do not start a new yield for it.
     suppressed: bool = False
 
 
@@ -87,8 +87,9 @@ class YieldDecision:
             if o.suppressed:
                 self.state = 'IDLE'
                 self.trigger_since = None
-                self.reason = ('yield released by the operator; the same ambulance is ignored until it is '
-                               'outside the release radius or a new SRM acquisition starts')
+                self.reason = (o.reason if 're-trigger suppressed' in o.reason else
+                               're-trigger suppressed for this station until it is seen ahead '
+                               'beyond the release radius or its SRMs stop')
                 return self.action
             ready = position_valid and o.route_ready and o.autonomous
             self.state = 'MONITORING' if ready and inside else 'IDLE'

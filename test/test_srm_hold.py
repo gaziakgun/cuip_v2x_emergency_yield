@@ -252,7 +252,7 @@ def test_suppressed_ambulance_does_not_retrigger():
     d = YieldDecision()
     for t in (0., .3, .6, 1.):
         assert d.step(t, Observation(valid=False, distance=math.inf, suppressed=True, **READY)) == 'none'
-    assert d.state == 'IDLE' and 'released by the operator' in d.reason and not d.active
+    assert d.state == 'IDLE' and 're-trigger suppressed' in d.reason and not d.active
 
 
 # ---------------------------------------------------------------- native pull-over policy
