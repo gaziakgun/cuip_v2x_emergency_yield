@@ -639,6 +639,14 @@ class EmergencyYieldNode(Node):
                 and not self.native.policy.auto_resume)):
             self.clear_failure(request, response)
             response.message = 'operator recovery (clear_failure): '+response.message
+        elif self.yield_in_progress() and (self.context_changed or self.policy.context_changed):
+            # Restart-adopted stop or changed route/projection/control context:
+            # the release checks cannot pass, so do not report an accepted release.
+            response.message = ('release refused: route/projection/control context changed or the stop was '
+                                'adopted after a restart (' + ', '.join(self.context_change_reasons or
+                                                                        ['unknown prior context']) +
+                                '); check the scene, then use: ros2 run cuip_v2x_emergency_yield reset_stop '
+                                '--confirm-scene-clear')
         elif self.yield_in_progress():
             self.manual_release = dict(requested_ros_time=round(now, 3),
                                        requested_wall_time=time.strftime('%Y-%m-%dT%H:%M:%S%z'),
@@ -1177,6 +1185,10 @@ def main(args=None):
 
     def terminate(signum, frame):
         raise KeyboardInterrupt
+    # Install both explicitly: a process started in the background (or by a
+    # supervisor) may inherit SIGINT as ignored, and then Python raises no
+    # KeyboardInterrupt by itself; ros2 launch stops its children with SIGINT.
+    signal.signal(signal.SIGINT, terminate)
     signal.signal(signal.SIGTERM, terminate)
     node = EmergencyYieldNode()
     try:

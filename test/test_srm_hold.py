@@ -397,3 +397,33 @@ def test_status_reports_hold_reason_and_remaining_time(boundary, clock):
     node.apply_srm_hold(0., Observation(valid=False))
     d = node.srm_hold.as_dict()
     assert d['active'] and d['remaining_s'] == 20. and 'SRM timeout' in d['reason']
+
+
+@pytest.mark.parametrize('signame', ['SIGINT', 'SIGTERM'])
+def test_main_handles_sigint_and_sigterm_and_clears_only_an_own_limit(monkeypatch, signame):
+    """SIGINT may be inherited as ignored (background/supervisor start); main must
+    still install a handler for it, and the shutdown path must run."""
+    import signal
+    import cuip_v2x_emergency_yield.emergency_yield_node as module
+    handlers, calls = {}, []
+    monkeypatch.setattr(signal, 'signal', lambda sig, h: handlers.__setitem__(sig, h))
+    monkeypatch.setattr(module.rclpy, 'init', lambda **kw: calls.append('init'))
+    monkeypatch.setattr(module.rclpy, 'ok', lambda: False)
+    node = NS(release_own_velocity_limit_on_shutdown=lambda: calls.append('release_own'),
+              destroy_node=lambda: calls.append('destroy'))
+    monkeypatch.setattr(module, 'EmergencyYieldNode', lambda: node)
+
+    def spin(n):
+        handlers[getattr(signal, signame)](getattr(signal, signame), None)
+    monkeypatch.setattr(module.rclpy, 'spin', spin)
+    module.main()
+    assert signal.SIGINT in handlers and signal.SIGTERM in handlers
+    assert calls == ['init', 'release_own', 'destroy']
+
+
+def test_release_yield_refuses_an_adopted_or_context_changed_stop(boundary, clock):
+    node = make_node(boundary, execute_actions=True)
+    node.policy.adopt_hold()
+    node.policy.context_changed = True
+    r = call_release(node)
+    assert not r.success and 'reset_stop --confirm-scene-clear' in r.message and node.manual_release is None

@@ -227,6 +227,10 @@ ros2 service call /emergency_yield/release_yield std_srvs/srv/Trigger
   the release radius or a new acquisition starts, so the ego does not yield again
   to the same vehicle. Called with no yield, it only suppresses that ambulance.
 - Refused when `execute_actions` is false or actions are inhibited.
+- Refused for a stop adopted after a restart, or after a route/projection/control
+  context change: the release checks cannot pass there. Check the scene, stop the
+  coordinator, then `ros2 run cuip_v2x_emergency_yield reset_stop --confirm-scene-clear`.
+  (A coordinator that keeps running re-requests its adopted stop.)
 - Every call is logged at WARN with state, distance, SRM age, ROS and wall time.
   `std_srvs/Trigger` carries no caller identity (`caller=unknown`); record the
   operator in the test log.
@@ -240,7 +244,9 @@ factor (seen in the planning simulator, universe 95a63318c).
 
 - The node sends a clear **only** for a limit it published itself in this process
   (`own_velocity_limit`, status `own_velocity_limit_active`). No clear at startup.
-- Shutdown (SIGINT/SIGTERM) clears the own limit only if one is active.
+- Shutdown (SIGINT/SIGTERM) clears the own limit only if one is active. Both
+  signals have explicit handlers, because a node started in the background can
+  inherit SIGINT as ignored.
 - After an acknowledged clear both latched publishers are recreated, so a
   restarted selector cannot replay an old limit/clear pair.
 - Residual risk: a limit left by a crashed (SIGKILL) process, sender
