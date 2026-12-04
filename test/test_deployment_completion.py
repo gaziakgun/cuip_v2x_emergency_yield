@@ -716,9 +716,10 @@ def test_owned_scope_mismatch_fails_closed_with_a_diagnostic(boundary, monkeypat
     assert status['selected_action'] == 'request_stop'
 
 
-def scope_input(**changes):
+def scope_input(node, **changes):
+    # Tracker generations are unique per process (emergency_tracker.py): bind to the node's.
     values = dict(fresh=True, autonomous=True, context_valid=True, planner_ready=True, reroute_ready=True,
-                  route_state='SET', track_generation=0, restoration_context_valid=True)
+                  route_state='SET', track_generation=node.last_generation, restoration_context_valid=True)
     values.update(changes)
     return NativeInput(**values)
 
@@ -758,7 +759,7 @@ def pre_scope_fixture(boundary, monkeypatch):
 
 def test_pre_request_scope_accepts_complete_evidence(boundary, monkeypatch):
     e, node, data, chosen = pre_scope_fixture(boundary, monkeypatch)
-    assert node.native._pre_request_scope(scope_input(), data, chosen) == []
+    assert node.native._pre_request_scope(scope_input(node), data, chosen) == []
     assert approach_side(node.motion) == 'behind'
 
 
@@ -770,7 +771,7 @@ def test_pre_request_scope_names_each_missing_or_mismatched_field(boundary, monk
         boundary.publisher_count[0] = 2
     elif mutate:
         mutate(node)
-    reasons = node.native._pre_request_scope(scope_input(**changes), data, chosen)
+    reasons = node.native._pre_request_scope(scope_input(node, **changes), data, chosen)
     assert reasons == [fault.split('/')[0]]
 
 
@@ -790,7 +791,7 @@ def test_pre_request_scope_rejects_missing_candidate_or_route_identity(boundary,
             data['uuid']['uuid'] = [0]*16
         else:
             data['segments'] = data['segments']*2
-    assert node.native._pre_request_scope(scope_input(), data, chosen) == [expected]
+    assert node.native._pre_request_scope(scope_input(node), data, chosen) == [expected]
 
 
 def test_scope_is_never_verified_without_evaluation_and_has_no_override(boundary):

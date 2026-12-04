@@ -1,0 +1,336 @@
+"""Per-vehicle emergency-vehicle classification with hysteresis (pure; design doc section 2).
+
+``track_facts`` turns one track estimate and the ego state into route-relative
+facts using a ``RouteCorridor``; ``EvClassifier`` turns successive facts into a
+class with band hysteresis and confirmation times.
+
+Classes and the response they ask for (``RESPONSE``):
+
+- BEHIND_APPROACHING (a): YIELD, time-triggered (tau = gap / v_a);
+- BEHIND_NOT_CLOSING: MONITOR (yields only inside ``behind_close_yield_m``);
+- AHEAD_MOVING (b): FOLLOW (never overtake; keep min_follow_distance_m);
+- AHEAD_STOPPED (b'): HOLD_BEHIND (stopped at a light or in traffic);
+- ON_SCENE (c): stationary ahead for on_scene_dwell_s. Move Over is Phase 3; until
+  then HOLD_BEHIND;
+- ONCOMING (d): YIELD on the meeting time (Phase 2) or the distance rule;
+- WRONG_WAY (d, in the ego's own lane, heading toward it): YIELD immediately;
+- CROSSING (e'): YIELD (stop before the junction entry; Phase 2) when the arrival
+  windows at a junction conflict overlap;
+- PASSED: opposite direction behind the ego, moving away: NONE;
+- IRRELEVANT (e): NONE;
+- UNKNOWN_AHEAD / UNKNOWN_BEHIND: no reliable velocity, in the corridor within
+  ``unknown_hold_distance_m``: HOLD_BEHIND / distance-rule YIELD (conservative);
+- UNKNOWN: no reliable velocity elsewhere: NONE.
+"""
+from dataclasses import dataclass, field
+import math
+
+YIELD, HOLD_BEHIND, FOLLOW, MONITOR, NONE = 'YIELD', 'HOLD_BEHIND', 'FOLLOW', 'MONITOR', 'NONE'
+PRIORITY = {YIELD: 4, HOLD_BEHIND: 3, FOLLOW: 2, MONITOR: 1, NONE: 0}
+RESPONSE = dict(ACQUIRING=NONE, IRRELEVANT=NONE, PASSED=NONE, UNKNOWN=NONE,
+                BEHIND_NOT_CLOSING=MONITOR, AHEAD_MOVING=FOLLOW,
+                AHEAD_STOPPED=HOLD_BEHIND, ON_SCENE=HOLD_BEHIND, UNKNOWN_AHEAD=HOLD_BEHIND,
+                BEHIND_APPROACHING=YIELD, ONCOMING=YIELD, WRONG_WAY=YIELD, CROSSING=YIELD,
+                UNKNOWN_BEHIND=YIELD)
+
+
+@dataclass(frozen=True)
+class ClassifierConfig:
+    corridor_half_width_m: float = 8.
+    corridor_hysteresis_m: float = 2.
+    max_time_to_conflict_s: float = 60.
+    conflict_window_s: float = 10.
+    conflict_radius_m: float = 2.
+    max_conflict_horizon_m: float = 900.
+    heading_tolerance_rad: float = .6
+    heading_hysteresis_rad: float = .15
+    heading_min_speed_mps: float = 1.5
+    stationary_speed_mps: float = 1.
+    moving_speed_mps: float = 2.
+    beside_band_m: float = 5.
+    escalate_confirm_s: float = .5
+    relax_confirm_s: float = 2.
+    unknown_confirm_s: float = 1.5
+    on_scene_dwell_s: float = 20.
+    min_closing_mps: float = .5
+    closing_hysteresis_mps: float = .5
+    unknown_hold_distance_m: float = 150.
+    behind_close_yield_m: float = 50.
+    wrong_way_lane_half_width_m: float = 1.6
+    wrong_way_hysteresis_m: float = .6
+
+    def __post_init__(self):
+        for name, value in self.__dict__.items():
+            if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f'classifier parameter {name} must be finite and non-negative')
+        if self.moving_speed_mps < self.stationary_speed_mps:
+            raise ValueError('moving_speed_mps must not be below stationary_speed_mps')
+
+
+@dataclass
+class Facts:
+    """Route-relative facts of one track at one time (see track_facts)."""
+    valid: bool = False
+    reason: str = ''
+    reliable: bool = False          # velocity known (regression or reported)
+    velocity_source: str = 'none'
+    distance: float = math.inf      # Euclidean ego-ambulance distance
+    s_rel: float = math.nan         # ambulance station - ego station (> 0 ahead)
+    d_lat: float = math.nan         # lateral offset from the corridor centerline (+ left)
+    lane_id: object = None
+    ego_lane_id: object = None
+    heading_rel: object = None      # ambulance heading - corridor tangent (rad), None: unknown
+    speed: float = 0.               # |v|
+    v_along: float = 0.             # velocity along the corridor tangent
+    ego_speed: float = 0.
+    crossing: object = None         # dict when a junction conflict was evaluated
+    ego_s: float = math.nan
+
+
+def _heading_from(track, min_speed):
+    if track.reliable and track.speed >= min_speed:
+        return math.atan2(track.vy, track.vx), (track.vx, track.vy), 'regression'
+    if track.reported_vx is not None and math.hypot(track.reported_vx, track.reported_vy) >= min_speed:
+        return math.atan2(track.reported_vy, track.reported_vx), (track.reported_vx, track.reported_vy), 'reported'
+    if track.reliable:
+        return None, (track.vx, track.vy), 'regression'
+    if track.reported_vx is not None:
+        return None, (track.reported_vx, track.reported_vy), 'reported'
+    return None, None, 'none'
+
+
+def track_facts(corridor, track, ego_xy, ego_speed, config, ego_hint=None, track_hint=None,
+                ego_proj=None):
+    """Facts for one ``Track`` (emergency_tracker) against the ``RouteCorridor``."""
+    f = Facts(ego_speed=float(ego_speed))
+    if track is None:
+        f.reason = 'no track'
+        return f
+    f.distance = math.hypot(track.x-ego_xy[0], track.y-ego_xy[1])
+    yaw, velocity, source = _heading_from(track, config.heading_min_speed_mps)
+    f.velocity_source = source
+    f.reliable = velocity is not None
+    if velocity is not None:
+        f.speed = math.hypot(*velocity)
+    ego = ego_proj or corridor.project(ego_xy[0], ego_xy[1], ego_hint, prefer_route=True)
+    if ego is None:
+        f.reason = 'ego not on the route corridor'
+        return f
+    f.ego_s, f.ego_lane_id = ego.s, ego.lane_id
+    p = corridor.project(track.x, track.y, track_hint)
+    if p is None:
+        f.reason = 'no corridor projection'
+        return f
+    f.valid = True
+    f.s_rel = p.s-ego.s
+    f.d_lat = p.d
+    f.lane_id = p.lane_id
+    if velocity is not None:
+        f.v_along = velocity[0]*math.cos(p.yaw)+velocity[1]*math.sin(p.yaw)
+    if yaw is not None:
+        f.heading_rel = math.remainder(yaw-p.yaw, 2*math.pi)
+    f.reason = 'projected'
+    return f
+
+
+def crossing_facts(corridor, track, facts, config, ego_speed):
+    """Junction conflict of a moving track whose path leaves or crosses the corridor:
+    dict(conflict_s, eta_ambulance_s, eta_ego_s, overlap, lane_id) or None."""
+    if not facts.reliable or facts.speed < config.moving_speed_mps:
+        return None
+    vx, vy = (track.vx, track.vy) if track.reliable else (track.reported_vx, track.reported_vy)
+    yaw = math.atan2(vy, vx)
+    horizon = min(config.max_conflict_horizon_m, facts.speed*config.max_time_to_conflict_s)
+    paths, start = corridor.predicted_paths(track.x, track.y, yaw, horizon,
+                                            heading_tolerance=config.heading_tolerance_rad)
+    best = None
+    for path in paths:
+        hit = corridor.first_conflict(path, facts.ego_s, facts.ego_s+horizon+200.,
+                                      radius=config.conflict_radius_m)
+        if hit and (best is None or hit[0] < best[0]):
+            best = hit
+    if best is None:
+        return dict(conflict_s=None, start_lane=start, overlap=False)
+    path_distance, conflict_s, lane_id = best
+    eta_a = path_distance/max(facts.speed, .1)
+    ahead = conflict_s-facts.ego_s
+    eta_e = ahead/ego_speed if ego_speed > .5 else math.inf
+    overlap = bool(ahead > 0 and eta_a <= config.max_time_to_conflict_s
+                   and abs(eta_a-eta_e) <= config.conflict_window_s)
+    return dict(conflict_s=round(conflict_s, 1), conflict_ahead_m=round(ahead, 1),
+                eta_ambulance_s=round(eta_a, 2), eta_ego_s=round(eta_e, 2) if math.isfinite(eta_e) else None,
+                lane_id=lane_id, start_lane=start, overlap=overlap)
+
+
+@dataclass
+class TrackClass:
+    cls: str = 'ACQUIRING'
+    since: float = 0.
+    candidate: str = ''
+    candidate_since: object = None
+    reason: str = ''
+    history: list = field(default_factory=list)   # (time, old, new) transitions, bounded
+
+
+class EvClassifier:
+    """Hysteresis and confirmation for one track."""
+
+    def __init__(self, config=ClassifierConfig()):
+        self.c = config
+        self.state = TrackClass()
+        self.in_corridor = None
+        self.heading = None          # 'same' | 'opposite' | 'incompatible' | None
+        self.moving = None
+        self.side = None             # 'ahead' | 'behind'
+        self.closing = None
+        self.own_lane = None         # wrong-way lateral band
+        self.stationary_since = None
+        self.last_time = None
+        self.transitions = 0
+
+    # ------------------------------------------------------------ bands
+    def _band_corridor(self, d):
+        c = self.c
+        if not math.isfinite(d):
+            self.in_corridor = False
+        elif abs(d) <= c.corridor_half_width_m:
+            self.in_corridor = True
+        elif abs(d) > c.corridor_half_width_m+c.corridor_hysteresis_m:
+            self.in_corridor = False
+        elif self.in_corridor is None:
+            self.in_corridor = False
+        return self.in_corridor
+
+    def _band_heading(self, rel):
+        c = self.c
+        if rel is None:
+            # No heading this tick (slow, no reported heading): keep the last label.
+            return self.heading
+        tol, out = c.heading_tolerance_rad, c.heading_tolerance_rad+c.heading_hysteresis_rad
+        opposite = abs(abs(rel)-math.pi)
+        if abs(rel) < tol:
+            self.heading = 'same'
+        elif opposite < tol:
+            self.heading = 'opposite'
+        elif self.heading == 'same' and abs(rel) < out or self.heading == 'opposite' and opposite < out:
+            pass
+        else:
+            self.heading = 'incompatible'
+        return self.heading
+
+    def _band_speed(self, speed):
+        if speed < self.c.stationary_speed_mps:
+            self.moving = False
+        elif speed > self.c.moving_speed_mps:
+            self.moving = True
+        elif self.moving is None:
+            self.moving = speed >= (self.c.stationary_speed_mps+self.c.moving_speed_mps)/2
+        return self.moving
+
+    def _band_side(self, s_rel):
+        if abs(s_rel) >= self.c.beside_band_m or self.side is None:
+            self.side = 'ahead' if s_rel >= 0 else 'behind'
+        return self.side
+
+    def _band_closing(self, closing_speed):
+        c = self.c
+        if closing_speed > c.min_closing_mps:
+            self.closing = True
+        elif closing_speed < c.min_closing_mps-c.closing_hysteresis_mps or self.closing is None:
+            self.closing = False
+        return self.closing
+
+    def _band_own_lane(self, d):
+        c = self.c
+        if abs(d) <= c.wrong_way_lane_half_width_m:
+            self.own_lane = True
+        elif abs(d) > c.wrong_way_lane_half_width_m+c.wrong_way_hysteresis_m or self.own_lane is None:
+            self.own_lane = False
+        return self.own_lane
+
+    # -------------------------------------------------------- candidate
+    def candidate(self, now, f):
+        """Raw class from the banded facts (no confirmation time)."""
+        if not f.valid:
+            return 'IRRELEVANT', f.reason or 'not projected'
+        corridor = self._band_corridor(f.d_lat)
+        side = self._band_side(f.s_rel)
+        if not f.reliable:
+            self.stationary_since = None
+            if corridor and abs(f.s_rel) <= self.c.unknown_hold_distance_m:
+                return ('UNKNOWN_AHEAD' if side == 'ahead' else 'UNKNOWN_BEHIND'), 'no reliable velocity; conservative'
+            return 'UNKNOWN', 'no reliable velocity'
+        moving = self._band_speed(f.speed)
+        heading = self._band_heading(f.heading_rel)
+        if moving:
+            self.stationary_since = None
+        elif self.stationary_since is None:
+            self.stationary_since = now
+        if f.crossing and f.crossing.get('overlap') and not (corridor and heading in ('same', 'opposite')):
+            return 'CROSSING', 'arrival windows at a junction conflict overlap'
+        if not corridor:
+            return 'IRRELEVANT', 'outside the route corridor; no junction conflict'
+        if not moving and heading != 'opposite':
+            if side == 'behind':
+                return 'BEHIND_NOT_CLOSING', 'stationary behind'
+            if now-self.stationary_since >= self.c.on_scene_dwell_s:
+                return 'ON_SCENE', f'stationary ahead for >= {self.c.on_scene_dwell_s:g} s'
+            return 'AHEAD_STOPPED', 'stationary ahead; may still be responding'
+        if heading == 'same':
+            if side == 'ahead':
+                return 'AHEAD_MOVING', 'ahead, same direction'
+            if self._band_closing(f.v_along-f.ego_speed):
+                return 'BEHIND_APPROACHING', 'behind, same direction, closing'
+            return 'BEHIND_NOT_CLOSING', 'behind, same direction, not closing'
+        if heading == 'opposite':
+            if side == 'behind':
+                return 'PASSED', 'opposite direction behind the ego, moving away'
+            if not moving:
+                return 'AHEAD_STOPPED', 'stationary ahead (opposite heading)'
+            if self._band_own_lane(f.d_lat):
+                return 'WRONG_WAY', "in the ego's lane, heading toward the ego"
+            return 'ONCOMING', 'ahead, opposite direction, closing'
+        if heading is None:
+            return ('AHEAD_STOPPED' if side == 'ahead' else 'BEHIND_NOT_CLOSING'), 'heading unknown'
+        return 'IRRELEVANT', 'heading incompatible with the route; no junction conflict'
+
+    def step(self, now, f):
+        """Advance; returns the confirmed class."""
+        if self.last_time is not None and now < self.last_time:
+            self.state.candidate_since = None
+        self.last_time = now
+        cand, why = self.candidate(now, f)
+        s = self.state
+        s.reason = why
+        if cand == s.cls:
+            s.candidate, s.candidate_since = '', None
+            return s.cls
+        if cand != s.candidate:
+            s.candidate, s.candidate_since = cand, now
+        old, new = PRIORITY[RESPONSE[s.cls]], PRIORITY[RESPONSE[cand]]
+        if s.cls == 'ACQUIRING':
+            hold = self.c.escalate_confirm_s if new > 0 else 0.
+        elif new > old:
+            hold = self.c.escalate_confirm_s
+        elif new < old:
+            hold = self.c.relax_confirm_s
+        else:
+            hold = self.c.escalate_confirm_s
+        if cand.startswith('UNKNOWN') and new > 0:
+            hold = max(hold, self.c.unknown_confirm_s)
+        if cand == 'WRONG_WAY':
+            hold = min(hold, self.c.escalate_confirm_s)
+        if now-s.candidate_since >= hold:
+            s.history = (s.history+[(round(now, 2), s.cls, cand)])[-20:]
+            s.cls, s.since = cand, now
+            s.candidate, s.candidate_since = '', None
+            self.transitions += 1
+        return s.cls
+
+    @property
+    def cls(self):
+        return self.state.cls
+
+    @property
+    def response(self):
+        return RESPONSE[self.state.cls]

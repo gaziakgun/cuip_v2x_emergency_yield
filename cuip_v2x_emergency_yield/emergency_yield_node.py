@@ -21,7 +21,7 @@ from geometry_msgs.msg import Point
 from autoware_perception_msgs.msg import PredictedObjects
 from autoware_map_msgs.msg import MapProjectorInfo
 from autoware_planning_msgs.msg import LaneletRoute, Trajectory
-from autoware_internal_planning_msgs.msg import VelocityLimit, VelocityLimitClearCommand
+from autoware_internal_planning_msgs.msg import VelocityLimit, VelocityLimitClearCommand, VelocityLimitConstraints
 from autoware_adapi_v1_msgs.msg import OperationModeState, RouteState
 from tier4_control_msgs.msg import IsStopped
 
@@ -31,6 +31,7 @@ from .map_info_projection import MapInfoProjection
 from .yield_decision import Config, Observation
 from .srm_hold import SrmHoldConfig, SrmHoldPolicy, classify as classify_ambulance
 from .retrigger import RetriggerConfig, RetriggerSuppression
+from .ev_node import EvNodeMixin
 from .autoware_adapter import AutowareAdapter
 from types import SimpleNamespace
 from .road_geometry import project
@@ -58,7 +59,7 @@ NATIVE_HOLD_STATES = ('REQUESTING_PULL_OVER', 'PULLING_OVER', 'WAITING_FOR_AMBUL
                       'RESTORING_MISSION', 'ENGAGING')
 
 
-class EmergencyYieldNode(Node):
+class EmergencyYieldNode(EvNodeMixin, Node):
     def __init__(self):
         super().__init__('emergency_yield')
         defaults = dict(Config().__dict__, srm_topic='/v2x/srm', station_id=19,
@@ -93,6 +94,8 @@ class EmergencyYieldNode(Node):
         defaults.update({'pull_over.'+k: v for k,v in SearchConfig().__dict__.items()})
         defaults.update(NATIVE_DEFAULTS)
         self.p = {key: self.declare_parameter(key, value).value for key, value in defaults.items()}
+        # Emergency-vehicle classifier (ev_node.py); off by default.
+        self.declare_ev_parameters()
         for key in ('srm_timeout_s', 'control_update_rate_hz', 'input_timeout_s'):
             if not math.isfinite(self.p[key]) or self.p[key] <= 0:
                 raise ValueError(key + ' must be finite and positive')
@@ -224,6 +227,8 @@ class EmergencyYieldNode(Node):
         sub(OperationModeState, '/api/operation_mode/state', self.on_mode)
         sub(RouteState, '/api/routing/state', self.on_route_state)
         sub(IsStopped, '/control/vehicle_cmd_gate/is_stopped', self.on_stop)
+        if self.ev_enabled:
+            self.subscribe_ev_inputs(latched)
         if self.screening_enabled:
             from std_msgs.msg import Empty
             sub(String, '/v2x/emergency_yield/active_map', self.on_active_map)
@@ -241,6 +246,7 @@ class EmergencyYieldNode(Node):
         self.velocity_clear_pub = self.create_publisher(
             VelocityLimitClearCommand, '/planning/scenario_planning/clear_velocity_limit', latched)
         self.velocity_limit = None
+        self.velocity_limit_hard = False
         # Autoware's external_velocity_limit_selector answers a clear command on an
         # EMPTY sender table by publishing its never-initialised hardest limit,
         # max_velocity 0.0, and the velocity smoother then stops the ego (seen in
@@ -256,6 +262,12 @@ class EmergencyYieldNode(Node):
             self.get_logger().info(
                 'SIMULATION CLOCK: native pull-over execution enabled for validation only; '
                 'unverified capabilities: ' + ', '.join(name for name, _ in native_execution_blockers()))
+        if self.ev_enabled:
+            self.get_logger().info(
+                f'Emergency-vehicle classifier enabled (in-lane yield): trigger_mode {self.p["trigger_mode"]}'
+                f' (trigger_time_in_lane_s {self.p["trigger_time_in_lane_s"]:g}), stations '
+                f'{self.p["monitored_station_ids"] or "all"}, srm_time_source {self.p["srm_time_source"]}, '
+                f'oncoming {self.p["oncoming.enabled"]}, crossing {self.p["crossing.enabled"]}')
         self.get_logger().info(
             f'Distance-only SRM policy, any direction; trigger inside '
             f'{self.policy.c.yield_trigger_distance_m:g} m, release outside '
@@ -498,12 +510,15 @@ class EmergencyYieldNode(Node):
                 ready = False
         return ready
 
-    def publish_velocity_limit(self, value):
+    def publish_velocity_limit(self, value, hard=False):
         """Publish (value) or clear (None) this coordinator's velocity limit.
 
         A clear is sent only while this process owns a published limit (see
-        own_velocity_limit in __init__); otherwise it is skipped."""
+        own_velocity_limit in __init__); otherwise it is skipped. ``hard``: ask
+        for the planner's limit constraints (follow.max_decel_mps2) instead of
+        the normal ones (comfortable deceleration)."""
         stamp = self.get_clock().now().to_msg()
+        previous = self.velocity_limit
         if value is None:
             if not self.own_velocity_limit:
                 self.velocity_limit = None
@@ -513,11 +528,21 @@ class EmergencyYieldNode(Node):
             self.own_velocity_limit = False
             self.drop_latched_velocity_history()
         else:
-            self.velocity_limit_pub.publish(VelocityLimit(
-                stamp=stamp, max_velocity=float(value), use_constraints=False, sender=VELOCITY_LIMIT_SENDER))
+            msg = VelocityLimit(stamp=stamp, max_velocity=float(value), use_constraints=bool(hard),
+                                sender=VELOCITY_LIMIT_SENDER)
+            if hard:
+                decel = float(self.p.get('follow.max_decel_mps2', 2.5))
+                msg.constraints = VelocityLimitConstraints(max_acceleration=1., min_acceleration=-decel,
+                                                           max_jerk=1.5, min_jerk=-1.5)
+            self.velocity_limit_pub.publish(msg)
             self.own_velocity_limit = True
-        self.get_logger().info('approach velocity limit '+('cleared' if value is None else f'{value:.2f} m/s'))
+        text = 'velocity limit '+('cleared' if value is None else f'{value:.2f} m/s'+(' (hard)' if hard else ''))
+        if previous is None or value is None or hard != self.velocity_limit_hard:
+            self.get_logger().info(text)
+        else:
+            self.get_logger().debug(text)
         self.velocity_limit = value
+        self.velocity_limit_hard = bool(hard) if value is not None else False
         return True
 
     def drop_latched_velocity_history(self, timeout_s=1.):
@@ -564,8 +589,16 @@ class EmergencyYieldNode(Node):
             outcome = self.native.router.ledger.get(f'{f.session}:pull_over')
             if outcome is not None and outcome.state in ('pending', 'accepted'):
                 desired = float(self.shoulder_limits['velocity'])
-        if desired != self.velocity_limit:
-            self.publish_velocity_limit(desired)
+        hard = False
+        if self.ev_enabled:
+            # Classifier follow / hold-behind / junction-stop limit: same sender, minimum.
+            ev_allowed = bool(self.p['execute_actions'] and not self.actions_inhibited and self.autonomous()
+                              and self.count_publishers('/v2x/emergency_yield/status') == 1)
+            limit, ev_hard = self.ev_velocity_limit(ev_allowed)
+            if limit is not None and (desired is None or limit < desired):
+                desired, hard = limit, ev_hard
+        if desired != self.velocity_limit or (desired is not None and hard != self.velocity_limit_hard):
+            self.publish_velocity_limit(desired, hard)
 
     def clear_resume_confirmation(self):
         self.resume_confirmed = False
@@ -689,10 +722,15 @@ class EmergencyYieldNode(Node):
         self.yield_was_completed = completed
 
     def arm_retrigger(self, cause):
-        """Suppress a new yield for the configured station (retrigger.py)."""
-        self.retrigger.arm(self.p['station_id'], cause, time.monotonic())
+        """Suppress a new yield for the configured (classifier: yield/focus) station (retrigger.py)."""
+        station = self.p['station_id']
+        if self.ev_enabled:
+            station = self.yield_station if self.yield_station is not None else self.focus_station
+            if station is None:
+                return
+        self.retrigger.arm(station, cause, time.monotonic())
         self.suppressed_generation = self.last_generation
-        self.get_logger().info(f're-trigger suppression armed for station {self.p["station_id"]} ({cause})')
+        self.get_logger().info(f're-trigger suppression armed for station {station} ({cause})')
 
     def apply_srm_hold(self, now, observation):
         """SRM-timeout hold policy, operator release and suppression for this tick.
@@ -745,10 +783,22 @@ class EmergencyYieldNode(Node):
             # (route, mode, trajectory, own stop, single coordinator) still holds.
             observation.resume_ready = bool(self.release_checks_ready)
         longitudinal = None
-        if srm_fresh and ego_ok and observation.valid:
+        station, receipt, distance = self.p['station_id'], self.srm_receipt, observation.distance
+        if self.ev_enabled:
+            # The armed station's own data (it need not be the focus station).
+            station = self.retrigger.station_id
+            st = self.ev.station(station) if station is not None else None
+            receipt = st.last_receipt if st else -math.inf
+            armed_track = st.tracker.estimate(now) if st else None
+            if armed_track is not None and ego_ok:
+                p, q = self.ego.pose.pose.position, self.ego.pose.pose.orientation
+                yaw = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
+                longitudinal = (armed_track.x-p.x)*math.cos(yaw)+(armed_track.y-p.y)*math.sin(yaw)
+                distance = math.hypot(armed_track.x-p.x, armed_track.y-p.y)
+        elif srm_fresh and ego_ok and observation.valid:
             longitudinal = (track.x-p.x)*math.cos(yaw)+(track.y-p.y)*math.sin(yaw)
-        suppressed = self.retrigger.step(mono, self.p['station_id'], self.srm_receipt, longitudinal,
-                                         observation.distance if longitudinal is not None else None)
+        suppressed = self.retrigger.step(mono, station, receipt, longitudinal,
+                                         distance if longitudinal is not None else None)
         if not suppressed and self.retrigger.cleared_reason and self.suppressed_generation is not None:
             self.get_logger().info('re-trigger suppression cleared: '+self.retrigger.cleared_reason)
             self.suppressed_generation = None
@@ -827,6 +877,14 @@ class EmergencyYieldNode(Node):
 
     def on_srm(self, msg):
         try:
+            if self.ev_enabled:
+                srm = parse_srm(msg.data, self.p['station_id'], tuple(self.p['monitored_station_ids']))
+                if self.projection is None or self.info is None:
+                    return
+                x, y = self.projection.forward(srm.lat, srm.lon)
+                if self.ev_ingest(srm, x, y):
+                    self.parse_error = ''
+                return
             srm = parse_srm(msg.data, self.p['station_id'])
             if self.projection is None or self.info is None:
                 return
@@ -1014,7 +1072,9 @@ class EmergencyYieldNode(Node):
                 o.resume_ready = False
             o.valid = True
             o.sample_time = track.time
-            o.reason = 'fresh ambulance and ego positions; distance-only policy'
+            o.reason = ('fresh ambulance and ego positions; ' +
+                        ('emergency-vehicle classifier' if self.ev_enabled and self.ev_available()
+                         else 'distance-only policy'))
         except ValueError as exc:
             self.clear_resume_confirmation()
             o.resume_ready = False
@@ -1029,17 +1089,25 @@ class EmergencyYieldNode(Node):
         now = self.get_clock().now().nanoseconds/1e9
         if self.last_ros_time is not None and (now < self.last_ros_time or now-self.last_ros_time > 2.):
             self.tracker.reset('ROS clock discontinuity')
+            if self.ev_enabled:
+                for st in self.ev.stations.values():
+                    st.tracker.reset('ROS clock discontinuity')
             self.policy.trigger_since = self.policy.pass_since = self.policy.stopped_since = None
             self.clear_resume_confirmation()
             if self.policy.active or self.native and self.native.policy.owns_maneuver:
                 self.mark_context_changed(f'ROS clock discontinuity ({now-self.last_ros_time:+.2f} s between ticks)')
         self.last_ros_time = now
+        if self.ev_enabled:
+            self.ev_update(now)
         observation = self.observe(now)
         self.last_distance = round(observation.distance, 2) if math.isfinite(observation.distance) else None
         self.apply_srm_hold(now, observation)
+        if self.ev_enabled:
+            self.ev_apply(observation)
         was_active = self.policy.active
         action = 'none' if self.native else self.policy.step(now, observation)
         if not was_active and self.policy.active:
+            self.note_yield_start()
             self.clear_resume_confirmation()
             self.saved_route = copy.deepcopy(self.route)
             self.saved_route_id, self.saved_map_id = self.route_id, self.map_id
@@ -1123,8 +1191,10 @@ class EmergencyYieldNode(Node):
                       manual_release=self.manual_release,
                       operator_suppressed_generation=self.suppressed_generation,
                       retrigger_suppression=self.retrigger.status(time.monotonic()),
-                      own_velocity_limit_active=self.own_velocity_limit,state=self.policy.state, station_id=self.p['station_id'],
-                      decision_policy='distance_only',
+                      own_velocity_limit_active=self.own_velocity_limit,state=self.policy.state,
+                      station_id=self.focus_station if self.ev_enabled else self.p['station_id'],
+                      decision_policy=('ev_classifier_'+self.p['trigger_mode'] if self.ev_enabled and
+                                       self.ev_available() else 'distance_only'),
                       yield_radius_m=self.policy.c.yield_trigger_distance_m,
                       yield_release_radius_m=self.policy.c.yield_release_distance_m,
                       inside_yield_radius=(observation.distance <= self.policy.c.yield_trigger_distance_m)
@@ -1177,6 +1247,7 @@ class EmergencyYieldNode(Node):
                           closing_speed_mps=self.motion.get('closing_speed_mps'),
                           tta_s=self.motion.get('conflict_time_s'),
                           decision_policy='distance_with_optional_shoulder_screening')
+        status.update(ev_classifier=self.ev_status(), velocity_limit_hard=self.velocity_limit_hard)
         status.update(approach_velocity_limit_mps=self.velocity_limit,
                       occupancy_objects=list(getattr(self, 'occupancy_objects', [])))
         status.update(native_execution=dict(
@@ -1232,6 +1303,7 @@ def main(args=None):
         # Never release a yield (own stop) merely because this process exits.
         # The approach velocity limit is cleared only if this process set it.
         node.release_own_velocity_limit_on_shutdown()
+        getattr(node, 'stop_ev', lambda: None)()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

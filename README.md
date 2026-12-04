@@ -71,6 +71,9 @@ ROS 2 Humble, installed Autoware in `/home/gazi/cuip_aai_ws`, CARLA 0.9.15 at
 | Current planned trajectory | `/planning/scenario_planning/trajectory`, `autoware_planning_msgs/msg/Trajectory` |
 | Controlled stop and release | `/control/vehicle_cmd_gate/set_stop`, `tier4_control_msgs/srv/SetStop` |
 | Stop ownership, other stop requesters | `/control/vehicle_cmd_gate/is_stopped`, `tier4_control_msgs/msg/IsStopped` |
+| Stop/slow-down reason for RViz and the AD API (**not yet published**, Phase 1.5 proposal) | `/planning/planning_factors/v2x_emergency_yield`, `autoware_internal_planning_msgs/msg/PlanningFactorArray` |
+| AD API reason aggregate (read only) | `/api/planning/velocity_factors`, `/api/planning/steering_factors` (`autoware_adapi_v1_msgs`); the aggregator's topic list and module map are compiled in, so our module needs a fork patch to appear there |
+| Existing wall for our 0 m/s limit (read only) | `/planning/scenario_planning/velocity_smoother/virtual_wall`, `MarkerArray`, labelled with the limit sender; the moderate stop has no wall or factor |
 
 The installed `vehicle_cmd_gate/src/moderate_stop_interface.cpp` maintains a stop
 map indexed by `request_source`; aggregate stop is the OR of all requesters.
@@ -128,6 +131,17 @@ timestamps are ignored and actual time reversal/gaps reacquire the position.
 SRM lacks source timestamps/sequence numbers: receipt ROS time is used for sample
 confirmation and monotonic wall time for transport watchdogs. Sender delay/replay
 cannot be established from this format.
+
+### SRM age limit and latency monitor (EV classifier)
+
+`ev_classifier.max_srm_age_s` (default 1.0 s) rejects source-timed SRMs older than that
+when the host clock is synced. The status field `ev_classifier.latency_monitor` reports the
+arrival delay (receipt minus source time) over `latency_window_s` (default 300 s): p50,
+p95, p99, min and max, the sample count, the rejected-as-stale count (window and total)
+and `suggested_max_srm_age_s` (p99 + 0.3 s, once at least 100 samples exist). Per station,
+the same block is in the track's time status. **Once the delay has been measured on the
+real radio link, set `max_srm_age_s` to about the p99 latency + 0.3 s.** The 1.0 s default
+is a sim value, not a measured one.
 
 ## State and route handling
 

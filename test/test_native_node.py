@@ -29,7 +29,7 @@ class Client:
 def boundary(monkeypatch):
     overrides={};clients={};publications={};clock=[1.];publisher_count=[1]
     monkeypatch.setattr(Node,'__init__',lambda self,*a,**kw:None)
-    monkeypatch.setattr(Node,'declare_parameter',lambda self,key,value:NS(value=overrides.get(key,value)))
+    monkeypatch.setattr(Node,'declare_parameter',lambda self,key,value=None,descriptor=None:NS(value=overrides.get(key,value)))
     def client(self,cls,name):
         value=Client();clients[name]=value;return value
     monkeypatch.setattr(Node,'create_client',client)

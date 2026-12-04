@@ -1,7 +1,16 @@
-"""Receipt-time velocity regression. String SRMs have no source timestamp."""
+"""Velocity regression over SRM sample times, one tracker per station.
+
+Sample times are the receipt time on the ROS clock, corrected by ev_time.py
+when the SRM carries a source time (source-time spacing, measured latency).
+"""
 from collections import deque
 from dataclasses import dataclass
+import itertools
 import math
+
+# Generations are unique across all trackers of the process, so a change of the
+# focus station is always seen as a new acquisition.
+_GENERATIONS = itertools.count(1)
 
 
 @dataclass(frozen=True)
@@ -14,26 +23,38 @@ class Track:
     speed: float
     reliable: bool
     generation: int
+    # Requestor heading/speed from the SRM (map-frame velocity), when sent.
+    reported_vx: object = None
+    reported_vy: object = None
+    # Seconds the position was extrapolated to the query time (latency compensation).
+    extrapolated_s: float = 0.
 
 
 class EmergencyTracker:
     def __init__(self, timeout=1.0, window=1.5, max_speed=55.0, noise=1.0):
         self.timeout, self.window, self.max_speed, self.noise = timeout, window, max_speed, noise
         self.samples = deque()
-        self.generation = 0
+        self.generation = next(_GENERATIONS)
+        self.reported = None      # (time, vx, vy) of the latest SRM heading/speed
         self.reason = 'awaiting SRM samples'
         self.duplicate_timestamps = 0
         self.last_reset_reason = ''
         self.residual = None
+        self.started = None            # first sample time of this generation
+        self.count = 0                 # samples accepted in this generation
 
     def reset(self, reason):
         self.samples.clear()
-        self.generation += 1
+        self.generation = next(_GENERATIONS)
+        self.reported = None
         self.reason = reason
         self.last_reset_reason = reason
         self.residual = None
+        self.started = None
+        self.count = 0
 
-    def update(self, now, x, y):
+    def update(self, now, x, y, reported=None):
+        """Add a sample. ``reported``: optional map-frame (vx, vy) from the SRM."""
         if not all(math.isfinite(v) for v in (now, x, y)):
             self.reset('nonfinite track input')
             return
@@ -53,8 +74,22 @@ class EmergencyTracker:
                 # Do not retain the outlier as a valid new track.
                 return
         self.samples.append((now, x, y))
+        if self.started is None:
+            self.started = now
+        self.count += 1
+        if reported is not None and all(math.isfinite(v) for v in reported):
+            self.reported = (now, float(reported[0]), float(reported[1]))
         while len(self.samples) > 2 and now-self.samples[0][0] > self.window:
             self.samples.popleft()
+
+    def shift(self, dt):
+        """Shift every stored sample time by ``dt`` (time-base change)."""
+        if dt and math.isfinite(dt):
+            self.samples = type(self.samples)(((t+dt, x, y) for t, x, y in self.samples), self.samples.maxlen)
+            if self.started is not None:
+                self.started += dt
+            if self.reported is not None:
+                self.reported = (self.reported[0]+dt,)+self.reported[1:]
 
     def diagnostics(self):
         return dict(sample_count=len(self.samples),
@@ -62,16 +97,22 @@ class EmergencyTracker:
                     residual_m=self.residual, duplicate_timestamps=self.duplicate_timestamps,
                     reason=self.reason, last_reset_reason=self.last_reset_reason)
 
-    def estimate(self, now):
+    def estimate(self, now, max_extrapolation_s=0., latency_s=0.):
+        """Track at ``now``. With ``max_extrapolation_s`` > 0 a reliable track's
+        position is extrapolated by its velocity over (now - sample time +
+        ``latency_s``), at most ``max_extrapolation_s``."""
         if not self.samples or not -1e-6 <= now-self.samples[-1][0] <= self.timeout:
             self.reason = 'SRM timeout/unknown position'
             return None
         t, x, y = self.samples[-1]
         span = t-self.samples[0][0]
+        rvx = rvy = None
+        if self.reported is not None and self.reported[0] == t:
+            rvx, rvy = self.reported[1], self.reported[2]
         if len(self.samples) < 4 or span < .5:
             self.reason = 'insufficient distinct-time GNSS samples'
             self.residual = None
-            return Track(x, y, 0., 0., t, 0., False, self.generation)
+            return Track(x, y, 0., 0., t, 0., False, self.generation, rvx, rvy)
         mt = sum(s[0]-t for s in self.samples)/len(self.samples)
         mx = sum(s[1] for s in self.samples)/len(self.samples)
         my = sum(s[2] for s in self.samples)/len(self.samples)
@@ -85,4 +126,7 @@ class EmergencyTracker:
         self.residual = residual
         reliable = speed <= self.max_speed and residual <= self.noise
         self.reason = 'tracking' if reliable else 'noisy/inconsistent GNSS velocity'
-        return Track(x, y, vx, vy, t, speed, reliable, self.generation)
+        dt = 0.
+        if reliable and max_extrapolation_s > 0:
+            dt = min(max(0., now-t+latency_s), max_extrapolation_s)
+        return Track(x+vx*dt, y+vy*dt, vx, vy, t, speed, reliable, self.generation, rvx, rvy, dt)
