@@ -107,7 +107,6 @@ def test_bsm_minute_rollover_and_leap_second():
     (bsm(alerts={'sirenUse': 9}), 'invalid sirenUse'),
     (bsm(response='ambulance'), 'invalid responseType'),
     (bsm(alerts={'sspRights': 99}), 'invalid sspRights'),
-    (bsm(alerts=False), 'not an emergency vehicle'),
     ('{"coreData": {"id": 1, "id": 2}}', 'duplicate JSON key'),
     ('{"coreData": NaN}', 'nonfinite'),
     ('x'*70000, 'size'),
@@ -252,7 +251,7 @@ def test_bsm_and_srm_of_the_same_station_fuse_into_one_track():
     assert st.inputs.active == 'bsm'
     status = coord.status(2.)['tracks'][0]['inputs']
     f = status['fields']
-    assert f['position'] == dict(source='bsm', quality=MEASURED)
+    assert f['position'] == dict(source='bsm', quality=MEASURED, field='coreData')
     assert f['speed']['source'] == 'bsm' and f['speed']['quality'] == DERIVED
     assert f['time']['quality'] == DERIVED and f['time']['mode'] == 'receipt'
     assert f['lightbar']['source'] == 'bsm' and f['lightbar']['value'] is True
@@ -310,20 +309,22 @@ def test_srm_only_legacy_feed_uses_srm_and_derives_kinematics():
     assert not any(e[4] == 'input source switch' for e in coord.events)
 
 
-def test_conflicting_positions_are_flagged_and_kinematics_stay_primary():
+def test_conflicting_positions_same_id_make_the_track_unreliable_and_kinematics_stay_primary():
     coord = EvCoordinator()
     run(coord, 2., 0., lambda t: ('bsm', 'srm'), offset={'srm': 25.})
     st = coord.stations[19]
-    c = coord.status(2.)['tracks'][0]['inputs']['position_conflict']
-    assert c['active'] and c['distance_m'] == pytest.approx(25., abs=1.) and c['count'] > 10
-    assert [e for e in coord.events if e[3] == 'position_conflict']        # one onset event
-    assert len([e for e in coord.events if e[3] == 'position_conflict']) == 1
+    status = coord.status(2.)['tracks'][0]
+    c = status['inputs']['position_conflict']
+    assert c['active'] and c['value'] == pytest.approx(25., abs=1.) and c['count'] > 10
+    assert status['unreliable'].startswith('source conflict') and 'source conflict' in status['flags']
+    assert len([e for e in coord.events if e[3] == 'unreliable']) == 1          # one onset event
+    assert list(coord.stations) == [19]                                       # same id: no split
     assert st.inputs.active == 'bsm'
     assert st.tracker.estimate(1.95).x == pytest.approx(-200.+15.*1.9, abs=.5)   # BSM position
     # Small disagreement (GNSS noise) is not a conflict.
     coord = EvCoordinator()
     run(coord, 1., 0., lambda t: ('bsm', 'srm'), offset={'srm': 3.})
-    assert not coord.stations[19].inputs.conflict['active']
+    assert not coord.stations[19].inputs.conflict.active
 
 
 def test_primary_srm_and_disabled_inputs():
@@ -405,7 +406,7 @@ def fake_node(**inputs):
         p={'monitored_station_ids': [], 'station_id': 19}, info=object(), parse_error='',
         projection=SimpleNamespace(forward=lambda lat, lon: ((lon-LON)*1e5, (lat-LAT)*1e5)),
         host_clock={'synced': True}, yield_station=None, get_clock=lambda: clock, clock=clock)
-    n.ev_ingest = lambda o, x, y: EvNodeMixin.ev_ingest(n, o, x, y)
+    n.ev_ingest = lambda o, x, y, a=None: EvNodeMixin.ev_ingest(n, o, x, y, a)
     n.on_bsm = lambda m: EvNodeMixin.on_bsm(n, m)
     n.on_srm = lambda m: EmergencyYieldNode.on_srm(n, m)
     return n
@@ -419,8 +420,9 @@ def test_node_callbacks_go_through_the_adapters_and_report_rejections():
     n.on_bsm(SimpleNamespace(data=bsm(alerts=False)))
     n.on_srm(SimpleNamespace(data='{}'))
     stats = n.input_stats.status()
-    assert stats['bsm']['accepted'] == 1 and stats['bsm']['rejected'] == 2
-    assert stats['bsm']['reject_counts'] == {'invalid secMark': 1, 'no vehicleAlerts': 1}
+    assert stats['bsm']['accepted'] == 1 and stats['bsm']['rejected'] == 1
+    assert stats['bsm']['reject_counts'] == {'invalid secMark': 1}
+    assert stats['bsm']['ignored_stations']['19']['reason'] == 'ignored: not active: no vehicleAlerts'
     assert stats['srm']['accepted'] == 1 and stats['srm']['rejected'] == 1
     assert n.parse_error == 'malformed SRM structure'
     st = n.ev.stations[19]

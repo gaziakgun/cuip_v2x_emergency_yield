@@ -21,11 +21,36 @@ times out: no gap in the station's track. A switch keeps the track generation (t
 same vehicle; settle state and hints survive); a reset of the active source's track
 (SRM gap, GNSS jump) starts a new generation, as before.
 
-Matching is by station id (BSM TemporaryID = SRM requestor stationID). When both
-sources are fresh their positions are compared at the same sample time (the other
-source's last position, moved along its velocity); more than
-``position_conflict_m`` apart sets ``position_conflict`` (status flag and event).
-Kinematics stay with the active source.
+Identity (``ev_coordinator``): primarily the sender's stable id (BSM TemporaryID =
+SRM requestor stationID; the OBU must keep a stable temporary id for emergency
+vehicles, or provide a mapping). Fallback, always active: an unknown id (a BSM id
+rotation, or an SRM whose stationID differs from the BSM id) joins an existing
+track when it is within ``assoc_gate_m`` of that track's predicted position with a
+consistent heading (``assoc_heading_tol_deg``) and speed (``assoc_speed_tol_mps``);
+a rotation is confirmed once the old id has been silent ``assoc_confirm_s``. The
+track keeps its identity and settle state (no reset, re-settle or re-trigger). Each
+source records how it is linked (``link`` 'id' or 'position') and the ids seen.
+
+Conflict: when both sources are fresh their positions are compared at the same
+sample time (the other source's last position, moved along its velocity); more than
+``position_conflict_m`` apart for ``conflict_persist_s`` is a source conflict:
+
+- ids not guaranteed identical (a position-linked source): the coordinator splits it
+  into its own track;
+- ids identical: the track stays on the active source but is UNRELIABLE: the
+  trigger uses whichever position is more threatening, and an active yield is never
+  released while it lasts ("source conflict" in the status and the planning factor).
+
+An SRM whose J2735 ``requestor.position`` and wrapper ``lat``/``lon`` are more than
+``srm_mismatch_m`` apart also marks the track unreliable.
+
+Kinematics: measured BSM speed/heading take priority (J2735 unavailable codes are
+missing). The derived values (from positions) are a consistency check: more than
+``kin_speed_tol_mps`` / ``kin_heading_tol_deg`` apart for ``kin_persist_s`` flags
+``kinematics_inconsistent`` and the trigger also evaluates the derived velocity (the
+more conservative, i.e. higher closing speed, wins). No heading is derived below
+``classify.min_speed_for_heading_mps``. An SRM without kinematics keeps the derived
+values.
 
 SRM intent (inBound/outBound lanes, intersection) is attached to the station as
 data only; no logic uses it yet (future: crossing / turn prediction).
@@ -47,6 +72,15 @@ class InputConfig:
     srm_enabled: bool = True
     fallback_after_s: float = .5
     position_conflict_m: float = 10.
+    conflict_persist_s: float = 1.      # conflict longer than this: split / unreliable
+    srm_mismatch_m: float = 5.          # SRM J2735 position vs wrapper lat/lon
+    assoc_gate_m: float = 5.            # unknown id joins a track within this of its prediction
+    assoc_heading_tol_deg: float = 30.
+    assoc_speed_tol_mps: float = 3.
+    assoc_confirm_s: float = .3         # a live same-source id must fall silent this long
+    kin_speed_tol_mps: float = 3.       # measured vs derived speed
+    kin_heading_tol_deg: float = 30.    # measured vs derived heading
+    kin_persist_s: float = 1.
 
     def __post_init__(self):
         if self.primary not in SOURCES:
@@ -55,7 +89,9 @@ class InputConfig:
             raise ValueError('at least one of input.bsm.enabled / input.srm.enabled is required')
         if not self.enabled(self.primary):
             raise ValueError(f'input.primary {self.primary} is disabled')
-        for name in ('fallback_after_s', 'position_conflict_m'):
+        for name in ('fallback_after_s', 'position_conflict_m', 'conflict_persist_s', 'srm_mismatch_m',
+                     'assoc_gate_m', 'assoc_heading_tol_deg', 'assoc_speed_tol_mps', 'assoc_confirm_s',
+                     'kin_speed_tol_mps', 'kin_heading_tol_deg', 'kin_persist_s'):
             value = getattr(self, name)
             if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f'input.{name} must be finite and positive')
@@ -76,6 +112,11 @@ class SourceTrack:
         self.last_obs = None
         self.verdict = None
         self.latency = 0.
+        self.station_id = None              # current id of this source for the station
+        self.link = None                    # 'id' (matched by id) | 'position' (associated)
+        self.ids_seen = set()
+        # SRM wrapper lat/lon track while the J2735 requestor position is the one used.
+        self.alt_tracker = EmergencyTracker(timeout=timeout)
 
     def fresh(self, mono, limit):
         return mono-self.last_receipt <= limit
@@ -170,16 +211,97 @@ class FusedTracker:
         return self._cur().duplicate_timestamps
 
 
+class PersistentFlag:
+    """A condition that becomes active after ``persist_s`` and clears after it has been
+    absent for ``persist_s`` (no flapping)."""
+
+    def __init__(self, persist_s):
+        self.persist_s = persist_s
+        self.active = False
+        self.since = None           # condition present since
+        self.absent_since = None
+        self.value = None
+        self.count = 0
+        self.last_utc = None
+
+    def update(self, present, t, value=None):
+        """Returns 'onset' | 'cleared' | None."""
+        self.value = value
+        if present:
+            self.count += 1
+            self.last_utc = round(t, 3)
+            self.absent_since = None
+            if self.since is None:
+                self.since = t
+            if not self.active and t-self.since >= self.persist_s:
+                self.active = True
+                return 'onset'
+            return None
+        self.since = None
+        if self.active:
+            if self.absent_since is None:
+                self.absent_since = t
+            if t-self.absent_since >= self.persist_s:
+                self.active = False
+                self.absent_since = None
+                return 'cleared'
+        return None
+
+    def status(self):
+        return dict(active=self.active, value=self.value, count=self.count, last_utc=self.last_utc,
+                    pending_s=None if self.since is None or self.active else round(self.last_utc-self.since, 2)
+                    if self.last_utc is not None else None)
+
+
 class StationInputs:
-    """Both sources of one station."""
+    """Both sources of one station, their ids, the BSM/SRM conflict, the SRM
+    position cross-check and the measured/derived kinematics check."""
 
     def __init__(self, config, timeout, time_config, shared_monitor):
         self.c = config
+        self.timeout, self.time_config, self.shared_monitor = timeout, time_config, shared_monitor
         self.sources = {s: SourceTrack(timeout, time_config, shared_monitor) for s in SOURCES}
         self.tracker = FusedTracker({s: v.tracker for s, v in self.sources.items()}, config.primary)
         self.intent = None                  # latest SRM intent (data only)
         self.intent_time = None
-        self.conflict = dict(active=False, distance_m=None, count=0, last_utc=None)
+        # BSM vs SRM positions (decision 3) and J2735 vs wrapper SRM position (decision 6).
+        self.conflict = PersistentFlag(config.conflict_persist_s)
+        self.mismatch = PersistentFlag(config.conflict_persist_s)
+        # Measured vs position-derived speed / heading (decision 4).
+        self.kinematics = PersistentFlag(config.kin_persist_s)
+
+    # -------------------------------------------------------------- ids
+    def ids(self):
+        return {s: v.station_id for s, v in self.sources.items() if v.station_id is not None}
+
+    def ids_identical(self):
+        """Both sources present, joined by the same id (not by position)."""
+        b, s = self.sources['bsm'], self.sources['srm']
+        return (b.station_id is not None and b.station_id == s.station_id
+                and b.link == 'id' and s.link == 'id')
+
+    def detach(self, source):
+        """Drop ``source`` from this station (split): a fresh source in its place."""
+        fresh = SourceTrack(self.timeout, self.time_config, self.shared_monitor)
+        self.sources[source] = fresh
+        self.tracker.trackers[source] = fresh.tracker
+        if self.tracker.active == source:
+            self.tracker._inner = (source, fresh.tracker.generation)
+        self.conflict = PersistentFlag(self.c.conflict_persist_s)
+
+    # ------------------------------------------------------- reliability
+    @property
+    def unreliable(self):
+        """None, or the reason the track is unreliable (sticky while it lasts)."""
+        if self.conflict.active and self.ids_identical():
+            return 'source conflict (BSM/SRM positions disagree)'
+        if self.mismatch.active:
+            return 'source conflict (SRM J2735 position vs lat/lon)'
+        return None
+
+    def flags(self):
+        return ((['source conflict'] if self.unreliable else [])
+                + (['kinematics inconsistent'] if self.kinematics.active else []))
 
     @property
     def active(self):
@@ -202,7 +324,8 @@ class StationInputs:
             self.tracker.select(c.secondary)
 
     def check_conflict(self, source, t, x, y, mono, utc):
-        """Compare a new sample of ``source`` with the other fresh source."""
+        """Compare a new sample of ``source`` with the other fresh source (same time).
+        Returns 'onset' | 'cleared' | None."""
         other = self.sources['srm' if source == 'bsm' else 'bsm']
         if not other.fresh(mono, self.c.fallback_after_s) or not other.tracker.samples:
             return None
@@ -215,12 +338,25 @@ class StationInputs:
         dt = t-tb
         ox, oy = (est.x+est.vx*dt, est.y+est.vy*dt) if est.reliable else (est.x, est.y)
         d = math.hypot(x-ox, y-oy)
-        was = self.conflict['active']
-        self.conflict.update(active=d > self.c.position_conflict_m, distance_m=round(d, 2))
-        if self.conflict['active']:
-            self.conflict['count'] += 1
-            self.conflict['last_utc'] = round(utc, 3)
-        return 'onset' if self.conflict['active'] and not was else None
+        return self.conflict.update(d > self.c.position_conflict_m, utc, round(d, 2))
+
+    def check_mismatch(self, x, y, alt_xy, utc):
+        """SRM J2735 requestor position (x, y) vs the wrapper lat/lon ``alt_xy``."""
+        if alt_xy is None:
+            return self.mismatch.update(False, utc, None) if self.mismatch.active else None
+        d = math.hypot(x-alt_xy[0], y-alt_xy[1])
+        return self.mismatch.update(d > self.c.srm_mismatch_m, utc, round(d, 2))
+
+    def check_kinematics(self, track, now, min_speed):
+        """Measured vs regression speed / heading. Returns 'onset' | 'cleared' | None."""
+        if track is None or not track.reliable or (track.measured_speed is None and track.measured_yaw is None):
+            return self.kinematics.update(False, now, None) if self.kinematics.active else None
+        dv = abs(track.measured_speed-track.speed) if track.measured_speed is not None else 0.
+        dh = 0.
+        if track.measured_yaw is not None and track.speed >= min_speed:
+            dh = abs(math.degrees(math.remainder(track.measured_yaw-math.atan2(track.vy, track.vx), 2*math.pi)))
+        bad = dv > self.c.kin_speed_tol_mps or dh > self.c.kin_heading_tol_deg
+        return self.kinematics.update(bad, now, dict(speed_diff_mps=round(dv, 2), heading_diff_deg=round(dh, 1)))
 
     # ------------------------------------------------------------- status
     def fields(self, mono, velocity_source=None):
@@ -229,7 +365,8 @@ class StationInputs:
         obs = act.last_obs
         out = {}
         if obs is not None:
-            out['position'] = dict(source=self.active, quality=MEASURED)
+            out['position'] = dict(source=self.active, quality=MEASURED,
+                                   field=obs.position_field if obs.source == 'srm' else 'coreData')
             for name in ('heading', 'speed'):
                 out[name] = dict(source=self.active, quality=obs.q(name))
             if velocity_source:
@@ -270,11 +407,14 @@ class StationInputs:
             return round(v, 2) if isinstance(v, (int, float)) and math.isfinite(v) else None
         sources = {}
         for name, st in self.sources.items():
-            sources[name] = dict(enabled=self.c.enabled(name), age_s=r(mono-st.last_receipt),
+            sources[name] = dict(enabled=self.c.enabled(name), station_id=st.station_id, link=st.link,
+                                 ids_seen=sorted(st.ids_seen), age_s=r(mono-st.last_receipt),
                                  fresh=st.fresh(mono, self.c.fallback_after_s), warm=st.warm(),
                                  quality=dict(st.last_obs.quality) if st.last_obs else None,
                                  flags=list(st.last_obs.flags) if st.last_obs else [],
                                  time=self._clock_brief(st))
         return dict(primary=self.c.primary, active=self.active, switches=self.tracker.switches,
+                    ids=self.ids(), ids_identical=self.ids_identical(), unreliable=self.unreliable,
                     fields=self.fields(mono, velocity_source), sources=sources,
-                    position_conflict=dict(self.conflict), intent=self.intent)
+                    position_conflict=self.conflict.status(), srm_position_mismatch=self.mismatch.status(),
+                    kinematics_check=self.kinematics.status(), intent=self.intent)

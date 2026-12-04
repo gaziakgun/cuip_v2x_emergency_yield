@@ -398,14 +398,36 @@ def test_native_vehicle_profile_fails_closed_at_startup(boundary):
     assert 'native pull-over execution is not available on a vehicle' in str(error.value)
 
 
+@pytest.mark.parametrize('name,classifier', [('vehicle_in_lane_stop.yaml', False),
+                                             ('vehicle_ev_classifier.yaml', True)])
+def test_vehicle_input_modes(boundary, monkeypatch, name, classifier):
+    """Classifier off: SRM-only, legacy radius, no BSM subscription. Stage-4 profile:
+    classifier on, BSM primary (subscribed), SRM fallback; oncoming/crossing off."""
+    topics = []
+    monkeypatch.setattr(Node, 'create_subscription', lambda self, cls, topic, *a, **kw: topics.append(topic) or NS())
+    params = profile(name)
+    assert params['use_sim_time'] is False and params['execute_actions'] is True
+    boundary.overrides.update(flat(params))
+    node = EmergencyYieldNode()
+    assert node.ev_enabled is classifier
+    assert ('/v2x/bsm' in topics) is classifier and '/v2x/srm' in topics
+    if classifier:
+        assert params['monitored_station_ids'] == [19]
+        assert params['input'] == dict(params['input'], primary='bsm', bsm=dict(enabled=True), srm=dict(enabled=True))
+        assert params['oncoming']['enabled'] is False and params['crossing']['enabled'] is False
+        assert node.input_config.bsm_enabled and node.input_config.primary == 'bsm'
+
+
 def test_vehicle_profiles_and_launch_have_no_simulation_or_developer_content():
     for name in ('config/vehicle_in_lane_stop.yaml', 'config/vehicle_native_pull_over.yaml',
+                 'config/vehicle_ev_classifier.yaml',
                  'launch/vehicle.launch.py', 'cuip_v2x_emergency_yield/deployment.py'):
         text = (PACKAGE/name).read_text()
         assert '/home/' not in text and 'use_sim_time: true' not in text
     launch = (PACKAGE/'launch/vehicle.launch.py').read_text()
     assert "use_sim_time='false'" in launch and "DeclareLaunchArgument('use_sim_time'" not in launch
     assert 'vehicle_in_lane_stop.yaml' in launch and 'vehicle_native_pull_over.yaml' in launch
+    assert 'vehicle_ev_classifier.yaml' in launch
 
 
 def test_development_defaults_are_unchanged():

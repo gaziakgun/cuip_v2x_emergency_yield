@@ -505,18 +505,19 @@ def test_coordinator_late_detection_and_unavailable_corridor(corridor):
 def test_coordinator_max_tracks_evicts_oldest_not_protected(corridor):
     coord = EvCoordinator(CoordinatorConfig(max_tracks=2))
     coord.set_corridor(corridor)
+    # Distinct positions: stations at one point would be associated as one vehicle.
     ingest(coord, FakeSrm(1), 0., 0., 0., 1e9, 0., True)
-    ingest(coord, FakeSrm(2), 0., 0., 0., 1e9, 1., True)
-    assert ingest(coord, FakeSrm(3), 0., 0., 0., 1e9, 2., True, protected=(1,))[0]
+    ingest(coord, FakeSrm(2), 100., 0., 0., 1e9, 1., True)
+    assert ingest(coord, FakeSrm(3), 200., 0., 0., 1e9, 2., True, protected=(1,))[0]
     assert set(coord.stations) == {1, 3}
-    assert not ingest(coord, FakeSrm(4), 0., 0., 0., 1e9, 3., True, protected=(1, 3))[0]
+    assert not ingest(coord, FakeSrm(4), 300., 0., 0., 1e9, 3., True, protected=(1, 3))[0]
 
 
 def test_coordinator_lost_tracks_forgotten_except_yield_station(corridor):
     coord = EvCoordinator(CoordinatorConfig(lost_forget_s=2.))
     coord.set_corridor(corridor)
     ingest(coord, FakeSrm(1), -100., 0., 0., 1e9, 0., True)
-    ingest(coord, FakeSrm(2), -100., 0., 0., 1e9, 0., True)
+    ingest(coord, FakeSrm(2), -200., 0., 0., 1e9, 0., True)
     coord.step(5., 5., (0., 0.), 0., True, 1)
     assert set(coord.stations) == {1}
 

@@ -79,6 +79,14 @@ CLASSIFIER, UNAVAILABLE, DISTANCE = 'classifier', 'unavailable', 'distance'
 
 
 def describe(entry, station, mode=CLASSIFIER, distance_m=None, limit=None):
+    """``_describe`` plus "; source conflict" when the track is unreliable."""
+    text = _describe(entry, station, mode, distance_m, limit)
+    if entry is not None and mode == CLASSIFIER and getattr(entry, 'unreliable', None):
+        text += '; source conflict'
+    return text
+
+
+def _describe(entry, station, mode=CLASSIFIER, distance_m=None, limit=None):
     """Human-readable reason, e.g. ``ambulance 19 behind, 120 m, tau 12.0 s``.
     ``mode``: classifier (EV classifier active), unavailable (classifier enabled
     but without map/route/ego: distance rule) or distance (distance-only policy)."""

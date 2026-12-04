@@ -29,10 +29,14 @@ has ``lightsUse`` (LightbarInUse) and ``sirenUse`` (SirenInUse) required, and
 Enumerations are the J2735 names (e.g. "inUse") or their integer codes. Other
 partII entries are skipped.
 
-Emergency-vehicle filter: with a non-empty ``monitored`` list the station must be
-in it; with an empty list (all stations) the BSM must carry
-``SpecialVehicleExtensions.vehicleAlerts`` (a plain car BSM is not an emergency
-vehicle). Any wrong type or range rejects the whole message.
+Any wrong type or range rejects the whole message. A non-empty ``monitored`` list
+(station allowlist, used in tests; empty in real use) also rejects other stations.
+
+Emergency activity (``emergency_active``, applied by the node to every BSM that
+decoded): it counts only with ``vehicleAlerts.responseType`` = emergency AND the
+lightbar OR the siren in use (either is enough: a vehicle on scene typically has
+the lights on and the siren off). Otherwise the BSM is ignored ("ignored: not
+active"; no track, no yield).
 """
 from dataclasses import dataclass
 import re
@@ -115,8 +119,7 @@ def vehicle_alerts(part2):
 
 
 def parse_bsm(payload, monitored=()):
-    """Decode one BSM. ``monitored``: station ids; empty: every station that sends
-    vehicleAlerts."""
+    """Decode one BSM. ``monitored``: station allowlist; empty: every station."""
     try:
         data = strict_json(payload, 'BSM')
         if not isinstance(data, dict):
@@ -146,11 +149,8 @@ def parse_bsm(payload, monitored=()):
         heading = optional_int(core, 'heading', 0, 28800, unavailable=28800)
         count = optional_int(core, 'msgCnt', 0, 127)
         alerts = vehicle_alerts(data['partII']) if 'partII' in data else None
-        if monitored:
-            if sid not in monitored:
-                raise ValueError('unmonitored stationID')
-        elif alerts is None:
-            raise ValueError('no vehicleAlerts: not an emergency vehicle')
+        if monitored and sid not in monitored:
+            raise ValueError('unmonitored stationID')
         lights, siren, response = alerts or (None, None, None)
         return Bsm(sid, lat*1e-7, lon*1e-7, second, count,
                    None if elev in (None, -4096) else elev*.1,
@@ -180,6 +180,17 @@ def observation(bsm, arrival_utc):
                               speed=bsm.speed_mps is not None, time=src is not None,
                               lightbar=lights is not None, siren=siren is not None,
                               response_type=response is not None))
+
+
+def emergency_active(obs):
+    """(counts, reason): responseType emergency AND (lightbar OR siren in use)."""
+    if obs.response_type is None and obs.lightbar_raw is None and obs.siren_raw is None:
+        return False, 'not active: no vehicleAlerts'
+    if obs.response_type != 'emergency':
+        return False, f'not active: responseType {obs.response_type or "unavailable"}'
+    if not (obs.lightbar_active or obs.siren_active):
+        return False, 'not active: lights and siren off'
+    return True, 'active'
 
 
 def read_bsm(payload, arrival_utc, monitored=()):

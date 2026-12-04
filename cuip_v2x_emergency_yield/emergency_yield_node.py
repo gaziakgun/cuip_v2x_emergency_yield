@@ -184,6 +184,7 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         self.srm_hold = SrmHoldPolicy(SrmHoldConfig(**{key: float(self.p['srm_hold.'+key])
                                                         for key in SrmHoldConfig.__dataclass_fields__}))
         self.release_grant = ''
+        self.release_blocked = None      # timeout release withheld (EV source conflict)
         self.manual_release = None        # dict while an operator release is in progress
         self.suppressed_generation = None # SRM acquisition at the last suppression arm (status only)
         self.retrigger = RetriggerSuppression(RetriggerConfig(
@@ -796,7 +797,17 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         if self.manual_release is not None:
             grant = 'manual'
         elif status.release:
-            grant = 'srm_timeout_grace' if status.case == 'passed_grace' else 'srm_timeout_max_hold'
+            blocked = self.ev_release_block()
+            if blocked:
+                # Source conflict: hold until it resolves or the operator releases.
+                if not getattr(self, 'release_blocked', None):
+                    log.warn(f'SRM timeout release withheld: {blocked}; operator release required '
+                             'unless the conflict resolves')
+                self.release_blocked = blocked
+            else:
+                grant = 'srm_timeout_grace' if status.case == 'passed_grace' else 'srm_timeout_max_hold'
+        if not status.release or grant:
+            self.release_blocked = None
         self.release_grant = grant
         observation.release_grant = grant
         if grant:
@@ -906,14 +917,18 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                     self.input_stats.ignore('srm')
                     return
                 try:
-                    obs = read_srm(msg.data, utc, self.p['station_id'], tuple(self.p['monitored_station_ids']))
+                    # Classifier mode: J2735 requestor.position when present (decision 6).
+                    obs = read_srm(msg.data, utc, self.p['station_id'], tuple(self.p['monitored_station_ids']),
+                                   prefer_j2735=True)
                     if self.projection is None or self.info is None:
                         return
                     x, y = self.projection.forward(obs.lat, obs.lon)
+                    alt_xy = (self.projection.forward(obs.alt_lat, obs.alt_lon)
+                              if obs.alt_lat is not None else None)
                 except ValueError as exc:
                     self.input_stats.reject('srm', str(exc), utc)
                     raise
-                if self.ev_ingest(obs, x, y):
+                if self.ev_ingest(obs, x, y, alt_xy):
                     self.parse_error = ''
                 return
             obs = read_srm(msg.data, utc, self.p['station_id'])
@@ -1351,6 +1366,7 @@ class EmergencyYieldNode(EvNodeMixin, Node):
             self.manual_release = None
         hold = self.srm_hold.as_dict()
         status = dict(srm_hold=hold, release_grant=self.release_grant or None,
+                      release_blocked=getattr(self, 'release_blocked', None),
                       hold_reason=hold['reason'] if hold['active'] else None,
                       hold_remaining_s=hold['remaining_s'] if hold['active'] else None,
                       manual_release=self.manual_release,

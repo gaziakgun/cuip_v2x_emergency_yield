@@ -161,28 +161,51 @@ No new PlanningBehavior value is proposed.
 
 ### Inputs: BSM primary, SRM adapter (EV classifier)
 
-With `ev_classifier.enabled`, the node subscribes to both inputs:
-- `bsm_topic` (`/v2x/bsm`): J2735-style BSM JSON, the primary source;
-- `srm_topic` (`/v2x/srm`).
+**Two input modes:**
+
+| mode | profile | inputs | trigger |
+|---|---|---|---|
+| classifier off (legacy) | `vehicle_in_lane_stop.yaml`, `vehicle_native_pull_over.yaml` | SRM only (wrapper `lat`/`lon`), no BSM subscription | distance radius (100 m trigger / 150 m release) |
+| classifier on | `vehicle_ev_classifier.yaml` (stage 4, `vehicle.launch.py profile:=ev_classifier`), `sim_ev_classifier.yaml` | BSM primary (`bsm_topic`, `/v2x/bsm`) + SRM fallback and intent (`srm_topic`) | classifier (time trigger, follow, oncoming, crossing) with the radius as backstop |
 
 Each message passes through its adapter (`bsm_adapter.py` / `srm_adapter.py`), which
 produces an `EmergencyVehicleObservation`. Each field of an observation carries a quality
-flag: `measured`, `derived` or `missing`. Observations are fused per station by id
-(`input_fusion.py`).
+flag: `measured`, `derived` or `missing`. Observations are fused per vehicle
+(`input_fusion.py`, `ev_coordinator.py`).
 
+- **Which BSMs count:** only with vehicleAlerts `responseType` = emergency AND the lightbar
+  OR the siren in use. Anything else is ignored (no track, no yield; status
+  `input_stats.bsm.ignored_reasons`: "ignored: not active: ..."). The station allowlist
+  `monitored_station_ids` is a separate filter (tests: `[19]`; empty in real use).
+- **Identity:** the sender's stable id (BSM TemporaryID = SRM stationID). Fallback, always
+  active: an unknown id within `input.assoc_gate_m` (5 m) of a track's predicted position,
+  with a consistent heading and speed, joins that track (BSM id rotation, or an SRM id that
+  differs from the BSM id). The track keeps its identity and settle state: no reset,
+  re-settle or re-trigger.
 - **Source selection:** kinematics and time come from `input.primary` (default `bsm`)
   while it is fresh. After `input.fallback_after_s` (0.5 s) without it, they come from the
   other source.
+- **Source conflict** (BSM and SRM > 10 m apart for `input.conflict_persist_s`, 1 s): if the
+  ids are not guaranteed identical, the sources are split into two tracks. If they are
+  identical, the track is UNRELIABLE: the trigger uses the more threatening position, and an
+  active yield is never released while it lasts (only when the conflict resolves or by
+  the operator). Status and planning factor: "source conflict".
+- **Measured kinematics first:** the BSM speed/heading (8191 / 28800 = missing) are used;
+  the values derived from positions are a consistency check (> 3 m/s or 30 deg for > 1 s:
+  `kinematics_inconsistent`, the trigger also evaluates the derived velocity and the
+  higher closing speed wins). No heading is derived below 1 m/s.
+- **SRM position:** classifier mode uses J2735 `requestor.position` when present, else the
+  wrapper `lat`/`lon`; the two are cross-checked (> 5 m: unreliable). Legacy: the wrapper.
 - **Intent:** SRM intent (inBound/outBound lanes) is kept as data only.
-- **Status:** per track, which source supplied which field. Rejected messages are counted
-  per source and reason in `ev_classifier.input_stats`.
-- **Classifier off** (the vehicle profiles): unchanged. SRM only, through the same SRM
-  adapter, and no BSM subscription.
+- **Status:** per track, which source supplied which field, the ids seen and how each source
+  is linked (`id` / `position`), `unreliable`, `flags`; pending associations. Rejected and
+  ignored messages are counted per source and reason in `ev_classifier.input_stats`.
 
 **Feed requirements:**
-- **BSM:** 10 Hz, coreData `id` = the SRM stationID of the same vehicle (a stable id),
-  `secMark`, `lat`, `long`, `elev`, `speed`, `heading`, plus partII vehicleAlerts
-  `lightsUse`, `sirenUse`, `responseType`.
+- **BSM:** 10 Hz, coreData `id`, `secMark`, `lat`, `long`, `elev`, `speed`, `heading`, plus
+  partII vehicleAlerts `lightsUse`, `sirenUse`, `responseType`. **The OBU must keep a stable
+  temporary ID for emergency vehicles, or provide a mapping** (to the SRM stationID); the
+  position association is only a fallback.
 - **SRM, optional fields to request:** `timeStamp`/`second`, `requestor.position.position`,
   `heading`, `speed`, `outBoundLane`.
 - **Senders:** UTC time sync on every sender.

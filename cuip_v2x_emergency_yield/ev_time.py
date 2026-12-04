@@ -184,6 +184,12 @@ class StationClock:
         self.last_reject = reason
         return TimeVerdict(False, reason)
 
+    def new_sender(self):
+        """The station's message id changed (ID rotation / association): its
+        sequenceNumber / msgCnt restarts, so the replay check starts over. Source time
+        must still increase (one vehicle, one clock)."""
+        self.last_count = None
+
     def _count_ok(self, count):
         if count is None or self.last_count is None:
             return True

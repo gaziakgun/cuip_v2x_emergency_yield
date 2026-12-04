@@ -16,8 +16,10 @@ of the message; absent or "unavailable" values decode to None):
 - ``sequenceNumber``: MsgCount 0..127;
 - ``requestor.position.position``: Position3D ``{"lat": 1e-7 deg, "long": 1e-7 deg,
   "elevation": 0.1 m}`` (lat 900000001 / long 1800000001 / elevation -4096 =
-  unavailable). Cross-checked against ``lat``/``lon``: more than
-  ``POSITION_MISMATCH_M`` apart flags ``srm_position_mismatch``;
+  unavailable). Classifier mode (``prefer_j2735``): this is the position used when
+  present, the wrapper ``lat``/``lon`` otherwise; legacy mode always uses the wrapper.
+  Cross-checked against ``lat``/``lon``: more than ``POSITION_MISMATCH_M`` apart flags
+  ``srm_position_mismatch`` (the classifier marks the track unreliable);
 - ``requestor.position.heading``: Angle 0..28800, units 0.0125 deg clockwise
   from north (28800 = unavailable);
 - ``requestor.position.speed``: TransmissionAndSpeed ``{"transmisson": ...,
@@ -208,22 +210,26 @@ def srm_intent(srm):
                 raw_requests=list(srm.requests))
 
 
-def observation(srm, arrival_utc):
-    """``EmergencyVehicleObservation`` of a decoded SRM received at ``arrival_utc``."""
+def observation(srm, arrival_utc, prefer_j2735=False):
+    """``EmergencyVehicleObservation`` of a decoded SRM received at ``arrival_utc``.
+    ``prefer_j2735`` (classifier mode): position from requestor.position when present."""
     flags = []
     if srm.j2735_lat is not None and \
             distance_m(srm.lat, srm.lon, srm.j2735_lat, srm.j2735_lon) > POSITION_MISMATCH_M:
         flags.append('srm_position_mismatch')
+    lat, lon, field, alt = srm.lat, srm.lon, 'lat/lon', (None, None)
+    if prefer_j2735 and srm.j2735_lat is not None:
+        lat, lon, field, alt = srm.j2735_lat, srm.j2735_lon, 'requestor.position', (srm.lat, srm.lon)
     src = source_time_utc(srm.minute_of_year, srm.second_ms, arrival_utc)
     return EmergencyVehicleObservation(
-        station_id=srm.station_id, source='srm', lat=srm.lat, lon=srm.lon, arrival_time=arrival_utc,
+        station_id=srm.station_id, source='srm', lat=lat, lon=lon, arrival_time=arrival_utc,
         source_timestamp=src, heading_deg=srm.heading_deg, speed_mps=srm.speed_mps,
         elevation_m=srm.elevation_m, msg_count=srm.msg_count, intent=srm_intent(srm),
         quality=quality_flags(elevation=srm.elevation_m is not None, heading=srm.heading_deg is not None,
                               speed=srm.speed_mps is not None, time=src is not None, intent=True),
-        flags=tuple(flags))
+        flags=tuple(flags), position_field=field, alt_lat=alt[0], alt_lon=alt[1])
 
 
-def read_srm(payload, arrival_utc, station_id=19, monitored=None):
+def read_srm(payload, arrival_utc, station_id=19, monitored=None, prefer_j2735=False):
     """Decode + observe (raises ValueError with the rejection reason)."""
-    return observation(parse_srm(payload, station_id, monitored), arrival_utc)
+    return observation(parse_srm(payload, station_id, monitored), arrival_utc, prefer_j2735)

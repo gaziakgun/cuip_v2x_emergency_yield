@@ -72,25 +72,57 @@ The adapters are the only code that reads raw messages.
 An SRM without the optional fields behaves exactly as before; its heading, speed and time
 are `derived`.
 
-**Fusion (`input_fusion.py`):** matching is by station id. Each source has its own clock and
-tracker.
+**Which BSMs count (`bsm_adapter.emergency_active`):** vehicleAlerts `responseType` =
+emergency AND (`lightsUse` OR `sirenUse` in use). Missing vehicleAlerts, another response
+type, or lights and siren both off: ignored (no track, no yield), counted in
+`input_stats.bsm.ignored_reasons` as "ignored: not active: ...". The allowlist
+`monitored_station_ids` is separate (tests `[19]`, empty in real use); when empty the rule
+alone decides.
+
+**Identity and association (`ev_coordinator.py`):**
+- primary: the sender's stable id (BSM TemporaryID = SRM stationID);
+- fallback, always active: an unknown id (BSM rotation, or an SRM whose stationID differs
+  from the BSM id) joins an existing track if it is within `input.assoc_gate_m` (5 m) of the
+  track's predicted position and its heading (`assoc_heading_tol_deg`, 30) and speed
+  (`assoc_speed_tol_mps`, 3) are consistent. A rotation is confirmed once the old id has
+  been silent `assoc_confirm_s` (0.3 s); if the old id keeps talking the new id becomes its
+  own track. The joined track keeps its identity, generation and settle state: no reset,
+  re-settle or re-trigger;
+- two distinct vehicles close together do not merge (an id still talking is never taken
+  over; heading/speed must match).
+
+**Fusion (`input_fusion.py`):** each source has its own clock and tracker.
 - Kinematics and time come from `input.primary` (default `bsm`) while it is fresh
   (`input.fallback_after_s`, 0.5 s) and warm. Otherwise they come from the other source.
 - A switch keeps the track generation and its settle state.
-- BSM and SRM positions more than `input.position_conflict_m` (10 m) apart set
-  `position_conflict`. The kinematics stay with the active source.
+- **Conflict:** BSM and SRM positions more than `input.position_conflict_m` (10 m) apart set
+  `position_conflict`. Persisting `input.conflict_persist_s` (1 s):
+  - ids not guaranteed identical (a source linked by position): split into two tracks;
+  - ids identical: the BSM stays active but the track is UNRELIABLE. The trigger is
+    evaluated on both positions and the more threatening one (smaller τ / distance) wins;
+    an active yield is never released (radius release and SRM-hold timeout grant are
+    withheld) until the conflict resolves or the operator releases. "source conflict" is
+    shown in the status (`unreliable`, `flags`) and in the planning factor detail.
+- **Measured kinematics:** a measured speed/heading has priority (J2735 8191 / 28800 =
+  missing). The derived values (position regression) are a consistency check: a
+  disagreement > `input.kin_speed_tol_mps` (3) or `input.kin_heading_tol_deg` (30) for
+  `input.kin_persist_s` (1 s) flags `kinematics_inconsistent`; the trigger then also
+  evaluates the derived velocity and uses the more conservative result (higher closing
+  speed). No heading is derived below `classify.min_speed_for_heading_mps` (1.0): the
+  measured or last valid heading is used. An SRM without kinematics keeps the derived
+  values.
+- **SRM position:** classifier mode uses J2735 `requestor.position` when present, else the
+  wrapper `lat`/`lon` (`fields.position.field` in the status). Both present and more than
+  `input.srm_mismatch_m` (5 m) apart: unreliable, as for an identical-id conflict. The
+  legacy mode (classifier off) uses the wrapper, unchanged.
 - SRM intent is kept as data only; no logic uses it yet (future: crossing and turn
   prediction).
 
-**Emergency filter for BSM:**
-- with `monitored_station_ids` empty, a BSM must carry SpecialVehicleExtensions
-  `vehicleAlerts`;
-- with a list, the station must be in it.
-
 **Feed requirements:**
 - **BSM, 10 Hz:**
-  - coreData with `id` = the vehicle's SRM stationID (a stable id, not a rotating
-    TemporaryID);
+  - coreData with `id` = the vehicle's SRM stationID. **The OBU must keep a stable
+    temporary ID for emergency vehicles, or provide a mapping**; the position association
+    is a fallback only;
   - `secMark`, `lat`, `long`, `elev`, `speed`, `heading`, `msgCnt`;
   - vehicleAlerts `lightsUse`, `sirenUse`, `responseType`.
 - **SRM, optional fields to request upstream:**
@@ -179,7 +211,12 @@ See `config/sim_ev_classifier.yaml` for every parameter with its value; defaults
 `oncoming.enabled`, `oncoming.shift_lead_s`, `crossing.enabled`, `crossing.entry_gap_m`, `crossing.response_time_s`, `crossing.clear_m`,
 `crossing.hold_max_s`, `follow.*`, `classify.*`, `relevance.*`, `settle` parameters, the time parameters above
 (`delay_window_s`, `latency_window_s`, `max_srm_age_s`), the inputs `bsm_topic`, `input.bsm.enabled`,
-`input.srm.enabled`, `input.primary`, `input.fallback_after_s`, `input.position_conflict_m`.
+`input.srm.enabled`, `input.primary`, `input.fallback_after_s`, `input.position_conflict_m`,
+`input.conflict_persist_s`, `input.srm_mismatch_m`, `input.assoc_gate_m`, `input.assoc_heading_tol_deg`,
+`input.assoc_speed_tol_mps`, `input.assoc_confirm_s`, `input.kin_speed_tol_mps`, `input.kin_heading_tol_deg`,
+`input.kin_persist_s`, `classify.min_speed_for_heading_mps`. Vehicle (stage 4):
+`config/vehicle_ev_classifier.yaml` (`vehicle.launch.py profile:=ev_classifier`); the other vehicle
+profiles keep the classifier off (SRM only, legacy radius, no BSM subscription).
 
 ## Status
 

@@ -44,7 +44,9 @@ class ClassifierConfig:
     max_conflict_horizon_m: float = 900.
     heading_tolerance_rad: float = .6
     heading_hysteresis_rad: float = .15
-    heading_min_speed_mps: float = 1.5
+    # Heading is never derived from positions below this speed (measured heading,
+    # else the last valid heading label).
+    min_speed_for_heading_mps: float = 1.
     stationary_speed_mps: float = 1.
     moving_speed_mps: float = 2.
     beside_band_m: float = 5.
@@ -88,15 +90,39 @@ class Facts:
 
 
 def _heading_from(track, min_speed):
-    if track.reliable and track.speed >= min_speed:
-        return math.atan2(track.vy, track.vx), (track.vx, track.vy), 'regression'
-    if track.reported_vx is not None and math.hypot(track.reported_vx, track.reported_vy) >= min_speed:
-        return math.atan2(track.reported_vy, track.reported_vx), (track.reported_vx, track.reported_vy), 'reported'
+    """(yaw or None, velocity (vx, vy) or None, source). Measured (message) speed and
+    heading take priority; the position regression fills in what is not measured
+    (heading only above ``min_speed``). Sources: measured | measured_speed+derived_heading
+    | derived_speed+measured_heading | regression | none."""
+    mspd = getattr(track, 'measured_speed', None)
+    myaw = getattr(track, 'measured_yaw', None)
+    dspd = track.speed if track.reliable else None
+    dyaw = math.atan2(track.vy, track.vx) if track.reliable and track.speed >= min_speed else None
+    if mspd is None and myaw is None and track.reported_vx is not None:
+        # Legacy reported velocity without the measured split (tests / old callers).
+        mspd, myaw = math.hypot(track.reported_vx, track.reported_vy), math.atan2(track.reported_vy, track.reported_vx)
+        if mspd < 1e-9:
+            myaw = None
+    if mspd is not None or myaw is not None:
+        speed = mspd if mspd is not None else dspd
+        yaw = myaw if myaw is not None else dyaw
+        source = ('measured' if mspd is not None and myaw is not None else
+                  'measured_speed+derived_heading' if mspd is not None else 'derived_speed+measured_heading')
+        if speed is None:
+            return yaw, None, source
+        if yaw is None:
+            # Direction unknown: only a standstill is a usable velocity.
+            return None, ((0., 0.) if speed < min_speed else None), source
+        return yaw, (speed*math.cos(yaw), speed*math.sin(yaw)), source
     if track.reliable:
-        return None, (track.vx, track.vy), 'regression'
-    if track.reported_vx is not None:
-        return None, (track.reported_vx, track.reported_vy), 'reported'
+        return dyaw, (track.vx, track.vy), 'regression'
     return None, None, 'none'
+
+
+def derived_only(track):
+    """The same track with the measured kinematics removed (regression only)."""
+    from dataclasses import replace
+    return replace(track, reported_vx=None, reported_vy=None, measured_yaw=None, measured_speed=None)
 
 
 def track_facts(corridor, track, ego_xy, ego_speed, config, ego_hint=None, track_hint=None,
@@ -107,7 +133,7 @@ def track_facts(corridor, track, ego_xy, ego_speed, config, ego_hint=None, track
         f.reason = 'no track'
         return f
     f.distance = math.hypot(track.x-ego_xy[0], track.y-ego_xy[1])
-    yaw, velocity, source = _heading_from(track, config.heading_min_speed_mps)
+    yaw, velocity, source = _heading_from(track, config.min_speed_for_heading_mps)
     f.velocity_source = source
     f.reliable = velocity is not None
     if velocity is not None:
@@ -138,8 +164,11 @@ def crossing_facts(corridor, track, facts, config, ego_speed, entry_gap_m=1., st
     dict(conflict_s, eta_ambulance_s, eta_ego_s, overlap, lane_id) or None."""
     if not facts.reliable or facts.speed < config.moving_speed_mps:
         return None
-    vx, vy = (track.vx, track.vy) if track.reliable else (track.reported_vx, track.reported_vy)
-    yaw = math.atan2(vy, vx)
+    yaw, velocity, _ = _heading_from(track, config.min_speed_for_heading_mps)
+    if velocity is None:
+        return None
+    if yaw is None:
+        yaw = math.atan2(velocity[1], velocity[0])
     horizon = min(config.max_conflict_horizon_m, facts.speed*config.max_time_to_conflict_s)
     paths, start = corridor.predicted_paths(track.x, track.y, yaw, horizon,
                                             heading_tolerance=config.heading_tolerance_rad)

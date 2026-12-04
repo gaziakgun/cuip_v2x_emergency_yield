@@ -63,6 +63,7 @@ def lane_change_plan(state, cls, tau, has_right_lane, now, min_tau, timeout, ser
     return 'wait'
 
 
+INPUT_KEYS = {'bsm_enabled': 'input.bsm.enabled', 'srm_enabled': 'input.srm.enabled'}
 RELEVANCE_KEYS = ('corridor_half_width_m', 'corridor_hysteresis_m', 'max_time_to_conflict_s',
                   'conflict_window_s', 'conflict_radius_m', 'max_conflict_horizon_m')
 HOST_CLOCK_CHECKS = ('auto', 'assume_synced', 'unsynced')
@@ -82,9 +83,9 @@ def ev_defaults():
          'crossing.clear_m': 8., 'crossing.hold_max_s': 10.,
          'multilane.enabled': False, 'multilane.lane_change_timeout_s': 12.,
          'multilane.min_tau_for_lane_change_s': 12.,
-         'bsm_topic': '/v2x/bsm', 'input.bsm.enabled': True, 'input.srm.enabled': True,
-         'input.primary': 'bsm', 'input.fallback_after_s': InputConfig().fallback_after_s,
-         'input.position_conflict_m': InputConfig().position_conflict_m}
+         'bsm_topic': '/v2x/bsm'}
+    for key, value in InputConfig().__dict__.items():
+        d[INPUT_KEYS.get(key, 'input.'+key)] = value
     t = TimeConfig()
     for key in ('max_srm_age_s', 'max_future_skew_s', 'max_clock_offset_s', 'max_latency_jitter_s',
                 'clock_window_s', 'delay_window_s', 'latency_window_s'):
@@ -122,11 +123,10 @@ class EvNodeMixin:
             raise ValueError(f'host_clock_check must be one of {HOST_CLOCK_CHECKS}')
         if self.p['input.primary'] not in SOURCES:
             raise ValueError(f'input.primary must be one of {SOURCES}')
-        self.input_config = InputConfig(
-            primary=self.p['input.primary'], bsm_enabled=bool(self.p['input.bsm.enabled']),
-            srm_enabled=bool(self.p['input.srm.enabled']),
-            fallback_after_s=float(self.p['input.fallback_after_s']),
-            position_conflict_m=float(self.p['input.position_conflict_m']))
+        self.input_config = InputConfig(**{
+            k: (self.p[INPUT_KEYS.get(k, 'input.'+k)] if k == 'primary' else
+                bool(self.p[INPUT_KEYS[k]]) if k in INPUT_KEYS else float(self.p['input.'+k]))
+            for k in InputConfig.__dataclass_fields__})
         self.input_stats = InputStats()
         if not self.ev_enabled:
             return
@@ -274,11 +274,11 @@ class EvNodeMixin:
         self.corridor_route_id = self.route_id
 
     # -------------------------------------------------------------- SRM
-    def ev_ingest(self, obs, x, y):
+    def ev_ingest(self, obs, x, y, alt_xy=None):
         """One adapter observation at map (x, y) into the coordinator."""
         accepted, reason = self.ev.ingest(
             obs, x, y, self.get_clock().now().nanoseconds/1e9, time.monotonic(),
-            self.host_clock.get('synced', False), protected=(self.yield_station,))
+            self.host_clock.get('synced', False), protected=(self.yield_station,), alt_xy=alt_xy)
         if accepted:
             self.input_stats.accept(obs.source, obs.arrival_time)
         else:
@@ -289,13 +289,18 @@ class EvNodeMixin:
 
     def on_bsm(self, msg):
         """BSM input (classifier only): adapter -> observation -> map XY -> fusion."""
-        from .bsm_adapter import read_bsm
+        from .bsm_adapter import emergency_active, read_bsm
         utc = time.time()
         if not self.input_config.bsm_enabled:
             self.input_stats.ignore('bsm')
             return
         try:
             obs = read_bsm(msg.data, utc, tuple(self.p['monitored_station_ids']))
+            counts, why = emergency_active(obs)
+            if not counts:
+                # Not an active emergency vehicle: no track, no yield.
+                self.input_stats.ignore('bsm', why, obs.station_id, utc)
+                return
             if self.projection is None or self.info is None:
                 return
             x, y = self.projection.forward(obs.lat, obs.lon)
@@ -303,6 +308,14 @@ class EvNodeMixin:
             self.input_stats.reject('bsm', str(exc), utc)
             return
         self.ev_ingest(obs, x, y)
+
+    def ev_release_block(self):
+        """Reason an active yield must not be released by a timeout grant (the yield
+        station's track is unreliable: source conflict), else None."""
+        if not getattr(self, 'ev_enabled', False) or self.yield_station is None:
+            return None
+        st = self.ev.station(self.yield_station)
+        return st.inputs.unreliable if st is not None else None
 
     # ------------------------------------------------------------- tick
     def ev_update(self, now):

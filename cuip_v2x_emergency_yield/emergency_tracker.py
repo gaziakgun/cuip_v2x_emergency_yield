@@ -28,6 +28,10 @@ class Track:
     reported_vy: object = None
     # Seconds the position was extrapolated to the query time (latency compensation).
     extrapolated_s: float = 0.
+    # Measured (message) heading as a map-frame yaw (rad) and speed (m/s) of the
+    # latest sample, each None when the message did not carry it.
+    measured_yaw: object = None
+    measured_speed: object = None
 
 
 class EmergencyTracker:
@@ -36,6 +40,7 @@ class EmergencyTracker:
         self.samples = deque()
         self.generation = next(_GENERATIONS)
         self.reported = None      # (time, vx, vy) of the latest SRM heading/speed
+        self.measured = None      # (time, yaw or None, speed or None) of the latest sample
         self.reason = 'awaiting SRM samples'
         self.duplicate_timestamps = 0
         self.last_reset_reason = ''
@@ -47,14 +52,16 @@ class EmergencyTracker:
         self.samples.clear()
         self.generation = next(_GENERATIONS)
         self.reported = None
+        self.measured = None
         self.reason = reason
         self.last_reset_reason = reason
         self.residual = None
         self.started = None
         self.count = 0
 
-    def update(self, now, x, y, reported=None):
-        """Add a sample. ``reported``: optional map-frame (vx, vy) from the SRM."""
+    def update(self, now, x, y, reported=None, measured=None):
+        """Add a sample. ``reported``: optional map-frame (vx, vy) from the message.
+        ``measured``: optional (heading_deg clockwise from north or None, speed_mps or None)."""
         if not all(math.isfinite(v) for v in (now, x, y)):
             self.reset('nonfinite track input')
             return
@@ -79,6 +86,11 @@ class EmergencyTracker:
         self.count += 1
         if reported is not None and all(math.isfinite(v) for v in reported):
             self.reported = (now, float(reported[0]), float(reported[1]))
+        if measured is not None and any(v is not None for v in measured):
+            heading, speed = measured
+            yaw = math.radians(90.-heading) if heading is not None and math.isfinite(heading) else None
+            spd = float(speed) if speed is not None and math.isfinite(speed) else None
+            self.measured = (now, yaw, spd)
         while len(self.samples) > 2 and now-self.samples[0][0] > self.window:
             self.samples.popleft()
 
@@ -90,6 +102,8 @@ class EmergencyTracker:
                 self.started += dt
             if self.reported is not None:
                 self.reported = (self.reported[0]+dt,)+self.reported[1:]
+            if self.measured is not None:
+                self.measured = (self.measured[0]+dt,)+self.measured[1:]
 
     def diagnostics(self):
         return dict(sample_count=len(self.samples),
@@ -109,10 +123,13 @@ class EmergencyTracker:
         rvx = rvy = None
         if self.reported is not None and self.reported[0] == t:
             rvx, rvy = self.reported[1], self.reported[2]
+        myaw = mspd = None
+        if self.measured is not None and self.measured[0] == t:
+            myaw, mspd = self.measured[1], self.measured[2]
         if len(self.samples) < 4 or span < .5:
             self.reason = 'insufficient distinct-time GNSS samples'
             self.residual = None
-            return Track(x, y, 0., 0., t, 0., False, self.generation, rvx, rvy)
+            return Track(x, y, 0., 0., t, 0., False, self.generation, rvx, rvy, 0., myaw, mspd)
         mt = sum(s[0]-t for s in self.samples)/len(self.samples)
         mx = sum(s[1] for s in self.samples)/len(self.samples)
         my = sum(s[2] for s in self.samples)/len(self.samples)
@@ -129,4 +146,9 @@ class EmergencyTracker:
         dt = 0.
         if reliable and max_extrapolation_s > 0:
             dt = min(max(0., now-t+latency_s), max_extrapolation_s)
-        return Track(x+vx*dt, y+vy*dt, vx, vy, t, speed, reliable, self.generation, rvx, rvy, dt)
+        if dt > 0 and myaw is not None and mspd is not None:
+            # Extrapolate along the measured velocity when the message carries it.
+            ex, ey = mspd*math.cos(myaw), mspd*math.sin(myaw)
+        else:
+            ex, ey = vx, vy
+        return Track(x+ex*dt, y+ey*dt, vx, vy, t, speed, reliable, self.generation, rvx, rvy, dt, myaw, mspd)

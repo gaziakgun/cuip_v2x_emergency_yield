@@ -55,6 +55,11 @@ class EmergencyVehicleObservation:
     intent: object = None
     quality: dict = field(default_factory=dict)
     flags: tuple = ()
+    # Which message field gave lat/lon (SRM: 'requestor.position' or 'lat/lon'), and the
+    # other SRM position (wrapper lat/lon while the J2735 one is used) for the cross-check.
+    position_field: str = ''
+    alt_lat: object = None
+    alt_lon: object = None
 
     def __post_init__(self):
         if self.source not in SOURCES:
@@ -90,7 +95,8 @@ class InputStats:
 
     def __init__(self):
         self.s = {src: dict(accepted=0, rejected=0, reject_counts={}, last_reject=None,
-                            last_reject_utc=None, last_accept_utc=None, ignored=0) for src in SOURCES}
+                            last_reject_utc=None, last_accept_utc=None, ignored=0, ignored_reasons={},
+                            ignored_stations={}) for src in SOURCES}
 
     def accept(self, source, utc):
         d = self.s[source]
@@ -105,9 +111,19 @@ class InputStats:
         d['last_reject'] = str(reason)
         d['last_reject_utc'] = round(utc, 3)
 
-    def ignore(self, source):
-        """Message on a disabled input (not decoded)."""
-        self.s[source]['ignored'] += 1
+    def ignore(self, source, reason='input disabled', station=None, utc=None):
+        """Message not used: input disabled, or a BSM of a vehicle that is not an
+        active emergency vehicle ("ignored: not active")."""
+        d = self.s[source]
+        d['ignored'] += 1
+        d['ignored_reasons'][reason] = d['ignored_reasons'].get(reason, 0)+1
+        if station is not None:
+            d['ignored_stations'][str(station)] = dict(reason='ignored: '+reason,
+                                                       last_utc=None if utc is None else round(utc, 3))
+            if len(d['ignored_stations']) > 16:
+                d['ignored_stations'].pop(next(iter(d['ignored_stations'])))
 
     def status(self):
-        return {src: dict(d, reject_counts=dict(d['reject_counts'])) for src, d in self.s.items()}
+        return {src: dict(d, reject_counts=dict(d['reject_counts']), ignored_reasons=dict(d['ignored_reasons']),
+                          ignored_stations={k: dict(v) for k, v in d['ignored_stations'].items()})
+                for src, d in self.s.items()}

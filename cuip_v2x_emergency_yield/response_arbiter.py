@@ -72,6 +72,8 @@ class Entry:
     follow: object = None          # FollowLimit or None
     stop_limit: object = None      # (limit, hard, reason) for a stop before a junction entry
     suppressed: bool = False
+    unreliable: object = None      # reason (source conflict): never released while set
+    flags: list = field(default_factory=list)
 
     @property
     def response(self):
@@ -216,6 +218,11 @@ def arbitrate(entries, yield_active, yield_station, config):
         if focus is None:
             d.reason = 'yield station not tracked'
             d.clear = False
+        elif focus.unreliable:
+            # Source conflict: never release; hold until it resolves or the operator releases.
+            d.clear = False
+            d.reason = f'{focus.unreliable}: holding the yield until it resolves or the operator releases'
+            d.flags.append(f'station {yield_station}: source conflict, release blocked')
         else:
             relevant = focus.trigger or focus.response == YIELD
             far = focus.facts.distance > config.yield_release_distance_m
