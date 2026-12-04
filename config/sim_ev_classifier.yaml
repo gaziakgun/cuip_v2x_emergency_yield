@@ -57,10 +57,22 @@
     # ---------------- emergency-vehicle classifier (ev_node.py) ----------------
     ev_classifier:
       enabled: true
-    # SRM stations handled; empty: all stations (station_id above is then unused).
+    # Stations handled (BSM TemporaryID = SRM stationID); empty: all stations (station_id
+    # above is then unused; a BSM must then carry SpecialVehicleExtensions.vehicleAlerts).
     monitored_station_ids: [19, 20, 21]
     max_tracks: 8
-    # SRM time: receipt | source | auto (source time when present, flagged fallback).
+    # Inputs (EV_CLASSIFIER.md section 13): BSM primary, SRM fallback + intent.
+    bsm_topic: /v2x/bsm
+    input:
+      bsm:
+        enabled: true
+      srm:
+        enabled: true
+      primary: bsm                # kinematics/time from this source while fresh
+      fallback_after_s: 0.5       # primary silent this long -> the other source (< srm_timeout_s)
+      position_conflict_m: 10.0   # BSM/SRM positions further apart: position_conflict flag
+    # Source time: receipt | source | auto (source time when present, flagged fallback).
+    # Applies to both inputs (BSM secMark, SRM timeStamp/second).
     srm_time_source: auto
     max_srm_age_s: 1.0
     max_future_skew_s: 0.2

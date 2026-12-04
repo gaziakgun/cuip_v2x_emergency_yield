@@ -450,6 +450,18 @@ class FakeSrm:
         self.msg_count, self.heading_deg, self.speed_mps = count, heading, speed
 
 
+def ingest(coord, fake, x, y, ros_now, utc_now, mono_now, synced, protected=(), source='srm'):
+    """Coordinator input through an observation (as the SRM adapter builds it)."""
+    from cuip_v2x_emergency_yield.ev_input import EmergencyVehicleObservation, quality_flags
+    src = source_time_utc(fake.minute_of_year, fake.second_ms, utc_now)
+    obs = EmergencyVehicleObservation(
+        station_id=fake.station_id, source=source, lat=0., lon=0., arrival_time=utc_now, source_timestamp=src,
+        heading_deg=fake.heading_deg, speed_mps=fake.speed_mps, msg_count=fake.msg_count,
+        quality=quality_flags(heading=fake.heading_deg is not None, speed=fake.speed_mps is not None,
+                              time=src is not None))
+    return coord.ingest(obs, x, y, ros_now, mono_now, synced, protected=protected)
+
+
 def drive(coord, stations, seconds, ego=(0., 0.), ego_speed=11., yield_active=False, yield_station=None,
           start=0.):
     """stations: {id: f(t) -> (x, y)}; ego fixed. Returns the last decision."""
@@ -458,7 +470,7 @@ def drive(coord, stations, seconds, ego=(0., 0.), ego_speed=11., yield_active=Fa
         t = start+k*.1
         for sid, pos in stations.items():
             x, y = pos(t)
-            coord.ingest(FakeSrm(sid), x, y, t, 1e9+t, t, True)
+            ingest(coord, FakeSrm(sid), x, y, t, 1e9+t, t, True)
         d = coord.step(t, t, ego, ego_speed, yield_active, yield_station)
     return d
 
@@ -493,18 +505,18 @@ def test_coordinator_late_detection_and_unavailable_corridor(corridor):
 def test_coordinator_max_tracks_evicts_oldest_not_protected(corridor):
     coord = EvCoordinator(CoordinatorConfig(max_tracks=2))
     coord.set_corridor(corridor)
-    coord.ingest(FakeSrm(1), 0., 0., 0., 1e9, 0., True)
-    coord.ingest(FakeSrm(2), 0., 0., 0., 1e9, 1., True)
-    assert coord.ingest(FakeSrm(3), 0., 0., 0., 1e9, 2., True, protected=(1,))[0]
+    ingest(coord, FakeSrm(1), 0., 0., 0., 1e9, 0., True)
+    ingest(coord, FakeSrm(2), 0., 0., 0., 1e9, 1., True)
+    assert ingest(coord, FakeSrm(3), 0., 0., 0., 1e9, 2., True, protected=(1,))[0]
     assert set(coord.stations) == {1, 3}
-    assert not coord.ingest(FakeSrm(4), 0., 0., 0., 1e9, 3., True, protected=(1, 3))[0]
+    assert not ingest(coord, FakeSrm(4), 0., 0., 0., 1e9, 3., True, protected=(1, 3))[0]
 
 
 def test_coordinator_lost_tracks_forgotten_except_yield_station(corridor):
     coord = EvCoordinator(CoordinatorConfig(lost_forget_s=2.))
     coord.set_corridor(corridor)
-    coord.ingest(FakeSrm(1), -100., 0., 0., 1e9, 0., True)
-    coord.ingest(FakeSrm(2), -100., 0., 0., 1e9, 0., True)
+    ingest(coord, FakeSrm(1), -100., 0., 0., 1e9, 0., True)
+    ingest(coord, FakeSrm(2), -100., 0., 0., 1e9, 0., True)
     coord.step(5., 5., (0., 0.), 0., True, 1)
     assert set(coord.stations) == {1}
 
@@ -643,7 +655,7 @@ def test_coordinator_reports_settling_and_delays_trigger(corridor):
     first_trigger, seen_settling = None, False
     for k in range(40):
         t = .1*k
-        coord.ingest(FakeSrm(19), -200.+15.*t, 0., t, 1e9+t, t, True)
+        ingest(coord, FakeSrm(19), -200.+15.*t, 0., t, 1e9+t, t, True)
         d = coord.step(t, t, (0., 0.), 0.)
         tr = coord.status(t)['tracks'][0]
         seen_settling |= tr['settle']['settling']
@@ -696,7 +708,7 @@ def test_coordinator_latency_monitor_survives_forgotten_station(corridor):
         pass
     srm = FakeSrm(7)
     srm.second_ms, srm.minute_of_year = 30000, None
-    coord.ingest(srm, -100., 0., 0., 60.*1000+30.25, 0., True)
+    ingest(coord, srm, -100., 0., 0., 60.*1000+30.25, 0., True)
     coord.step(5., 5., (0., 0.), 0.)
     assert 7 not in coord.stations
     assert coord.status(5.)['latency_monitor']['samples_total'] == 1
@@ -822,7 +834,7 @@ def test_overtaking_ambulance_keeps_speed_estimate_and_follow_limit(corridor):
     limits = []
     for k in range(30, 120):
         t = k*.1
-        coord.ingest(FakeSrm(19), *track(t), t, 1e9+t, t, True)
+        ingest(coord, FakeSrm(19), *track(t), t, 1e9+t, t, True)
         d = coord.step(t, t, (0., 0.), 0., True, 19)
         if st.classifier.cls == 'AHEAD_MOVING':
             limits.append(d.velocity_limit)

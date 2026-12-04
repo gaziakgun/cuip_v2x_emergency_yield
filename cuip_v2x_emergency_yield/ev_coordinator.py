@@ -1,7 +1,10 @@
 """Multi-vehicle emergency-vehicle coordination (no ROS imports; the node feeds it).
 
-Per monitored station: an ``ev_time.StationClock`` (source time, latency, skew),
-an ``EmergencyTracker`` (velocity regression on corrected sample times) and an
+Input: ``EmergencyVehicleObservation`` only (ev_input.py; the BSM / SRM adapters
+are the only code that reads raw messages). Per monitored station:
+``input_fusion.StationInputs`` (per source an ``ev_time.StationClock`` for source
+time, latency and skew, and an ``EmergencyTracker`` doing the velocity regression on
+corrected sample times; the station tracker follows the selected source) and an
 ``EvClassifier``. Each tick ``step`` classifies every live track against the
 ``RouteCorridor``, evaluates its yield trigger and follow/hold limit, and
 ``response_arbiter.arbitrate`` returns the focus station and the response.
@@ -14,8 +17,8 @@ from collections import deque
 from dataclasses import dataclass
 import math
 
-from .emergency_tracker import EmergencyTracker
-from .ev_time import StationClock, TimeConfig, source_time_utc, LatencyMonitor
+from .ev_time import TimeConfig, LatencyMonitor
+from .input_fusion import InputConfig, StationInputs
 from .ev_classifier import ClassifierConfig, EvClassifier, track_facts, crossing_facts, RESPONSE
 from .follow_policy import FollowBand, FollowConfig
 from .response_arbiter import Entry, TriggerConfig, arbitrate, crossing_stop, follow_for, yield_trigger
@@ -97,12 +100,12 @@ class Station:
     def __init__(self, sid, coordinator):
         c = coordinator
         self.id = sid
-        self.tracker = EmergencyTracker(timeout=c.c.srm_timeout_s)
-        self.clock = StationClock(c.time_config, c.latency_all)
+        self.inputs = StationInputs(c.input_config, c.c.srm_timeout_s, c.time_config, c.latency_all)
+        self.tracker = self.inputs.tracker
         self.classifier = EvClassifier(c.cls_config)
         self.follow_band = FollowBand(c.follow_config)
-        self.last_receipt = -math.inf       # monotonic
-        self.last_srm = None
+        self.last_receipt = -math.inf       # monotonic, any source
+        self.last_obs = None                # latest accepted observation, any source
         self.s_hint = None
         self.first_classified = None
         self.late_detection = None          # dict when the first trigger evaluation already fired
@@ -112,7 +115,6 @@ class Station:
         self.entry = None
         self.generation = None
         self.last_class = None
-        self.latency = 0.                   # validated constant latency (s)
         self.triggered = False              # time-trigger hysteresis
         self.speeds = deque()               # (now, speed estimate) for the settle check
         self.settle = dict(settling=True, waiting_for=['age', 'samples', 'speed_spread'])
@@ -120,8 +122,10 @@ class Station:
 
 class EvCoordinator:
     def __init__(self, config=CoordinatorConfig(), time_config=TimeConfig(), cls_config=ClassifierConfig(),
-                 trigger_config=TriggerConfig(), follow_config=FollowConfig(), settle_config=SettleConfig()):
+                 trigger_config=TriggerConfig(), follow_config=FollowConfig(), settle_config=SettleConfig(),
+                 input_config=InputConfig()):
         self.c = config
+        self.input_config = input_config
         self.settle_config = settle_config
         self.latency_all = LatencyMonitor(time_config.latency_window_s)   # survives forgotten stations
         self.time_config, self.cls_config = time_config, cls_config
@@ -135,6 +139,7 @@ class EvCoordinator:
         self.entries = []
         self.rejected = 0
         self.last_reject = ''
+        self.rejected_by_source = {'bsm': 0, 'srm': 0}
         self.events = []        # class transitions for logging (drained by the node)
 
     # ------------------------------------------------------------- input
@@ -145,31 +150,51 @@ class EvCoordinator:
         for st in self.stations.values():
             st.s_hint = None
 
-    def ingest(self, srm, x, y, ros_now, utc_now, mono_now, host_synced, protected=()):
-        """Add one parsed SRM at map position (x, y). Returns (accepted, reason)."""
-        sid = srm.station_id
+    def _reject(self, source, reason):
+        self.rejected += 1
+        self.rejected_by_source[source] = self.rejected_by_source.get(source, 0)+1
+        self.last_reject = reason
+        return False, reason
+
+    def ingest(self, obs, x, y, ros_now, mono_now, host_synced, protected=()):
+        """Add one observation at map position (x, y). Returns (accepted, reason)."""
+        sid = obs.station_id
+        if not self.input_config.enabled(obs.source):
+            return self._reject(obs.source, f'station {sid}: input {obs.source} disabled')
         st = self.stations.get(sid)
         if st is None:
             if len(self.stations) >= self.c.max_tracks:
                 evictable = [s for s in self.stations.values() if s.id not in protected]
                 if not evictable:
-                    self.rejected += 1
-                    self.last_reject = f'station {sid}: max_tracks reached'
-                    return False, self.last_reject
+                    return self._reject(obs.source, f'station {sid}: max_tracks reached')
                 oldest = min(evictable, key=lambda s: s.last_receipt)
                 del self.stations[oldest.id]
             st = self.stations[sid] = Station(sid, self)
-        src = source_time_utc(srm.minute_of_year, srm.second_ms, utc_now)
-        verdict = st.clock.update(utc_now, src, srm.msg_count, host_synced)
+        src = st.inputs.sources[obs.source]
+        verdict = src.clock.update(obs.arrival_time, obs.source_timestamp, obs.msg_count, host_synced)
         if not verdict.accepted:
-            self.rejected += 1
-            self.last_reject = f'station {sid}: {verdict.reason}'
-            return False, self.last_reject
-        st.tracker.shift(verdict.rebase_s)
-        st.tracker.update(ros_now-verdict.correction_s, x, y, j2735_velocity(srm.heading_deg, srm.speed_mps))
-        st.latency = verdict.latency_s
+            return self._reject(obs.source, f'station {sid} {obs.source}: {verdict.reason}')
+        src.tracker.shift(verdict.rebase_s)
+        t = ros_now-verdict.correction_s
+        if st.inputs.check_conflict(obs.source, t, x, y, mono_now, obs.arrival_time) == 'onset':
+            self.events.append((ros_now, sid, 'inputs', 'position_conflict',
+                                f'BSM/SRM positions {st.inputs.conflict["distance_m"]} m apart '
+                                f'(> {self.input_config.position_conflict_m:g} m); kinematics from '
+                                f'{st.inputs.active}'))
+        src.tracker.update(t, x, y, j2735_velocity(obs.heading_deg, obs.speed_mps))
+        src.latency = verdict.latency_s
+        src.verdict = verdict
+        src.last_receipt = mono_now
+        src.last_obs = obs
+        if obs.source == 'srm' and obs.intent is not None:
+            st.inputs.intent, st.inputs.intent_time = obs.intent, obs.arrival_time
+        before = st.inputs.active
+        st.inputs.select(mono_now)
+        if st.inputs.active != before and st.last_obs is not None:
+            self.events.append((ros_now, sid, 'source '+before, 'source '+st.inputs.active,
+                                'input source switch'))
         st.last_receipt = mono_now
-        st.last_srm = srm
+        st.last_obs = obs
         return True, verdict.mode
 
     # -------------------------------------------------------------- step
@@ -186,8 +211,13 @@ class EvCoordinator:
             self.ego_proj = corridor.project(ego_xy[0], ego_xy[1], self.ego_s, prefer_route=True)
             self.ego_s = self.ego_proj.s if self.ego_proj else None
         for sid, st in sorted(self.stations.items()):
+            before = st.inputs.active
+            st.inputs.select(mono)
+            if st.inputs.active != before:
+                self.events.append((now, sid, 'source '+before, 'source '+st.inputs.active,
+                                    'input source switch'))
             # A validated constant latency is extrapolated too (capped as a whole).
-            track = st.tracker.estimate(now, self.c.max_extrapolation_s, st.latency)
+            track = st.tracker.estimate(now, self.c.max_extrapolation_s, st.inputs.active_source.latency)
             if track is None or ego_xy is None:
                 st.entry = None
                 continue
@@ -316,8 +346,9 @@ class EvCoordinator:
                 follow_limit_mps=r(e.follow.limit) if e and e.follow else None,
                 follow_hard=e.follow.hard if e and e.follow else None,
                 stop_limit=e.stop_limit if e else None,
-                late_detection=st.late_detection, time=st.clock.status(), settle=st.settle,
+                late_detection=st.late_detection, time=st.inputs.active_source.clock.status(), settle=st.settle,
                 srm_age_s=r(mono-st.last_receipt) if math.isfinite(st.last_receipt) else None,
+                inputs=st.inputs.status(mono, f.velocity_source if f else None),
                 class_changes=st.classifier.transitions, history=st.classifier.state.history[-6:]))
         d = self.decision
         return dict(available=self.corridor is not None, corridor_reason=self.corridor_reason,
@@ -329,4 +360,9 @@ class EvCoordinator:
                     velocity_limit_mps=d.velocity_limit if d else None,
                     velocity_limit_source=d.limit_source if d else None, hard_limit=d.hard if d else False,
                     flags=d.flags if d else [], rejected_srm=self.rejected, last_rejected=self.last_reject,
+                    rejected_by_source=dict(self.rejected_by_source),
+                    input=dict(primary=self.input_config.primary, bsm_enabled=self.input_config.bsm_enabled,
+                               srm_enabled=self.input_config.srm_enabled,
+                               fallback_after_s=self.input_config.fallback_after_s,
+                               position_conflict_m=self.input_config.position_conflict_m),
                     tracks=tracks[:limit])

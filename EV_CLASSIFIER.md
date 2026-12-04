@@ -53,10 +53,66 @@ Speed bands 1.0 / 2.0 m/s; heading 0.6 rad plus 0.15; corridor 8 m plus 2 m; bes
 change must persist 0.5 s toward a more protective response and 2.0 s toward a less
 protective one (1.5 s for the UNKNOWN classes).
 
+## Inputs: observation layer, BSM and SRM adapters
+
+Design doc section 13. The classifier consumes only `ev_input.EmergencyVehicleObservation`.
+The adapters are the only code that reads raw messages.
+
+| adapter | topic | position | heading / speed | time | other |
+|---|---|---|---|---|---|
+| `bsm_adapter.py` (primary) | `bsm_topic` (`/v2x/bsm`) | coreData `lat`/`long` | coreData `heading`/`speed` | `secMark` + receipt UTC minute (rollover-safe) | vehicleAlerts `lightsUse`, `sirenUse`, `responseType` |
+| `srm_adapter.py` | `srm_topic` (`/v2x/srm`) | wrapper `lat`/`lon` (required, unchanged) | optional `requestor.position` heading/speed | optional `timeStamp` + `second` | intent: intersection, inBound/outBound lanes, request id |
+
+**Field quality, per observation field:**
+- `measured`: carried in the message;
+- `derived`: computed by the node, either heading and speed from the position regression, or
+  time = arrival time;
+- `missing`: not available.
+
+An SRM without the optional fields behaves exactly as before; its heading, speed and time
+are `derived`.
+
+**Fusion (`input_fusion.py`):** matching is by station id. Each source has its own clock and
+tracker.
+- Kinematics and time come from `input.primary` (default `bsm`) while it is fresh
+  (`input.fallback_after_s`, 0.5 s) and warm. Otherwise they come from the other source.
+- A switch keeps the track generation and its settle state.
+- BSM and SRM positions more than `input.position_conflict_m` (10 m) apart set
+  `position_conflict`. The kinematics stay with the active source.
+- SRM intent is kept as data only; no logic uses it yet (future: crossing and turn
+  prediction).
+
+**Emergency filter for BSM:**
+- with `monitored_station_ids` empty, a BSM must carry SpecialVehicleExtensions
+  `vehicleAlerts`;
+- with a list, the station must be in it.
+
+**Feed requirements:**
+- **BSM, 10 Hz:**
+  - coreData with `id` = the vehicle's SRM stationID (a stable id, not a rotating
+    TemporaryID);
+  - `secMark`, `lat`, `long`, `elev`, `speed`, `heading`, `msgCnt`;
+  - vehicleAlerts `lightsUse`, `sirenUse`, `responseType`.
+- **SRM, optional fields to request upstream:**
+  - `timeStamp`/`second`/`sequenceNumber`;
+  - `requestor.position.position`, `heading`, `speed`;
+  - `outBoundLane`.
+- **Sender clock:** UTC-synced (GNSS or NTP). Otherwise the source time is flagged as skewed
+  and only relative spacing is used.
+
+**Sim check (2026-12-04, design doc 13.7):** behind, ahead-moving and oncoming were run with
+SRM only, BSM only and BSM+SRM. Each run matched the SRM-only references:
+- τ at trigger within 0.12 s;
+- trigger distance within 3 m;
+- margin before 50 m within 0.15 s.
+
+With BSM, the first class arrives about 0.6 s earlier, because heading and speed are
+measured from the first message.
+
 ## SRM time, latency and clock skew
 
 Optional J2735 fields are read when present (`timeStamp`, `second`, `sequenceNumber`,
-`requestor.position.heading/speed`; see `srm_subscriber.py`). Per station
+`requestor.position.heading/speed`; see `srm_adapter.py`). Per station
 (`ev_time.StationClock`):
 
 - `srm_time_source: auto` (default): source time when present; arrival time otherwise,
@@ -122,7 +178,8 @@ See `config/sim_ev_classifier.yaml` for every parameter with its value; defaults
 (empty: all), `trigger_mode`, `trigger_time_in_lane_s`, `trigger_time_oncoming_s`, `trigger_time_pullover_s`,
 `oncoming.enabled`, `oncoming.shift_lead_s`, `crossing.enabled`, `crossing.entry_gap_m`, `crossing.response_time_s`, `crossing.clear_m`,
 `crossing.hold_max_s`, `follow.*`, `classify.*`, `relevance.*`, `settle` parameters, the time parameters above
-(`delay_window_s`, `latency_window_s`, `max_srm_age_s`).
+(`delay_window_s`, `latency_window_s`, `max_srm_age_s`), the inputs `bsm_topic`, `input.bsm.enabled`,
+`input.srm.enabled`, `input.primary`, `input.fallback_after_s`, `input.position_conflict_m`.
 
 ## Status
 
@@ -130,7 +187,15 @@ See `config/sim_ev_classifier.yaml` for every parameter with its value; defaults
 - `available`, `focus_station`, `trigger`, `clear`, `velocity_limit_mps` and its source,
   `odd_warning`, `host_clock`;
 - per track: class, candidate, response, `tau_s`, `s_rel_m`, `d_lat_m`, `v_along_mps`,
-  time mode and flags, `late_detection`, follow limit, crossing data, class history.
+  time mode and flags, `late_detection`, follow limit, crossing data, class history;
+- per track `inputs`:
+  - `active` source, `switches`;
+  - `fields`: for each field its source, its quality and, for heading and speed, the
+    estimator used;
+  - per source: age, fresh/warm, quality, flags and a time summary;
+  - `position_conflict`, `intent`;
+- `input_stats`: per source accepted / rejected / ignored, reject counts by reason, last reject;
+  `rejected_by_source`.
 
 Class transitions are logged (`EV station N: OLD -> NEW (reason)`).
 

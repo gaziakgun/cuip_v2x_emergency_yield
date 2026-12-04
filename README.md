@@ -30,7 +30,7 @@ Defaults are for a real vehicle and are non-actuating:
   `planner_parameters_file:=` to override. If either is missing, shoulder
   screening reports `vehicle/planner limits unavailable` and stays disabled.
 - The node subscribes to `/v2x/srm` (`std_msgs/msg/String`, JSON) and tracks the
-  configured `station_id`. See `srm_subscriber.py` for the accepted schema.
+  configured `station_id`. See `srm_adapter.py` for the accepted schema.
 
 The sections below were written during simulation development. They remain as
 the design record; paths to `validation/`, `scripts/run_integration.sh` and
@@ -158,6 +158,36 @@ An optional 18-line aggregator patch (our topic, existing `UNKNOWN` behavior, ou
 (sim-verified, not pushed; the fork's deployed branch is unchanged). To use it, build
 `autoware_default_adapi_universe` from that branch in an overlay and source it after Autoware.
 No new PlanningBehavior value is proposed.
+
+### Inputs: BSM primary, SRM adapter (EV classifier)
+
+With `ev_classifier.enabled`, the node subscribes to both inputs:
+- `bsm_topic` (`/v2x/bsm`): J2735-style BSM JSON, the primary source;
+- `srm_topic` (`/v2x/srm`).
+
+Each message passes through its adapter (`bsm_adapter.py` / `srm_adapter.py`), which
+produces an `EmergencyVehicleObservation`. Each field of an observation carries a quality
+flag: `measured`, `derived` or `missing`. Observations are fused per station by id
+(`input_fusion.py`).
+
+- **Source selection:** kinematics and time come from `input.primary` (default `bsm`)
+  while it is fresh. After `input.fallback_after_s` (0.5 s) without it, they come from the
+  other source.
+- **Intent:** SRM intent (inBound/outBound lanes) is kept as data only.
+- **Status:** per track, which source supplied which field. Rejected messages are counted
+  per source and reason in `ev_classifier.input_stats`.
+- **Classifier off** (the vehicle profiles): unchanged. SRM only, through the same SRM
+  adapter, and no BSM subscription.
+
+**Feed requirements:**
+- **BSM:** 10 Hz, coreData `id` = the SRM stationID of the same vehicle (a stable id),
+  `secMark`, `lat`, `long`, `elev`, `speed`, `heading`, plus partII vehicleAlerts
+  `lightsUse`, `sirenUse`, `responseType`.
+- **SRM, optional fields to request:** `timeStamp`/`second`, `requestor.position.position`,
+  `heading`, `speed`, `outBoundLane`.
+- **Senders:** UTC time sync on every sender.
+
+Details: `EV_CLASSIFIER.md` ("Inputs") and design doc section 13.
 
 ### SRM age limit and latency monitor (EV classifier)
 

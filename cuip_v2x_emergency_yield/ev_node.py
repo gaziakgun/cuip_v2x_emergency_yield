@@ -4,7 +4,9 @@ Enabled by ``ev_classifier.enabled`` (default false: the node keeps the
 single-station distance policy unchanged). In-lane mode only on this branch;
 startup is refused together with native pull-over.
 
-Inputs: /v2x/srm (all monitored stations), /map/vector_map (lanelet2 binary,
+Inputs: /v2x/bsm (primary) and /v2x/srm (all monitored stations), decoded only by
+the adapters (bsm_adapter.py, srm_adapter.py) into EmergencyVehicleObservation and
+fused per station (input_fusion.py), /map/vector_map (lanelet2 binary,
 converted once), the mission route (corridor rebuilt on change), the ego
 odometry. Outputs: the in-lane yield trigger/clear (Observation.trigger/clear),
 the follow / hold-behind / junction-stop velocity limit (same single sender,
@@ -19,7 +21,9 @@ from rcl_interfaces.msg import ParameterDescriptor, ParameterType
 from .emergency_tracker import EmergencyTracker
 from .ev_classifier import ClassifierConfig
 from .ev_coordinator import CoordinatorConfig, EvCoordinator, SettleConfig
+from .ev_input import InputStats, SOURCES
 from .ev_time import TimeConfig, TIME_SOURCES, host_synced
+from .input_fusion import InputConfig
 from .follow_policy import FollowConfig
 from .response_arbiter import TriggerConfig, TRIGGER_MODES
 
@@ -77,7 +81,10 @@ def ev_defaults():
          'crossing.enabled': False, 'crossing.stop_margin_m': 10., 'crossing.entry_gap_m': 1., 'crossing.response_time_s': 1.5,
          'crossing.clear_m': 8., 'crossing.hold_max_s': 10.,
          'multilane.enabled': False, 'multilane.lane_change_timeout_s': 12.,
-         'multilane.min_tau_for_lane_change_s': 12.}
+         'multilane.min_tau_for_lane_change_s': 12.,
+         'bsm_topic': '/v2x/bsm', 'input.bsm.enabled': True, 'input.srm.enabled': True,
+         'input.primary': 'bsm', 'input.fallback_after_s': InputConfig().fallback_after_s,
+         'input.position_conflict_m': InputConfig().position_conflict_m}
     t = TimeConfig()
     for key in ('max_srm_age_s', 'max_future_skew_s', 'max_clock_offset_s', 'max_latency_jitter_s',
                 'clock_window_s', 'delay_window_s', 'latency_window_s'):
@@ -113,6 +120,14 @@ class EvNodeMixin:
                 raise ValueError(f'{key} must be in (0, 600) s')
         if self.p['host_clock_check'] not in HOST_CLOCK_CHECKS:
             raise ValueError(f'host_clock_check must be one of {HOST_CLOCK_CHECKS}')
+        if self.p['input.primary'] not in SOURCES:
+            raise ValueError(f'input.primary must be one of {SOURCES}')
+        self.input_config = InputConfig(
+            primary=self.p['input.primary'], bsm_enabled=bool(self.p['input.bsm.enabled']),
+            srm_enabled=bool(self.p['input.srm.enabled']),
+            fallback_after_s=float(self.p['input.fallback_after_s']),
+            position_conflict_m=float(self.p['input.position_conflict_m']))
+        self.input_stats = InputStats()
         if not self.ev_enabled:
             return
         if self.p['native_pull_over.enabled']:
@@ -151,7 +166,8 @@ class EvNodeMixin:
             FollowConfig(**{k: float(p['follow.'+k]) for k in FollowConfig.__dataclass_fields__}),
             SettleConfig(min_track_age_s=float(p['min_track_age_s']), min_track_samples=int(p['min_track_samples']),
                          speed_std_max_mps=float(p['speed_std_max_mps']),
-                         speed_spread_window_s=float(p['speed_spread_window_s'])))
+                         speed_spread_window_s=float(p['speed_spread_window_s'])),
+            self.input_config)
         self.lane_graph = None
         self.lane_graph_error = 'awaiting /map/vector_map'
         self.corridor_route_id = None
@@ -191,6 +207,11 @@ class EvNodeMixin:
     def subscribe_ev_inputs(self, latched):
         from autoware_map_msgs.msg import LaneletMapBin
         self.subs.append(self.create_subscription(LaneletMapBin, '/map/vector_map', self.on_vector_map, latched))
+        if self.input_config.bsm_enabled:
+            from rclpy.qos import QoSProfile, ReliabilityPolicy
+            from std_msgs.msg import String
+            self.subs.append(self.create_subscription(
+                String, self.p['bsm_topic'], self.on_bsm, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)))
         if self.p['oncoming.right_bias_enabled']:
             from tier4_planning_msgs.msg import LateralOffset
             self.lateral_msg = LateralOffset
@@ -253,13 +274,35 @@ class EvNodeMixin:
         self.corridor_route_id = self.route_id
 
     # -------------------------------------------------------------- SRM
-    def ev_ingest(self, srm, x, y):
+    def ev_ingest(self, obs, x, y):
+        """One adapter observation at map (x, y) into the coordinator."""
         accepted, reason = self.ev.ingest(
-            srm, x, y, self.get_clock().now().nanoseconds/1e9, time.time(), time.monotonic(),
+            obs, x, y, self.get_clock().now().nanoseconds/1e9, time.monotonic(),
             self.host_clock.get('synced', False), protected=(self.yield_station,))
-        if not accepted:
-            self.parse_error = reason
+        if accepted:
+            self.input_stats.accept(obs.source, obs.arrival_time)
+        else:
+            self.input_stats.reject(obs.source, reason, obs.arrival_time)
+            if obs.source == 'srm':
+                self.parse_error = reason
         return accepted
+
+    def on_bsm(self, msg):
+        """BSM input (classifier only): adapter -> observation -> map XY -> fusion."""
+        from .bsm_adapter import read_bsm
+        utc = time.time()
+        if not self.input_config.bsm_enabled:
+            self.input_stats.ignore('bsm')
+            return
+        try:
+            obs = read_bsm(msg.data, utc, tuple(self.p['monitored_station_ids']))
+            if self.projection is None or self.info is None:
+                return
+            x, y = self.projection.forward(obs.lat, obs.lon)
+        except ValueError as exc:
+            self.input_stats.reject('bsm', str(exc), utc)
+            return
+        self.ev_ingest(obs, x, y)
 
     # ------------------------------------------------------------- tick
     def ev_update(self, now):
@@ -289,7 +332,7 @@ class EvNodeMixin:
         st = self.ev.station(focus) if focus is not None else None
         self.tracker = st.tracker if st else self.empty_tracker
         self.srm_receipt = st.last_receipt if st else -math.inf
-        self.last_srm = st.last_srm if st else None
+        self.last_srm = st.inputs.sources['srm'].last_obs if st else None
         self.ev_decision = decision
         self.update_odd_guard()
 
@@ -442,5 +485,6 @@ class EvNodeMixin:
                       crossing_enabled=self.p['crossing.enabled'],
                       srm_time_source=self.p['srm_time_source'], host_clock=self.host_clock,
                       yield_station=self.yield_station, lane_graph_error=self.lane_graph_error or None,
+                      bsm_topic=self.p['bsm_topic'], input_stats=self.input_stats.status(),
                       ego_segment=self.divided.get(lane, {}).get('status'), odd_warning=self.odd_warning)
         return status

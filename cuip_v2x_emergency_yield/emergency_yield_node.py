@@ -26,7 +26,7 @@ from autoware_internal_planning_msgs.msg import PlanningFactorArray
 from autoware_adapi_v1_msgs.msg import OperationModeState, RouteState
 from tier4_control_msgs.msg import IsStopped
 
-from .srm_subscriber import parse_srm
+from .srm_adapter import read_srm
 from .emergency_tracker import EmergencyTracker
 from .map_info_projection import MapInfoProjection
 from .yield_decision import Config, Observation
@@ -897,22 +897,32 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                 self.mark_context_changed('map projection metadata invalid')
 
     def on_srm(self, msg):
+        """SRM input: adapter -> observation -> map XY. Classifier: fusion per station;
+        otherwise the single-station tracker (legacy, unchanged)."""
+        utc = time.time()
         try:
             if self.ev_enabled:
-                srm = parse_srm(msg.data, self.p['station_id'], tuple(self.p['monitored_station_ids']))
-                if self.projection is None or self.info is None:
+                if not self.input_config.srm_enabled:
+                    self.input_stats.ignore('srm')
                     return
-                x, y = self.projection.forward(srm.lat, srm.lon)
-                if self.ev_ingest(srm, x, y):
+                try:
+                    obs = read_srm(msg.data, utc, self.p['station_id'], tuple(self.p['monitored_station_ids']))
+                    if self.projection is None or self.info is None:
+                        return
+                    x, y = self.projection.forward(obs.lat, obs.lon)
+                except ValueError as exc:
+                    self.input_stats.reject('srm', str(exc), utc)
+                    raise
+                if self.ev_ingest(obs, x, y):
                     self.parse_error = ''
                 return
-            srm = parse_srm(msg.data, self.p['station_id'])
+            obs = read_srm(msg.data, utc, self.p['station_id'])
             if self.projection is None or self.info is None:
                 return
-            x, y = self.projection.forward(srm.lat, srm.lon)
+            x, y = self.projection.forward(obs.lat, obs.lon)
             self.tracker.update(self.get_clock().now().nanoseconds/1e9, x, y)
             self.srm_receipt = time.monotonic()
-            self.last_srm = srm
+            self.last_srm = obs
             self.parse_error = ''
         except ValueError as exc:
             self.parse_error = str(exc)
@@ -1382,8 +1392,8 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                       tracker=dict(self.tracker.diagnostics(), estimate=self.track_estimate),
                       road_match={},
                       srm_age_s=time.monotonic()-self.srm_receipt if math.isfinite(self.srm_receipt) else None,
-                      intersection=self.last_srm.intersection if self.last_srm else None,
-                      srm_requests=self.last_srm.requests if self.last_srm else None)
+                      intersection=self.last_srm.intent['intersection'] if self.last_srm else None,
+                      srm_requests=self.last_srm.intent['raw_requests'] if self.last_srm else None)
         status.update(pull_over_enabled=self.p['pull_over.enabled'],
                       selected_yield_behavior=('observation_only' if not self.p['execute_actions'] else
                           'none' if self.p['pull_over.enabled'] and not self.p['pull_over.fallback_to_in_lane_stop']
