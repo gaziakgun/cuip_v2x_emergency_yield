@@ -81,7 +81,13 @@ def _distance_rule(f, c):
 
 def crossing_stop(f, c):
     """Velocity limit that stops the ego ``crossing_stop_margin_m`` before the
-    junction conflict: (limit, hard, feasible, stop_distance)."""
+    junction conflict: dict(limit, hard, feasible, stop_distance_m, ...).
+
+    ``feasible`` is judged against the conflict point itself: an ego that is late
+    for the margin point but can still stop before the conflict at
+    ``crossing_max_decel_mps2`` keeps braking (limit toward 0, hard); only an ego
+    that cannot stop before the conflict at all proceeds (sim 2026-12-03: the limit
+    was dropped 13 m before an occupied conflict). A standing ego always holds."""
     x = f.crossing or {}
     ahead = x.get('conflict_ahead_m')
     if ahead is None:
@@ -89,10 +95,12 @@ def crossing_stop(f, c):
     stop = ahead-c.crossing_stop_margin_m
     v = max(0., f.ego_speed)
     limit = math.sqrt(max(0., 2*c.crossing_comfort_decel_mps2*stop))
-    need = v*v/(2*stop) if stop > .1 else math.inf
+    need = 0. if v < .3 else v*v/(2*stop) if stop > .1 else math.inf            # to the margin point
+    need_conflict = 0. if v < .3 else v*v/(2*ahead) if ahead > .1 else math.inf  # to the conflict
     return dict(limit=0. if limit < .5 else limit, hard=need > c.crossing_comfort_decel_mps2,
-                feasible=need <= c.crossing_max_decel_mps2, stop_distance_m=round(stop, 1),
-                required_decel_mps2=round(need, 2) if math.isfinite(need) else None)
+                feasible=need_conflict <= c.crossing_max_decel_mps2, stop_distance_m=round(stop, 1),
+                required_decel_mps2=round(need, 2) if math.isfinite(need) else None,
+                conflict_decel_mps2=round(need_conflict, 2) if math.isfinite(need_conflict) else None)
 
 
 def yield_trigger(cls, f, c, was_triggered=False, settled=True):
@@ -111,10 +119,11 @@ def yield_trigger(cls, f, c, was_triggered=False, settled=True):
         gap = -f.s_rel
         close = f.valid and 0 <= gap <= c.behind_close_yield_m
         return close, math.inf, (f'behind within {c.behind_close_yield_m:g} m' if close else '')
+    if cls == 'WRONG_WAY':
+        # Immediate in either trigger mode and regardless of oncoming.enabled.
+        return True, 0., "wrong-way overtake in the ego's lane"
     if c.trigger_mode == 'distance' or cls == 'UNKNOWN_BEHIND':
         return distance, math.inf, ('inside the yield radius' if distance else 'outside the yield radius')
-    if cls == 'WRONG_WAY':
-        return True, 0., "wrong-way overtake in the ego's lane"
     if cls == 'BEHIND_APPROACHING':
         gap = -f.s_rel
         tau = gap/f.v_along if f.v_along > .1 else math.inf

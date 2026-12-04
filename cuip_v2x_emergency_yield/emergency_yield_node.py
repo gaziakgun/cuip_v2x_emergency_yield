@@ -1129,8 +1129,22 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         note = stop_note or (hold['reason'] if hold['active'] and hold['reason'] else '')
         limit = self.velocity_limit if self.own_velocity_limit else None
         distance = observation.distance if observation is not None else None
-        return pf.build_specs(self.own_stop_active(), stop_station, limit, self.velocity_limit_station,
-                              entries, self.factor_positions(now), mode, distance, note, self.velocity_limit_note)
+        positions = self.factor_positions(now)
+        specs = pf.build_specs(self.own_stop_active(), stop_station, limit, self.velocity_limit_station,
+                               entries, positions, mode, distance, note, self.velocity_limit_note)
+        # Steering factors for this node's lateral requests (Phase 2): the right-biased
+        # stop (lateral offset) and the move to the rightmost lane before a yield.
+        ego_v = abs(self.ego.twist.twist.linear.x) if self.ego is not None else 0.
+        reach = max(20., ego_v*ego_v/(2.*self.p['planning_factors.braking_decel_mps2']))
+        if getattr(self, 'lateral_offset_owned', False) and self.lateral_offset:
+            specs.append(pf.steering_spec(entries.get(stop_station), stop_station, mode, 'right_bias',
+                                          self.lateral_offset, reach, positions.get(stop_station)))
+        lc = getattr(self, 'lane_change', None) or {}
+        if lc.get('state') == 'pending':
+            sid = lc.get('station')
+            specs.append(pf.steering_spec(entries.get(sid), sid, mode, 'lane_change', 0., max(reach, 4.*ego_v),
+                                          positions.get(sid)))
+        return specs
 
     def factor_items(self, now, specs):
         """[(spec, poses, status)] with poses on the current trajectory."""
@@ -1160,6 +1174,10 @@ class EmergencyYieldNode(EvNodeMixin, Node):
             poses = None
             if spec.behavior in (pf.SHIFT_LEFT, pf.SHIFT_RIGHT):
                 poses = pf.shift_poses(points, ego_xy, spec.shift_start_m, spec.shift_end_m, z)
+                if poses is None and ego_xy is not None:   # no usable trajectory: straight ahead
+                    poses = tuple(pf.ControlPose(ego_xy[0]+d*math.cos(yaw), ego_xy[1]+d*math.sin(yaw), z, yaw, d,
+                                                 'ego_no_trajectory')
+                                  for d in (spec.shift_start_m, spec.shift_end_m))
             elif ego_xy is not None:
                 cp = pf.stop_pose(points, ego_xy, ego_speed, z, self.p['planning_factors.braking_decel_mps2'],
                                   at_ego=spec.behavior == pf.SLOW_DOWN)
@@ -1229,6 +1247,8 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         self.apply_srm_hold(now, observation)
         if self.ev_enabled:
             self.ev_apply(observation)
+            if self.ev_available() and observation.trigger:
+                self.lane_change_gate(observation, now)
         was_active = self.policy.active
         action = 'none' if self.native else self.policy.step(now, observation)
         if not was_active and self.policy.active:
@@ -1305,6 +1325,8 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                 action = 'request_stop'
                 if allowed:self.adapter.request(True)
         self.update_velocity_limit(allowed if self.native else False)
+        if self.ev_enabled:
+            self.update_lateral_offset(bool(self.p['execute_actions'] and not self.actions_inhibited))
         if self.p['planning_factors.enabled']:
             # Diagnostics only: must never delay or prevent the stop writer.
             try:

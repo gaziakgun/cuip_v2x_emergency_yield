@@ -23,6 +23,42 @@ from .ev_time import TimeConfig, TIME_SOURCES, host_synced
 from .follow_policy import FollowConfig
 from .response_arbiter import TriggerConfig, TRIGGER_MODES
 
+LATERAL_OFFSET_TOPIC = ('/planning/scenario_planning/lane_driving/behavior_planning/behavior_path_planner/'
+                        'input/lateral_offset')
+PREFERRED_LANE_SERVICE = '/planning/mission_planning/manual_lane_change_handler/set_preferred_lane'
+
+
+def lane_right_bias(lane, x, y, ego_half_width, margin, cap):
+    """Right shift (m, >= 0) that keeps ``margin`` to the lane's right bound."""
+    if lane is None or len(lane.left) < 2 or len(lane.right) < 2:
+        return 0.
+    from .route_geometry import Segments
+    import numpy as np
+    d_left = float(np.min(Segments([(0, lane.left)]).project_all(x, y)[0]))
+    d_right = float(np.min(Segments([(0, lane.right)]).project_all(x, y)[0]))
+    width = d_left+d_right
+    return max(0., min(cap, width/2-ego_half_width-margin))
+
+
+def lane_change_plan(state, cls, tau, has_right_lane, now, min_tau, timeout, service_ready):
+    """'request' | 'wait' | 'done' | 'timeout' | 'failed' | 'tau_low' | 'skip' (pure)."""
+    if state['state'] == 'idle':
+        if cls not in ('BEHIND_APPROACHING', 'ONCOMING') or not has_right_lane or not service_ready:
+            return 'skip'
+        return 'request' if tau >= min_tau else 'tau_low'
+    if state['state'] != 'pending':
+        return 'skip'
+    if not has_right_lane:
+        return 'done'
+    if state.get('result') is not None and not state['result'][0]:
+        return 'failed'
+    if now-state['since'] >= timeout:
+        return 'timeout'
+    if tau < min_tau-timeout:
+        return 'tau_low'
+    return 'wait'
+
+
 RELEVANCE_KEYS = ('corridor_half_width_m', 'corridor_hysteresis_m', 'max_time_to_conflict_s',
                   'conflict_window_s', 'conflict_radius_m', 'max_conflict_horizon_m')
 HOST_CLOCK_CHECKS = ('auto', 'assume_synced', 'unsynced')
@@ -119,6 +155,12 @@ class EvNodeMixin:
         self.host_clock = dict(synced=False, offset_s=None, source='not checked yet')
         self.divided = {}
         self.odd_warning = None
+        self.yield_class = None
+        self.lateral_offset = 0.          # published by this node (0: none / reset)
+        self.lateral_offset_owned = False
+        self.lateral_pub = None
+        self.lane_change = dict(state='idle', station=None, since=None, result=None)
+        self.lane_change_client = None
         self.host_stop = threading.Event()
         self.host_thread = threading.Thread(target=self.host_clock_loop, daemon=True)
         self.host_thread.start()
@@ -142,6 +184,14 @@ class EvNodeMixin:
     def subscribe_ev_inputs(self, latched):
         from autoware_map_msgs.msg import LaneletMapBin
         self.subs.append(self.create_subscription(LaneletMapBin, '/map/vector_map', self.on_vector_map, latched))
+        if self.p['oncoming.right_bias_enabled']:
+            from tier4_planning_msgs.msg import LateralOffset
+            self.lateral_msg = LateralOffset
+            self.lateral_pub = self.create_publisher(LateralOffset, LATERAL_OFFSET_TOPIC, 1)
+        if self.p['multilane.enabled']:
+            from tier4_external_api_msgs.srv import SetPreferredLane
+            self.lane_change_srv = SetPreferredLane
+            self.lane_change_client = self.create_client(SetPreferredLane, PREFERRED_LANE_SERVICE)
 
     def on_vector_map(self, msg):
         try:
@@ -264,6 +314,71 @@ class EvNodeMixin:
     def note_yield_start(self):
         if self.ev_enabled:
             self.yield_station = self.focus_station
+            st = self.ev.station(self.focus_station) if self.focus_station is not None else None
+            self.yield_class = st.classifier.cls if st else None
+
+    # ----------------------------------------------- right-biased stop (d)
+    def right_bias_m(self):
+        """Shift to the right edge inside the ego lane: half lane width - ego half
+        width - margin, capped; 0 when the lane width is unknown."""
+        lane = self.ev.ego_proj.lane_id if self.ev.ego_proj else None
+        if lane is None or self.ego is None or self.lane_graph is None:
+            return 0.
+        p = self.ego.pose.pose.position
+        return lane_right_bias(self.lane_graph.lanes.get(lane), p.x, p.y, self.p['oncoming.ego_half_width_m'],
+                               self.p['oncoming.right_bias_margin_m'], self.p['oncoming.max_right_bias_m'])
+
+    def update_lateral_offset(self, allowed):
+        """Publish a right shift while an oncoming / wrong-way yield is active; reset
+        to 0 afterwards, only if this node published a shift."""
+        if self.lateral_pub is None:
+            return
+        desired = 0.
+        if (allowed and self.policy.active and self.yield_class in ('ONCOMING', 'WRONG_WAY')
+                and self.ev_available()):
+            desired = -self.right_bias_m() if not self.lateral_offset_owned else self.lateral_offset
+        if desired == self.lateral_offset or (desired == 0. and not self.lateral_offset_owned):
+            return
+        msg = self.lateral_msg(lateral_offset=float(desired))
+        msg.stamp = self.get_clock().now().to_msg()
+        self.lateral_pub.publish(msg)
+        self.get_logger().info(f'lateral offset {desired:+.2f} m ' + ('(right-biased yield)' if desired else '(reset)'))
+        self.lateral_offset = desired
+        self.lateral_offset_owned = desired != 0.
+
+    # ----------------------------------------------- multi-lane move right
+    def lane_change_gate(self, observation, now):
+        """Before an (a)/(d) yield starts on a multi-lane segment: ask for the
+        rightmost lane first and delay the in-lane stop until the ego is there, the
+        request fails or times out, or tau drops below the minimum."""
+        lc = self.lane_change
+        if self.lane_change_client is None or self.policy.active or not observation.trigger:
+            if not self.policy.active and lc['state'] != 'idle' and not observation.trigger:
+                lc.update(state='idle', station=None, since=None)
+            return observation
+        e = next((x for x in self.ev.entries if x.station == self.focus_station), None)
+        lane = self.ev.ego_proj.lane_id if self.ev.ego_proj else None
+        rights = self.lane_graph.lanes[lane].rights if lane in getattr(self.lane_graph, 'lanes', {}) else []
+        plan = lane_change_plan(lc, e.cls if e else None, e.tau if e else 0., bool(rights), now,
+                                self.p['multilane.min_tau_for_lane_change_s'],
+                                self.p['multilane.lane_change_timeout_s'],
+                                self.lane_change_client.service_is_ready())
+        if plan == 'request':
+            req = self.lane_change_srv.Request(lane_change_direction=self.lane_change_srv.Request.RIGHT)
+            future = self.lane_change_client.call_async(req)
+            future.add_done_callback(lambda f: lc.update(result=(f.result().status.success,
+                                                                 f.result().status.message)
+                                                         if f.result() else (False, 'no response')))
+            lc.update(state='pending', station=self.focus_station, since=now, result=None)
+            self.get_logger().warn('EV yield: moving to the rightmost lane first (set_preferred_lane RIGHT)')
+        if plan in ('request', 'wait'):
+            observation.trigger = False
+            observation.reason = 'moving to the rightmost lane before the yield stop'
+        elif plan in ('done', 'timeout', 'failed', 'tau_low'):
+            if lc['state'] == 'pending':
+                self.get_logger().info(f'EV yield: lane change {plan}; stopping in the current lane')
+            lc.update(state=plan)
+        return observation
 
     def ev_velocity_limit(self, allowed):
         """(limit, hard) from the classifier, or (None, False)."""
@@ -293,6 +408,8 @@ class EvNodeMixin:
             return dict(enabled=False)
         status = self.ev.status(time.monotonic())
         lane = self.ev.ego_proj.lane_id if self.ev.ego_proj else None
+        status.update(lateral_offset_m=self.lateral_offset, yield_class=self.yield_class,
+                      lane_change=dict(self.lane_change))
         status.update(enabled=True, trigger_mode=self.p['trigger_mode'],
                       trigger_time_in_lane_s=self.p['trigger_time_in_lane_s'],
                       trigger_time_pullover_s=self.p['trigger_time_pullover_s'], oncoming_enabled=self.p['oncoming.enabled'],

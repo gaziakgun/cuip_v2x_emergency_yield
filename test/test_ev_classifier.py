@@ -700,3 +700,90 @@ def test_coordinator_latency_monitor_survives_forgotten_station(corridor):
     coord.step(5., 5., (0., 0.), 0.)
     assert 7 not in coord.stations
     assert coord.status(5.)['latency_monitor']['samples_total'] == 1
+
+
+# ------------------------------------------------------------- Phase 2
+def test_wrong_way_is_immediate_in_distance_mode_too():
+    d = TriggerConfig(trigger_mode='distance', oncoming_enabled=False)
+    assert yield_trigger('WRONG_WAY', facts(s_rel=800., distance=800., v_along=-15.), d)[0]
+    assert not yield_trigger('ONCOMING', facts(s_rel=800., distance=800., v_along=-15.), d)[0]
+
+
+def test_oncoming_turning_across_the_route_gets_a_junction_stop(corridor):
+    """Oncoming on the opposite lane whose path turns left across the route
+    (lane 11 continues into the northbound street at x=500 in this map)."""
+    lanes = [l for l in road_graph().lanes.values() if l.id not in (11, 12)]
+    lanes += [lane(11, [(2000., 3.5), (520., 3.5)], left=[(2000., 1.75), (520., 1.75)], succ=[12, 41]),
+              lane(12, [(520., 3.5), (-2000., 3.5)], left=[(520., 1.75), (-2000., 1.75)], pred=[11]),
+              lane(41, [(520., 3.5), (505., 0.), (500., -20.), (500., -300.)], pred=[11], turn_direction='left')]
+    c = RouteCorridor(LaneGraph(lanes), [2, 3], [[2], [3]])
+    coord = EvCoordinator(trigger_config=TriggerConfig(trigger_mode='time', oncoming_enabled=True,
+                                                       crossing_enabled=True))
+    coord.set_corridor(c)
+    # Ambulance at x=800 on lane 11 heading west at 10 m/s; ego at x=0, 11 m/s:
+    # junction at x=500: ambulance 30 s, ego 45 s -> overlap within 10 s? no; ego at x=150.
+    drive(coord, {19: lambda t: (800.-10.*t, 3.5)}, 3., ego=(150., 0.), ego_speed=11.)
+    st = coord.station(19)
+    assert st.classifier.cls == 'ONCOMING'
+    assert st.entry.facts.crossing and st.entry.facts.crossing['overlap']
+    assert st.entry.stop_limit is not None and st.entry.stop_limit['feasible']
+
+
+def test_right_bias_and_lane_change_plan():
+    from cuip_v2x_emergency_yield.ev_node import lane_right_bias, lane_change_plan
+    ln = lane(2, [(0., 0.), (100., 0.)], left=[(0., 1.75), (100., 1.75)], right=[(0., -1.75), (100., -1.75)])
+    assert lane_right_bias(ln, 50., 0., 1.0, .2, .8) == pytest.approx(.55)
+    assert lane_right_bias(ln, 50., 0., 1.0, .2, .3) == pytest.approx(.3)
+    narrow = lane(3, [(0., 0.), (100., 0.)], left=[(0., 1.2), (100., 1.2)], right=[(0., -1.2), (100., -1.2)])
+    assert lane_right_bias(narrow, 50., 0., 1.0, .2, .8) == 0.
+    idle = dict(state='idle', since=None, result=None)
+    assert lane_change_plan(idle, 'BEHIND_APPROACHING', 30., True, 0., 12., 12., True) == 'request'
+    assert lane_change_plan(idle, 'BEHIND_APPROACHING', 30., False, 0., 12., 12., True) == 'skip'
+    assert lane_change_plan(idle, 'BEHIND_APPROACHING', 8., True, 0., 12., 12., True) == 'tau_low'
+    assert lane_change_plan(idle, 'WRONG_WAY', 30., True, 0., 12., 12., True) == 'skip'
+    pending = dict(state='pending', since=0., result=None)
+    assert lane_change_plan(pending, 'BEHIND_APPROACHING', 25., True, 5., 12., 12., True) == 'wait'
+    assert lane_change_plan(pending, 'BEHIND_APPROACHING', 25., False, 5., 12., 12., True) == 'done'
+    assert lane_change_plan(pending, 'BEHIND_APPROACHING', 25., True, 13., 12., 12., True) == 'timeout'
+    assert lane_change_plan(dict(pending, result=(False, 'x')), 'BEHIND_APPROACHING', 25., True, 1., 12., 12.,
+                            True) == 'failed'
+
+
+# ------------------------------------------------ crossing clearance (sim 2026-12-03)
+def test_crossing_stop_holds_a_standing_ego_inside_the_margin():
+    from cuip_v2x_emergency_yield.response_arbiter import crossing_stop, TriggerConfig
+    from cuip_v2x_emergency_yield.ev_classifier import Facts
+    c = TriggerConfig(crossing_enabled=True)
+    stopped = crossing_stop(Facts(ego_speed=0., crossing=dict(conflict_ahead_m=8.)), c)
+    assert stopped['feasible'] and stopped['limit'] == 0.
+    moving = crossing_stop(Facts(ego_speed=8., crossing=dict(conflict_ahead_m=8.)), c)
+    assert not moving['feasible']                         # 8 m/s, 8 m: 4 m/s^2 > 2.5 -> proceed (flagged)
+    # Late for the margin point (3.3 m) but can stop 13.3 m before the conflict: keep braking.
+    late = crossing_stop(Facts(ego_speed=4.4, crossing=dict(conflict_ahead_m=13.3)), c)
+    assert late['feasible'] and late['hard'] and late['required_decel_mps2'] > 2.5
+    assert late['conflict_decel_mps2'] == pytest.approx(.73, abs=.01)
+    past = crossing_stop(Facts(ego_speed=3., crossing=dict(conflict_ahead_m=6.)), c)
+    assert past['feasible'] and past['limit'] == 0.       # inside the margin: stop now
+
+
+def test_crossing_conflict_held_until_ambulance_clear_of_corridor():
+    from types import SimpleNamespace as NS
+    from cuip_v2x_emergency_yield.ev_coordinator import EvCoordinator
+    from cuip_v2x_emergency_yield.ev_classifier import Facts
+    coord = EvCoordinator()
+    st = NS(classifier=NS(cls='CROSSING'), last_conflict=None)
+    found = Facts(valid=True, ego_s=100., d_lat=-3., crossing=dict(conflict_s=116., conflict_ahead_m=16.,
+                                                                   eta_ambulance_s=.5, overlap=True))
+    assert coord._sticky_crossing(st, found, 10.)['overlap']
+    # Ambulance 3 m past our centreline: its path no longer meets the corridor.
+    past = Facts(valid=True, ego_s=102., d_lat=3., crossing=dict(conflict_s=None, overlap=False))
+    x = coord._sticky_crossing(st, past, 10.6)
+    assert x['overlap'] and x['clearing'] and x['conflict_ahead_m'] == 14.
+    clear = Facts(valid=True, ego_s=103., d_lat=8.5, crossing=dict(conflict_s=None, overlap=False))
+    assert not coord._sticky_crossing(st, clear, 11.4)['overlap']          # clear of the corridor
+    st.last_conflict = (116., 10.)
+    late = Facts(valid=True, ego_s=103., d_lat=3., crossing=None)
+    assert coord._sticky_crossing(st, late, 20.5) is None                    # hold capped at 10 s
+    st.last_conflict = (116., 10.)
+    passed = Facts(valid=True, ego_s=117., d_lat=3., crossing=None)
+    assert coord._sticky_crossing(st, passed, 11.) is None                   # ego past the conflict

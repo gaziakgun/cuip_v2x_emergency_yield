@@ -76,11 +76,18 @@ class CoordinatorConfig:
     max_extrapolation_s: float = 1.
     lost_forget_s: float = 10.
     crossing_period_s: float = .5
+    # After a junction conflict the ambulance stays a conflict until it is this far
+    # (lateral) from the route centreline: the predicted path no longer meets the
+    # corridor once it is conflict_radius_m past the centreline, while its body is
+    # still in the ego lane (sim 2026-12-03: limit dropped 16 m before the conflict).
+    crossing_clear_m: float = 8.
+    crossing_hold_max_s: float = 10.
 
     def __post_init__(self):
         if type(self.max_tracks) is not int or self.max_tracks < 1:
             raise ValueError('max_tracks must be a positive integer')
-        for name in ('srm_timeout_s', 'max_extrapolation_s', 'lost_forget_s', 'crossing_period_s'):
+        for name in ('srm_timeout_s', 'max_extrapolation_s', 'lost_forget_s', 'crossing_period_s',
+                     'crossing_clear_m', 'crossing_hold_max_s'):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f'{name} must be finite and non-negative')
@@ -101,6 +108,7 @@ class Station:
         self.late_detection = None          # dict when the first trigger evaluation already fired
         self.crossing = None
         self.crossing_time = -math.inf
+        self.last_conflict = None           # (conflict_s, now) of the last found junction conflict
         self.entry = None
         self.generation = None
         self.last_class = None
@@ -206,7 +214,7 @@ class EvCoordinator:
                 f.crossing = st.crossing
             else:
                 st.crossing = None
-            f.crossing = self._sticky_crossing(st, f)
+            f.crossing = self._sticky_crossing(st, f, now)
             cls = st.classifier.step(now, f)
             if cls != st.last_class:
                 self.events.append((now, sid, st.last_class, cls, st.classifier.state.reason))
@@ -227,7 +235,10 @@ class EvCoordinator:
                     e.follow = follow_for(e, self.follow_config, ego_speed)
             else:
                 st.follow_band.active = False
-            if cls == 'CROSSING' and self.trigger_config.crossing_enabled:
+            if cls in ('CROSSING', 'ONCOMING', 'WRONG_WAY') and self.trigger_config.crossing_enabled and \
+                    (cls == 'CROSSING' or (f.crossing or {}).get('overlap')):
+                # An oncoming vehicle whose predicted path turns across the route
+                # ahead: also stop before that junction entry.
                 e.stop_limit = crossing_stop(f, self.trigger_config)
             st.entry = e
             entries.append(e)
@@ -241,18 +252,35 @@ class EvCoordinator:
         off_corridor = abs(f.d_lat) > self.cls_config.corridor_half_width_m
         incompatible = f.heading_rel is not None and min(abs(f.heading_rel), abs(abs(f.heading_rel)-math.pi)) \
             > self.cls_config.heading_tolerance_rad
-        return off_corridor or incompatible or st.classifier.cls == 'CROSSING'
+        turning = st.classifier.cls in ('ONCOMING', 'WRONG_WAY') and self.trigger_config.crossing_enabled
+        return off_corridor or incompatible or turning or st.classifier.cls == 'CROSSING'
 
-    def _sticky_crossing(self, st, f):
-        """Once CROSSING, keep the conflict (overlap) until the ambulance has passed
-        the conflict point: a stopped ego no longer overlaps in time, and releasing
-        then would oscillate."""
+    def _sticky_crossing(self, st, f, now=None):
+        """Once CROSSING, keep the conflict (overlap) until the ambulance has cleared
+        the conflict: a stopped ego no longer overlaps in time, and releasing then
+        would oscillate. When the predicted path no longer meets the corridor (the
+        ambulance is past the centreline by conflict_radius_m) the last conflict is
+        kept while the ambulance is within crossing_clear_m of the centreline, the ego
+        has not reached the conflict and at most crossing_hold_max_s."""
         x = f.crossing
-        if x is None or st.classifier.cls != 'CROSSING':
+        if st.classifier.cls != 'CROSSING':
+            st.last_conflict = None
             return x
-        if x.get('conflict_s') is not None and x.get('eta_ambulance_s', math.inf) <= \
-                self.cls_config.max_time_to_conflict_s and x.get('conflict_ahead_m', -1) > 0:
-            return dict(x, overlap=True, sticky=True)
+        if x is not None and x.get('conflict_s') is not None:
+            st.last_conflict = (x['conflict_s'], now)
+            if x.get('eta_ambulance_s', math.inf) <= self.cls_config.max_time_to_conflict_s and \
+                    x.get('conflict_ahead_m', -1) > 0:
+                return dict(x, overlap=True, sticky=True)
+            return x
+        if st.last_conflict is None or now is None or not f.valid or not math.isfinite(f.ego_s):
+            return x
+        conflict_s, since = st.last_conflict
+        ahead = conflict_s-f.ego_s
+        if (abs(f.d_lat) < self.c.crossing_clear_m and ahead > 0
+                and now-since <= self.c.crossing_hold_max_s):
+            return dict(x or {}, conflict_s=conflict_s, conflict_ahead_m=round(ahead, 1), eta_ambulance_s=0.,
+                        overlap=True, sticky=True, clearing=True)
+        st.last_conflict = None
         return x
 
     # ------------------------------------------------------------ access

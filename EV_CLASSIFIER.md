@@ -127,6 +127,25 @@ See `config/sim_ev_classifier.yaml` for every parameter with its value; defaults
 
 Class transitions are logged (`EV station N: OLD -> NEW (reason)`).
 
+## Junction stop (CROSSING) clearance
+
+The junction stop limits the speed so the ego stops `crossing.stop_margin_m` before the conflict.
+It is dropped as infeasible only when the ego cannot stop before the conflict point itself at
+`follow.max_decel_mps2`; an ego that is late for the margin point keeps braking, and a
+standing ego always holds. Once CROSSING, the last conflict is kept after the ambulance's
+predicted path stops meeting the corridor, until the ambulance is `crossing_clear_m` (8 m)
+laterally clear of the route centreline, the ego is past the conflict, or
+`crossing_hold_max_s` (10 s) has passed (CoordinatorConfig). Sim 2026-12-03: without this the
+limit was dropped while the ambulance was still in the ego lane, 16 m ahead of the ego.
+
+## Phase 2 responses (oncoming, wrong way)
+
+ONCOMING (undivided road, `oncoming.enabled`) and WRONG_WAY stop in the lane and publish a
+right shift on the behavior path planner `input/lateral_offset` (`oncoming.right_bias_*`,
+capped by the lane width: 0.3 m on the 3 m edney lanes), reset to 0 after the yield, only
+if this node published it. With `multilane.enabled` the node asks for the rightmost lane
+first (`set_preferred_lane` RIGHT). Both appear as SHIFT_RIGHT steering factors.
+
 ## Planning factors and RViz walls (`planning_factors.py`)
 
 Every tick the node publishes `/planning/planning_factors/v2x_emergency_yield`

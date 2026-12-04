@@ -183,6 +183,31 @@ def test_to_msg_steering_factor_two_points():
     assert [c.shift_length for c in f.control_points] == pytest.approx([-.6, -.6])
 
 
+def test_steering_specs():
+    e = entry('ONCOMING', 300., 14., station=21)
+    bias = pf.steering_spec(e, 21, pf.CLASSIFIER, 'right_bias', -.6, 40.)
+    assert (bias.behavior, bias.shift_length, bias.shift_end_m) == ('SHIFT_RIGHT', -.6, 40.)
+    assert bias.detail == 'ambulance 21 oncoming, 300 m, meeting in 14.0 s: right bias 0.6 m'
+    lc = pf.steering_spec(entry('BEHIND_APPROACHING', -300., 20.), 19, pf.CLASSIFIER, 'lane_change', 0., 60.)
+    assert lc.behavior == 'SHIFT_RIGHT' and lc.detail.endswith(': moving to the rightmost lane')
+    with pytest.raises(ValueError):
+        pf.steering_spec(e, 21, pf.CLASSIFIER, 'pull_over', 0., 1.)
+
+
+def test_node_steering_factor_for_own_lateral_offset(boundary):
+    node = make(boundary, execute_actions=True)
+    step(node, boundary, 1., (600., 0.))
+    node.lateral_offset, node.lateral_offset_owned = -.6, True
+    node.publish_planning_factors(1.1, None)
+    f = factors(boundary)
+    assert len(f) == 1 and f[0].behavior == PlanningFactor.SHIFT_RIGHT
+    assert [c.shift_length for c in f[0].control_points] == pytest.approx([-.6, -.6])
+    assert f[0].control_points[1].distance == pytest.approx(32., abs=.5)   # 8 m/s: v^2/2 = 32 m
+    node.lateral_offset, node.lateral_offset_owned = 0., False
+    node.publish_planning_factors(1.2, None)
+    assert factors(boundary) == []
+
+
 def test_markers_deleteall_wall_text_lifetime():
     spec = pf.FactorSpec('STOP', 19, 'ambulance 19 behind, 120 m, tau 12.0 s', 0., (-110., 0.))
     cp = pf.ControlPose(30., 0., 1., 0., 20., 'trajectory_zero')
