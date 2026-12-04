@@ -156,6 +156,7 @@ class Decision:
     velocity_limit: object = None
     hard: bool = False
     limit_source: object = None
+    limit_station: object = None   # station whose follow/hold/junction limit is the minimum
     reason: str = 'no tracked emergency vehicle'
     flags: list = field(default_factory=list)
 
@@ -175,7 +176,7 @@ def arbitrate(entries, yield_active, yield_station, config):
                                f'stop before the junction, station {e.station}'))
         for limit, hard, source in candidates:
             if d.velocity_limit is None or limit < d.velocity_limit:
-                d.velocity_limit, d.hard, d.limit_source = limit, hard, source
+                d.velocity_limit, d.hard, d.limit_source, d.limit_station = limit, hard, source, e.station
         if e.stop_limit is not None and not e.stop_limit.get('feasible'):
             d.flags.append(f'station {e.station}: cannot stop before the junction at max deceleration; proceeding')
     if yield_active:

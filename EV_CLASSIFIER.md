@@ -15,7 +15,7 @@ vehicles that matter get a response.
 
 | Class | Meaning | Response |
 |---|---|---|
-| BEHIND_APPROACHING (a) | behind on the route, same direction, closing (`v_a - v_e > 0.5 m/s`) | in-lane yield when `tau = gap / v_a <= trigger_time_s` (`trigger_mode: time`), or inside `yield_trigger_distance_m` |
+| BEHIND_APPROACHING (a) | behind on the route, same direction, closing (`v_a - v_e > 0.5 m/s`) | in-lane yield when `tau = gap / v_a <= trigger_time_in_lane_s` (`trigger_mode: time`), or inside `yield_trigger_distance_m` |
 | BEHIND_NOT_CLOSING | behind, not closing | none; yields only inside `classify.behind_close_yield_m` (50 m) |
 | AHEAD_MOVING (b) | ahead, same direction, moving | follow limit: never overtake, keep 152.4 m |
 | AHEAD_STOPPED (b') | ahead, stationary (red light, traffic) | hold behind: the follow limit reaches 0 at 152.4 m behind it |
@@ -72,7 +72,29 @@ Optional J2735 fields are read when present (`timeStamp`, `second`, `sequenceNum
   `max_latency_jitter_s`. Validated: the sample time is the arrival time minus the measured
   latency. Not validated: only the jitter is removed (`o - o_min`), flagged. A skew is never
   subtracted to make data look fresher than its arrival.
-- Tracks are extrapolated to now by at most `max_extrapolation_s`.
+- `o_min` is the minimum over `delay_window_s` (default 60 s); the jitter is measured over
+  `clock_window_s`. When `o_min` changes (a faster message arrives, or the old minimum leaves the
+  window), the stored track samples are shifted by the change, so the speed regression never
+  mixes two time bases.
+- Tracks are extrapolated to now by at most `max_extrapolation_s`, including the validated latency.
+- Latency monitor (status `latency_monitor`, per station and over all stations): arrival delay
+  p50/p95/p99/min/max over `latency_window_s` (300 s), the rejected-as-stale count and
+  `suggested_max_srm_age_s` = p99 + 0.3 s (from 100 samples). Set `max_srm_age_s` (1.0 s) to that
+  once the delay was measured on the real link.
+
+## Trigger timing
+
+- `trigger_time_in_lane_s` (default 15 s): tau threshold for the in-lane stop. Sweep 2026-12-03
+  (sim, ego 5/11 m/s, ambulance 10/15/20 m/s): the smallest tested tau that stops the ego at least
+  2 s before the ambulance is within the planner's `critical_distance_m` (50 m) in every combination;
+  tau 10 s fails at ego 11 m/s (0.66-0.93 s margin). Idle wait at 15 s: 8-12 s.
+- `trigger_time_pullover_s` (31 s, provisional): declared for the pull-over branch, unused here.
+- `trigger_hysteresis_s` (2 s): an active time trigger holds until tau exceeds the threshold by this.
+- Settling gate: a new track can start a tau or oncoming meeting-time trigger only when it is at least
+  `min_track_age_s` (1 s) old, has `min_track_samples` (5) and the speed standard deviation over
+  `speed_spread_window_s` (1 s) is at most `speed_std_max_mps` (1.5 m/s). Status `track.settle`
+  shows `settling` and what it waits for. The distance backstop and WRONG_WAY are not gated; an
+  active trigger is never withdrawn by the gate.
 - `late_detection` (status, per track): the first classification already met the trigger.
 
 ## Oncoming ODD guard
@@ -91,8 +113,9 @@ no_opposite segment, the node logs `WARN outside ODD: divided road ...` (status
 
 See `config/sim_ev_classifier.yaml` for every parameter with its value; defaults in
 `ev_node.ev_defaults()`. Main ones: `ev_classifier.enabled`, `monitored_station_ids`
-(empty: all), `trigger_mode`, `trigger_time_s`, `oncoming.enabled`, `crossing.enabled`,
-`follow.*`, `classify.*`, `relevance.*`, the time parameters above.
+(empty: all), `trigger_mode`, `trigger_time_in_lane_s`, `trigger_time_pullover_s`, `oncoming.enabled`,
+`crossing.enabled`, `follow.*`, `classify.*`, `relevance.*`, `settle` parameters, the time parameters above
+(`delay_window_s`, `latency_window_s`, `max_srm_age_s`).
 
 ## Status
 
@@ -103,3 +126,26 @@ See `config/sim_ev_classifier.yaml` for every parameter with its value; defaults
   time mode and flags, `late_detection`, follow limit, crossing data, class history.
 
 Class transitions are logged (`EV station N: OLD -> NEW (reason)`).
+
+## Planning factors and RViz walls (`planning_factors.py`)
+
+Every tick the node publishes `/planning/planning_factors/v2x_emergency_yield`
+(`autoware_internal_planning_msgs/PlanningFactorArray`, module `v2x_emergency_yield`): one STOP
+factor while its own moderate stop is requested or held, and one SLOW_DOWN (limit > 0) or STOP
+(limit 0) factor for its own velocity limit; `factors: []` otherwise. Each factor has the stop pose
+(first zero-velocity trajectory point ahead, else the braking-distance point at
+`planning_factors.braking_decel_mps2`, else the ego pose at standstill), its arc-length distance,
+the target velocity, a `detail` reason (for example `ambulance 19 behind, 120 m, tau 12.0 s`) and a
+safety factor with the ambulance position. `/v2x/emergency_yield/virtual_wall` (`MarkerArray`)
+draws the same as Autoware-style walls (red stop, yellow slow-down, text
+`v2x_emergency_yield (<detail>) [APPROACHING|STOPPED]`, ambulance marker and line), with DELETEALL
+first and a 1 s lifetime. APPROACHING/STOPPED uses the AD API rule (stopped >= 1 s within 1 m) and
+is also in the status (`planning_factors`). Observation only (`execute_actions: false`): no stop
+factor. On shutdown: an empty array, or, when the own moderate stop is still held (it survives the
+process), a STOP factor `...; node exited; own moderate stop still held (operator release
+required)` with walls that stay until the next start.
+
+The AD API (`/api/planning/velocity_factors`) does not show these factors: its aggregator has a
+compiled-in topic list. A prepared, not applied, aggregator patch is described in the README.
+RViz: add a `tier4_planning_factor_rviz_plugin/PlanningFactorRvizPlugin` display on our topic,
+or a MarkerArray display on the wall topic (README snippet).

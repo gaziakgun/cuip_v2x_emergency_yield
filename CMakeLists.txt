@@ -17,7 +17,7 @@ install(PROGRAMS
 )
 
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME} PATTERN "__pycache__" EXCLUDE)
-install(FILES PHASE1_READINESS.md README.md SHOULDER_PULL_OVER.md NATIVE_PULL_OVER.md DEPLOYMENT.md DESTINATION share/${PROJECT_NAME})
+install(FILES PHASE1_READINESS.md README.md SHOULDER_PULL_OVER.md NATIVE_PULL_OVER.md DEPLOYMENT.md EV_CLASSIFIER.md DESTINATION share/${PROJECT_NAME})
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(policy_and_geometry test/test_core.py)

@@ -71,7 +71,8 @@ ROS 2 Humble, installed Autoware in `/home/gazi/cuip_aai_ws`, CARLA 0.9.15 at
 | Current planned trajectory | `/planning/scenario_planning/trajectory`, `autoware_planning_msgs/msg/Trajectory` |
 | Controlled stop and release | `/control/vehicle_cmd_gate/set_stop`, `tier4_control_msgs/srv/SetStop` |
 | Stop ownership, other stop requesters | `/control/vehicle_cmd_gate/is_stopped`, `tier4_control_msgs/msg/IsStopped` |
-| Stop/slow-down reason for RViz and the AD API (**not yet published**, Phase 1.5 proposal) | `/planning/planning_factors/v2x_emergency_yield`, `autoware_internal_planning_msgs/msg/PlanningFactorArray` |
+| Stop/slow-down reason (published every tick; empty `factors` when idle) | `/planning/planning_factors/v2x_emergency_yield`, `autoware_internal_planning_msgs/msg/PlanningFactorArray` (module `v2x_emergency_yield`, detail = reason) |
+| RViz walls for the same (DELETEALL + 1 s lifetime) | `/v2x/emergency_yield/virtual_wall`, `visualization_msgs/msg/MarkerArray` |
 | AD API reason aggregate (read only) | `/api/planning/velocity_factors`, `/api/planning/steering_factors` (`autoware_adapi_v1_msgs`); the aggregator's topic list and module map are compiled in, so our module needs a fork patch to appear there |
 | Existing wall for our 0 m/s limit (read only) | `/planning/scenario_planning/velocity_smoother/virtual_wall`, `MarkerArray`, labelled with the limit sender; the moderate stop has no wall or factor |
 
@@ -131,6 +132,29 @@ timestamps are ignored and actual time reversal/gaps reacquire the position.
 SRM lacks source timestamps/sequence numbers: receipt ROS time is used for sample
 confirmation and monotonic wall time for transport watchdogs. Sender delay/replay
 cannot be established from this format.
+
+### Stop reason in RViz and the AD API (planning factors)
+
+The node explains its own stops and velocity limits as a planning factor (EV_CLASSIFIER.md,
+"Planning factors and RViz walls"). Autoware's stock `autoware.rviz` does not subscribe to
+our topics; add either display (a ready config is used in the sim verification):
+
+```yaml
+- Class: tier4_planning_factor_rviz_plugin/PlanningFactorRvizPlugin
+  Name: PlanningFactor(V2xEmergencyYield)
+  Topic: {Value: /planning/planning_factors/v2x_emergency_yield, Depth: 5,
+          Durability Policy: Volatile, Reliability Policy: Reliable, History Policy: Keep Last}
+- Class: rviz_default_plugins/MarkerArray
+  Name: VirtualWall (V2xEmergencyYield)
+  Topic: {Value: /v2x/emergency_yield/virtual_wall, Depth: 5,
+          Durability Policy: Volatile, Reliability Policy: Reliable, History Policy: Keep Last}
+```
+
+`/api/planning/velocity_factors` does not include our factor: the AD API aggregator
+(`autoware_default_adapi_universe/src/planning.cpp`) subscribes to a compiled-in topic list
+and drops unknown modules and every `detail`. No Autoware change is made by this package.
+An optional 18-line aggregator patch (our topic, existing `UNKNOWN` behavior, our reason in
+`detail`) is prepared outside this repository; no new PlanningBehavior value is proposed.
 
 ### SRM age limit and latency monitor (EV classifier)
 

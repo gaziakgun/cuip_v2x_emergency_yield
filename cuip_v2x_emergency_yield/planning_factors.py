@@ -146,21 +146,6 @@ def build_specs(stop_active, stop_station, limit, limit_station, entries, positi
     return specs
 
 
-def steering_spec(entry, station, mode, kind, shift_m, end_m, position=None):
-    """Steering factor for this node's lateral request: ``kind`` 'right_bias'
-    (lateral offset ``shift_m``, negative = right) or 'lane_change' (preferred
-    lane RIGHT requested; the lane change module plans the path)."""
-    reason = describe(entry, station, mode)
-    if kind == 'right_bias':
-        behavior = SHIFT_RIGHT if shift_m < 0 else SHIFT_LEFT
-        detail = f'{reason}: {"right" if shift_m < 0 else "left"} bias {abs(shift_m):.1f} m'
-    elif kind == 'lane_change':
-        behavior, detail = SHIFT_RIGHT, f'{reason}: moving to the rightmost lane'
-    else:
-        raise ValueError(f'unknown steering kind {kind!r}')
-    return FactorSpec(behavior, station, detail, 0., position, float(shift_m), 0., max(1., float(end_m)))
-
-
 # ---------------------------------------------------------------- geometry
 def _arc(points):
     s = [0.]
