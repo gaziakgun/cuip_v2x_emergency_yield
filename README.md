@@ -154,7 +154,10 @@ our topics; add either display (a ready config is used in the sim verification):
 (`autoware_default_adapi_universe/src/planning.cpp`) subscribes to a compiled-in topic list
 and drops unknown modules and every `detail`. No Autoware change is made by this package.
 An optional 18-line aggregator patch (our topic, existing `UNKNOWN` behavior, our reason in
-`detail`) is prepared outside this repository; no new PlanningBehavior value is proposed.
+`detail`) is kept outside this repository, on the Autoware fork branch `feature/adapi-v2x-factor`
+(sim-verified, not pushed; the fork's deployed branch is unchanged). To use it, build
+`autoware_default_adapi_universe` from that branch in an overlay and source it after Autoware.
+No new PlanningBehavior value is proposed.
 
 ### SRM age limit and latency monitor (EV classifier)
 

@@ -41,12 +41,15 @@ class TriggerConfig:
     yield_release_distance_m: float = 150.
     behind_close_yield_m: float = 50.
     oncoming_enabled: bool = False
-    oncoming_trigger_time_s: float = 20.
+    oncoming_trigger_time_s: float = 15.
     trigger_hysteresis_s: float = 2.
     crossing_enabled: bool = False
     crossing_stop_margin_m: float = 10.
     crossing_comfort_decel_mps2: float = 1.
+    crossing_response_time_s: float = 1.5
     crossing_max_decel_mps2: float = 2.5
+    crossing_front_offset_m: float = 4.049     # base_link to front bumper
+    crossing_entry_gap_m: float = 1.           # front bumper this far before the junction entry
 
     def __post_init__(self):
         if self.trigger_mode not in TRIGGER_MODES:
@@ -93,12 +96,27 @@ def crossing_stop(f, c):
     if ahead is None:
         return None
     stop = ahead-c.crossing_stop_margin_m
+    # Full stop before the intersection entry (first junction lanelet before the
+    # conflict), front bumper crossing_entry_gap_m short of it, when the ego is
+    # still before it; otherwise the margin point before the conflict.
+    entry = x.get('entry_ahead_m')
+    target = 'conflict_margin'
+    if entry is not None:
+        at_entry = entry-c.crossing_front_offset_m-c.crossing_entry_gap_m
+        if at_entry > -.5 and at_entry < stop:
+            stop, target = max(0., at_entry), 'junction_entry'
+
     v = max(0., f.ego_speed)
-    limit = math.sqrt(max(0., 2*c.crossing_comfort_decel_mps2*stop))
+    # Largest speed that still stops within ``stop`` after a response time
+    # (v*t_r + v^2/2a <= stop): the planner lags a falling limit (sim 2026-12-04: the
+    # ego was 1-2 m/s above the plain sqrt(2 a d) profile and crossed the margin point
+    # at 4.5 m/s).
+    a, tr = c.crossing_comfort_decel_mps2, c.crossing_response_time_s
+    limit = -a*tr+math.sqrt((a*tr)**2+2*a*max(0., stop))
     need = 0. if v < .3 else v*v/(2*stop) if stop > .1 else math.inf            # to the margin point
     need_conflict = 0. if v < .3 else v*v/(2*ahead) if ahead > .1 else math.inf  # to the conflict
     return dict(limit=0. if limit < .5 else limit, hard=need > c.crossing_comfort_decel_mps2,
-                feasible=need_conflict <= c.crossing_max_decel_mps2, stop_distance_m=round(stop, 1),
+                feasible=need_conflict <= c.crossing_max_decel_mps2, stop_distance_m=round(stop, 1), target=target,
                 required_decel_mps2=round(need, 2) if math.isfinite(need) else None,
                 conflict_decel_mps2=round(need_conflict, 2) if math.isfinite(need_conflict) else None)
 

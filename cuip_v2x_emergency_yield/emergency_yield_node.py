@@ -1137,8 +1137,10 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         ego_v = abs(self.ego.twist.twist.linear.x) if self.ego is not None else 0.
         reach = max(20., ego_v*ego_v/(2.*self.p['planning_factors.braking_decel_mps2']))
         if getattr(self, 'lateral_offset_owned', False) and self.lateral_offset:
-            specs.append(pf.steering_spec(entries.get(stop_station), stop_station, mode, 'right_bias',
-                                          self.lateral_offset, reach, positions.get(stop_station)))
+            lead = None if self.policy.active else self.shift_lead_entry()
+            sid = lead.station if lead is not None else stop_station
+            specs.append(pf.steering_spec(entries.get(sid), sid, mode, 'right_bias',
+                                          self.lateral_offset, reach, positions.get(sid)))
         lc = getattr(self, 'lane_change', None) or {}
         if lc.get('state') == 'pending':
             sid = lc.get('station')

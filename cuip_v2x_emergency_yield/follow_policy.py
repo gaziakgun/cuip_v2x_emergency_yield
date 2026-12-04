@@ -12,6 +12,17 @@ ego there. When reaching ``v_a`` by ``d_min`` needs more than ``a_comf``, the
 limit asks for the planner's limit constraints (``hard``), at most
 ``max_decel_mps2``.
 
+Closer than ``d_min`` behind a *moving* ambulance (typically right after it
+overtook a yielding ego) the kinematic law above drops to 0 although the gap is
+opening at ``v_a - v_ego``. There the limit is at least
+
+    v_open = v_a * s_rel / d_min
+
+which is still below ``v_a`` (the gap keeps growing towards ``d_min``, no close
+following) and equals ``v_a`` at ``d_min``, so the limit is continuous and never
+below ``v_a`` once the gap is at least ``d_min``. A stopped ambulance (v_a = 0)
+still holds the ego at ``d_min``.
+
 The limit applies while ``s_rel <= release_distance_m`` and is removed beyond
 ``release_distance_m + hysteresis_m``.
 """
@@ -52,6 +63,8 @@ def follow_limit(s_rel, v_ambulance, ego_speed, config=FollowConfig()):
     v_a = max(0., v_ambulance) if math.isfinite(v_ambulance) else 0.
     gap = s_rel-config.min_follow_distance_m
     v = math.sqrt(max(0., v_a*v_a+2*config.comfort_decel_mps2*gap))
+    if gap < 0. and config.min_follow_distance_m > 0.:
+        v = max(v, v_a*max(0., s_rel)/config.min_follow_distance_m)
     if v < config.min_speed_mps:
         v = 0.
     ego = max(0., ego_speed)

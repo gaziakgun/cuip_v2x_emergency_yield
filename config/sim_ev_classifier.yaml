@@ -108,11 +108,16 @@
       max_decel_mps2: 2.5
       release_distance_m: 300.0
     # (d) undivided oncoming: yield on the meeting time. Wrong-way overtake yields regardless.
+    trigger_time_oncoming_s: 15.0   # meeting time gap / (v_a + v_e) for the oncoming yield (sweep 2026-12-04)
     oncoming:
       enabled: true
-      trigger_time_s: 20.0
+      shift_lead_s: 8.0             # right bias starts this long before the meeting-time trigger
       max_undivided_gap_m: 0.5
     # (e') junction conflict: stop before the entry when the arrival windows overlap.
     crossing:
       enabled: true
       stop_margin_m: 10.0
+      entry_gap_m: 1.0              # full stop: front bumper this far before the junction entry
+      response_time_s: 1.5          # stop profile v*t + v^2/2a <= distance (planner lag)
+      clear_m: 8.0                  # hold until the ambulance is this far from the route centreline
+      hold_max_s: 10.0

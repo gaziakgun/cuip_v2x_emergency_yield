@@ -20,9 +20,9 @@ vehicles that matter get a response.
 | AHEAD_MOVING (b) | ahead, same direction, moving | follow limit: never overtake, keep 152.4 m |
 | AHEAD_STOPPED (b') | ahead, stationary (red light, traffic) | hold behind: the follow limit reaches 0 at 152.4 m behind it |
 | ON_SCENE (c) | stationary ahead for 20 s | Move Over is Phase 3; until then hold behind |
-| ONCOMING (d) | ahead, opposite direction, closing | with `oncoming.enabled`: yield when the meeting time `gap / (v_a + v_e) <= oncoming.trigger_time_s`, stop biased to the right edge; otherwise the distance rule |
+| ONCOMING (d) | ahead, opposite direction, closing | with `oncoming.enabled`: yield when the meeting time `gap / (v_a + v_e) <= trigger_time_oncoming_s`, stop biased to the right edge; otherwise the distance rule |
 | WRONG_WAY (d) | opposite direction in the ego's own lane | immediate yield (any `oncoming.enabled`, any `trigger_mode`) |
-| CROSSING (e') | its predicted path crosses or merges into the route ahead, arrival windows within 10 s | with `crossing.enabled`: velocity limit that stops `crossing.stop_margin_m` before the conflict; if even 2.5 m/s^2 cannot stop there, proceed and flag; otherwise the distance rule |
+| CROSSING (e') | its predicted path crosses or merges into the route ahead, arrival windows within 10 s | with `crossing.enabled`: full stop with the front bumper `crossing.entry_gap_m` before the junction entry (else `crossing.stop_margin_m` before the conflict); if even 2.5 m/s^2 cannot stop there, proceed and flag; otherwise the distance rule |
 | PASSED | opposite direction, behind the ego, moving away | none |
 | IRRELEVANT (e) | off the route corridor and no junction conflict | none (status only) |
 | UNKNOWN_AHEAD / UNKNOWN_BEHIND | no reliable velocity, in the corridor within 150 m | conservative: hold behind / distance-rule yield |
@@ -88,6 +88,12 @@ Optional J2735 fields are read when present (`timeStamp`, `second`, `sequenceNum
   (sim, ego 5/11 m/s, ambulance 10/15/20 m/s): the smallest tested tau that stops the ego at least
   2 s before the ambulance is within the planner's `critical_distance_m` (50 m) in every combination;
   tau 10 s fails at ego 11 m/s (0.66-0.93 s margin). Idle wait at 15 s: 8-12 s.
+- `trigger_time_oncoming_s` (default 15 s): meeting-time threshold `gap / (v_a + v_e)` for the
+  oncoming stop. Sweep 2026-12-04 (sim, tau 8-20 s, ego 5/11 m/s, ambulance 10/15/20 m/s): 12 s is
+  the smallest tau that stops the ego at least 2 s before the ambulance is within 50 m in every
+  combination (worst margin 4.0 s, ego 11 / ambulance 20); 10 s fails at ego 11 m/s (1.3-1.6 s).
+  15 s keeps a worst margin of about 9 s for SRM latency and faster ambulances; idle wait 11.7-19.4 s.
+  The right shift starts `oncoming.shift_lead_s` (8 s) earlier, at 23 s.
 - `trigger_time_pullover_s` (31 s, provisional): declared for the pull-over branch, unused here.
 - `trigger_hysteresis_s` (2 s): an active time trigger holds until tau exceeds the threshold by this.
 - Settling gate: a new track can start a tau or oncoming meeting-time trigger only when it is at least
@@ -113,8 +119,9 @@ no_opposite segment, the node logs `WARN outside ODD: divided road ...` (status
 
 See `config/sim_ev_classifier.yaml` for every parameter with its value; defaults in
 `ev_node.ev_defaults()`. Main ones: `ev_classifier.enabled`, `monitored_station_ids`
-(empty: all), `trigger_mode`, `trigger_time_in_lane_s`, `trigger_time_pullover_s`, `oncoming.enabled`,
-`crossing.enabled`, `follow.*`, `classify.*`, `relevance.*`, `settle` parameters, the time parameters above
+(empty: all), `trigger_mode`, `trigger_time_in_lane_s`, `trigger_time_oncoming_s`, `trigger_time_pullover_s`,
+`oncoming.enabled`, `oncoming.shift_lead_s`, `crossing.enabled`, `crossing.entry_gap_m`, `crossing.response_time_s`, `crossing.clear_m`,
+`crossing.hold_max_s`, `follow.*`, `classify.*`, `relevance.*`, `settle` parameters, the time parameters above
 (`delay_window_s`, `latency_window_s`, `max_srm_age_s`).
 
 ## Status
@@ -129,21 +136,44 @@ Class transitions are logged (`EV station N: OLD -> NEW (reason)`).
 
 ## Junction stop (CROSSING) clearance
 
-The junction stop limits the speed so the ego stops `crossing.stop_margin_m` before the conflict.
-It is dropped as infeasible only when the ego cannot stop before the conflict point itself at
-`follow.max_decel_mps2`; an ego that is late for the margin point keeps braking, and a
-standing ego always holds. Once CROSSING, the last conflict is kept after the ambulance's
-predicted path stops meeting the corridor, until the ambulance is `crossing_clear_m` (8 m)
-laterally clear of the route centreline, the ego is past the conflict, or
-`crossing_hold_max_s` (10 s) has passed (CoordinatorConfig). Sim 2026-12-03: without this the
+The junction stop is a full stop (velocity limit 0 at a target station), not a crawl. Target:
+the front bumper `crossing.entry_gap_m` (1 m) before the junction entry, when that point is
+between the ego front and the conflict margin point; otherwise `crossing.stop_margin_m` before
+the conflict. Junction entry (`RouteCorridor.junction_entry_s`): the last stop line (ref_line of
+a traffic light, traffic sign or right-of-way element, or a road-marking stop line) on the route
+within 50 m before the conflict; without one, the start of the run of `turn_direction` lanelets
+containing the conflict if that is within 50 m (edney_fhwa tags every road lanelet `straight`,
+so a longer run is not a junction). The limit is the largest speed that still stops at the
+target after `crossing.response_time_s` (1.5 s): `v*t + v^2/(2a) <= d`, `a` =
+`follow.comfort_decel_mps2`. Sim 2026-12-04: with the plain `sqrt(2 a d)` profile the planner lagged
+the falling limit by 1-2 m/s and the ego passed the margin point at 4.5 m/s. The front offset is
+`planning_factors.base_link_to_front_m`. Status `crossing.target` says `junction_entry` or
+`conflict_margin`.
+The stop is dropped as infeasible only when the ego cannot stop before the conflict point itself at
+`follow.max_decel_mps2`; an ego that is late for the target keeps braking, and a
+standing ego (< 0.3 m/s) always holds. Once CROSSING, the last conflict (and junction entry) is
+kept after the ambulance's predicted path stops meeting the corridor, until the ambulance is
+`crossing.clear_m` (8 m) laterally clear of the route centreline, the ego is past the conflict, or
+`crossing.hold_max_s` (10 s) has passed. Sim 2026-12-03: without this the
 limit was dropped while the ambulance was still in the ego lane, 16 m ahead of the ego.
+
+## Following after an overtake
+
+The follow limit is `v = sqrt(v_a^2 + 2 a (s - d_min))` (`d_min = follow.min_follow_distance_m`,
+152.4 m). Below `d_min` that law gives 0, which in the sim held the ego at 0-1.8 m/s for tens of
+seconds after the ambulance passed. It is floored at `v_a * s / d_min`: the ego stays below the
+ambulance speed while the gap is short, so the gap keeps opening, and the limit rises smoothly
+to `v_a` at `d_min` and above. The ambulance speed estimate is kept across class changes
+(BEHIND -> AHEAD), so the limit does not restart from a fresh, unsettled track.
 
 ## Phase 2 responses (oncoming, wrong way)
 
 ONCOMING (undivided road, `oncoming.enabled`) and WRONG_WAY stop in the lane and publish a
 right shift on the behavior path planner `input/lateral_offset` (`oncoming.right_bias_*`,
 capped by the lane width: 0.3 m on the 3 m edney lanes), reset to 0 after the yield, only
-if this node published it. With `multilane.enabled` the node asks for the rightmost lane
+if this node published it. The shift is published `oncoming.shift_lead_s` (8 s) of meeting time
+before the stop trigger (settled ONCOMING/WRONG_WAY track only), so the lateral move completes
+while the ego is still slowing down; without the lead the ego stopped before the shift was done. With `multilane.enabled` the node asks for the rightmost lane
 first (`set_preferred_lane` RIGHT). Both appear as SHIFT_RIGHT steering factors.
 
 ## Planning factors and RViz walls (`planning_factors.py`)
@@ -164,7 +194,9 @@ factor. On shutdown: an empty array, or, when the own moderate stop is still hel
 process), a STOP factor `...; node exited; own moderate stop still held (operator release
 required)` with walls that stay until the next start.
 
-The AD API (`/api/planning/velocity_factors`) does not show these factors: its aggregator has a
-compiled-in topic list. A prepared, not applied, aggregator patch is described in the README.
+The stock AD API (`/api/planning/velocity_factors`) does not show these factors: its aggregator has a
+compiled-in topic list. The aggregator patch (README) is on the Autoware fork branch
+`feature/adapi-v2x-factor` (not pushed, deployed branch untouched); with it our factors appear
+with behavior `UNKNOWN` and our detail string.
 RViz: add a `tier4_planning_factor_rviz_plugin/PlanningFactorRvizPlugin` display on our topic,
 or a MarkerArray display on the wall topic (README snippet).

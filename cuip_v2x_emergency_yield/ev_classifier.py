@@ -157,7 +157,9 @@ def crossing_facts(corridor, track, facts, config, ego_speed):
     eta_e = ahead/ego_speed if ego_speed > .5 else math.inf
     overlap = bool(ahead > 0 and eta_a <= config.max_time_to_conflict_s
                    and abs(eta_a-eta_e) <= config.conflict_window_s)
+    entry = corridor.junction_entry_s(conflict_s)
     return dict(conflict_s=round(conflict_s, 1), conflict_ahead_m=round(ahead, 1),
+                entry_s=round(entry, 1) if entry is not None else None,
                 eta_ambulance_s=round(eta_a, 2), eta_ego_s=round(eta_e, 2) if math.isfinite(eta_e) else None,
                 lane_id=lane_id, start_lane=start, overlap=overlap)
 

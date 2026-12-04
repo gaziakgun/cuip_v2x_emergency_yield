@@ -70,10 +70,12 @@ def ev_defaults():
          'max_extrapolation_s': 1., 'lost_forget_s': 10.,
          'relevance.lookback_m': 1500., 'relevance.lookahead_m': 1500.,
          'trigger_mode': 'distance', 'trigger_time_in_lane_s': 15., 'trigger_time_pullover_s': 31., 'max_trigger_distance_m': 1500.,
-         'oncoming.enabled': False, 'oncoming.trigger_time_s': 20., 'oncoming.max_undivided_gap_m': .5,
+         'oncoming.enabled': False, 'trigger_time_oncoming_s': 15., 'oncoming.max_undivided_gap_m': .5,
+         'oncoming.shift_lead_s': 8.,
          'oncoming.right_bias_enabled': True, 'oncoming.right_bias_margin_m': .2,
          'oncoming.ego_half_width_m': 1.0, 'oncoming.max_right_bias_m': .8,
-         'crossing.enabled': False, 'crossing.stop_margin_m': 10.,
+         'crossing.enabled': False, 'crossing.stop_margin_m': 10., 'crossing.entry_gap_m': 1., 'crossing.response_time_s': 1.5,
+         'crossing.clear_m': 8., 'crossing.hold_max_s': 10.,
          'multilane.enabled': False, 'multilane.lane_change_timeout_s': 12.,
          'multilane.min_tau_for_lane_change_s': 12.}
     t = TimeConfig()
@@ -106,7 +108,7 @@ class EvNodeMixin:
             raise ValueError(f'srm_time_source must be one of {TIME_SOURCES}')
         if self.p['trigger_mode'] not in TRIGGER_MODES:
             raise ValueError(f'trigger_mode must be one of {TRIGGER_MODES}')
-        for key in ('trigger_time_in_lane_s', 'trigger_time_pullover_s'):
+        for key in ('trigger_time_in_lane_s', 'trigger_time_pullover_s', 'trigger_time_oncoming_s'):
             if not isinstance(self.p[key], (int, float)) or not 0. < float(self.p[key]) < 600.:
                 raise ValueError(f'{key} must be in (0, 600) s')
         if self.p['host_clock_check'] not in HOST_CLOCK_CHECKS:
@@ -126,15 +128,20 @@ class EvNodeMixin:
             yield_release_distance_m=float(p['yield_release_distance_m']),
             behind_close_yield_m=float(p['classify.behind_close_yield_m']),
             oncoming_enabled=bool(p['oncoming.enabled']),
-            oncoming_trigger_time_s=float(p['oncoming.trigger_time_s']),
+            oncoming_trigger_time_s=float(p['trigger_time_oncoming_s']),
             crossing_enabled=bool(p['crossing.enabled']),
             crossing_stop_margin_m=float(p['crossing.stop_margin_m']),
+            crossing_entry_gap_m=float(p['crossing.entry_gap_m']),
+            crossing_response_time_s=float(p['crossing.response_time_s']),
+            crossing_front_offset_m=float(p.get('planning_factors.base_link_to_front_m', 4.049)),
             crossing_comfort_decel_mps2=float(p['follow.comfort_decel_mps2']),
             crossing_max_decel_mps2=float(p['follow.max_decel_mps2']))
         self.ev = EvCoordinator(
             CoordinatorConfig(max_tracks=int(p['max_tracks']), srm_timeout_s=float(p['srm_timeout_s']),
                               max_extrapolation_s=float(p['max_extrapolation_s']),
-                              lost_forget_s=float(p['lost_forget_s'])),
+                              lost_forget_s=float(p['lost_forget_s']),
+                              crossing_clear_m=float(p['crossing.clear_m']),
+                              crossing_hold_max_s=float(p['crossing.hold_max_s'])),
             TimeConfig(source=p['srm_time_source'], **{k: float(p[k]) for k in (
                 'max_srm_age_s', 'max_future_skew_s', 'max_clock_offset_s', 'max_latency_jitter_s',
                 'clock_window_s', 'delay_window_s', 'latency_window_s')}),
@@ -328,14 +335,32 @@ class EvNodeMixin:
         return lane_right_bias(self.lane_graph.lanes.get(lane), p.x, p.y, self.p['oncoming.ego_half_width_m'],
                                self.p['oncoming.right_bias_margin_m'], self.p['oncoming.max_right_bias_m'])
 
+    def shift_lead_entry(self):
+        """An oncoming / wrong-way track whose meeting time is within
+        ``oncoming.shift_lead_s`` of the trigger: start the right shift now, so it is
+        complete before the slow-down (the side shift needs ~30 m at its planning
+        speed, more than the stopping distance at 5 m/s)."""
+        if not getattr(self, 'ev_enabled', False):
+            return None
+        lead = self.p['trigger_time_oncoming_s']+self.p['oncoming.shift_lead_s']
+        for e in self.ev.entries:
+            if e.suppressed or e.cls not in ('ONCOMING', 'WRONG_WAY'):
+                continue
+            st = self.ev.station(e.station)
+            if e.cls == 'WRONG_WAY' or (math.isfinite(e.tau) and e.tau <= lead and st is not None
+                                         and not st.settle.get('settling', True)):
+                return e
+        return None
+
     def update_lateral_offset(self, allowed):
         """Publish a right shift while an oncoming / wrong-way yield is active; reset
         to 0 afterwards, only if this node published a shift."""
         if self.lateral_pub is None:
             return
         desired = 0.
-        if (allowed and self.policy.active and self.yield_class in ('ONCOMING', 'WRONG_WAY')
-                and self.ev_available()):
+        if allowed and self.ev_available() and (
+                (self.policy.active and self.yield_class in ('ONCOMING', 'WRONG_WAY'))
+                or (not self.policy.active and self.shift_lead_entry() is not None)):
             desired = -self.right_bias_m() if not self.lateral_offset_owned else self.lateral_offset
         if desired == self.lateral_offset or (desired == 0. and not self.lateral_offset_owned):
             return
@@ -412,7 +437,8 @@ class EvNodeMixin:
                       lane_change=dict(self.lane_change))
         status.update(enabled=True, trigger_mode=self.p['trigger_mode'],
                       trigger_time_in_lane_s=self.p['trigger_time_in_lane_s'],
-                      trigger_time_pullover_s=self.p['trigger_time_pullover_s'], oncoming_enabled=self.p['oncoming.enabled'],
+                      trigger_time_pullover_s=self.p['trigger_time_pullover_s'],
+                      trigger_time_oncoming_s=self.p['trigger_time_oncoming_s'], oncoming_enabled=self.p['oncoming.enabled'],
                       crossing_enabled=self.p['crossing.enabled'],
                       srm_time_source=self.p['srm_time_source'], host_clock=self.host_clock,
                       yield_station=self.yield_station, lane_graph_error=self.lane_graph_error or None,

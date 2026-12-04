@@ -398,7 +398,7 @@ def test_crossing_stop_feasibility():
     c = TriggerConfig(crossing_enabled=True)
     f = facts(s_rel=900., ego_speed=11., crossing=dict(conflict_ahead_m=110.))
     x = crossing_stop(f, c)
-    assert x['feasible'] and not x['hard'] and x['limit'] == pytest.approx(math.sqrt(2*100.))
+    assert x['feasible'] and not x['hard'] and x['limit'] == pytest.approx(-1.5+math.sqrt(1.5**2+2*100.))
     x = crossing_stop(facts(ego_speed=11., crossing=dict(conflict_ahead_m=30.)), c)
     assert x['hard'] and x['feasible'] and x['required_decel_mps2'] == pytest.approx(121/40, abs=.01) or not x['feasible']
     assert not crossing_stop(facts(ego_speed=15., crossing=dict(conflict_ahead_m=20.)), c)['feasible']
@@ -787,3 +787,110 @@ def test_crossing_conflict_held_until_ambulance_clear_of_corridor():
     st.last_conflict = (116., 10.)
     passed = Facts(valid=True, ego_s=117., d_lat=3., crossing=None)
     assert coord._sticky_crossing(st, passed, 11.) is None                   # ego past the conflict
+
+
+# ------------------------------------- follow after an overtake (sim 2026-12-03)
+def test_follow_limit_after_overtake_opens_gap_smoothly():
+    from cuip_v2x_emergency_yield.follow_policy import follow_limit, FollowConfig
+    c = FollowConfig()
+    # Was 0 m/s at 40 m (kinematic law only); now v_a * s / d_min, still below v_a.
+    assert follow_limit(40., 15., 0., c).limit == pytest.approx(15.*40./152.4)
+    prev = 0.
+    for s in range(1, 301):                               # monotone and continuous in the gap
+        lim = follow_limit(float(s), 15., 0., c).limit
+        assert lim >= prev-1e-9 and lim-prev < 1.
+        if s < 152.4:
+            assert lim < 15.                              # gap keeps opening
+        else:
+            assert lim >= 15.-1e-9                        # never below v_a at >= d_min
+        prev = lim
+    assert follow_limit(100., 0., 5., c).limit == 0.      # stopped ambulance: hold at d_min
+
+
+def test_overtaking_ambulance_keeps_speed_estimate_and_follow_limit(corridor):
+    """Behind -> ahead with one continuous track: the speed estimate is not reset on
+    the class change and the follow limit opens the gap without dropping to 0."""
+    coord = EvCoordinator(CoordinatorConfig(), TimeConfig(), ClassifierConfig(),
+                          TriggerConfig(trigger_mode='time', trigger_time_s=15.), FollowConfig())
+    coord.set_corridor(corridor)
+    track = lambda t: (-60.+15.*t, 0.)                    # passes the stopped ego at t = 4 s
+    drive(coord, {19: track}, 3., ego_speed=0., yield_active=True, yield_station=19)
+    st = coord.station(19)
+    assert st.classifier.cls == 'BEHIND_APPROACHING'
+    generation = st.tracker.generation
+    limits = []
+    for k in range(30, 120):
+        t = k*.1
+        coord.ingest(FakeSrm(19), *track(t), t, 1e9+t, t, True)
+        d = coord.step(t, t, (0., 0.), 0., True, 19)
+        if st.classifier.cls == 'AHEAD_MOVING':
+            limits.append(d.velocity_limit)
+            assert st.entry.facts.v_along == pytest.approx(15., abs=.3)
+    assert st.tracker.generation == generation           # no reacquisition at the pass
+    assert limits and min(limits) > 2.                    # was 0-1.8 m/s
+    assert all(b >= a-1e-6 for a, b in zip(limits, limits[1:]))
+
+
+# ------------------------------------------- junction entry stop (session 3)
+def test_crossing_stop_targets_the_junction_entry():
+    from cuip_v2x_emergency_yield.response_arbiter import crossing_stop, TriggerConfig
+    from cuip_v2x_emergency_yield.ev_classifier import Facts
+    c = TriggerConfig(crossing_enabled=True)
+    # Conflict 60 m ahead inside a junction entered 40 m ahead: stop with the front
+    # bumper 1 m before the entry (base_link 40 - 4.049 - 1 = 34.95 m), not at 50 m.
+    x = crossing_stop(Facts(ego_speed=8., crossing=dict(conflict_ahead_m=60., entry_ahead_m=40.)), c)
+    assert x['target'] == 'junction_entry' and x['stop_distance_m'] == pytest.approx(35.0, abs=.1)
+    # At the entry and standing: limit 0 (full stop), always feasible.
+    held = crossing_stop(Facts(ego_speed=0., crossing=dict(conflict_ahead_m=26., entry_ahead_m=5.)), c)
+    assert held['limit'] == 0. and held['feasible'] and held['target'] == 'junction_entry'
+    # Already inside the junction: fall back to the margin before the conflict.
+    inside = crossing_stop(Facts(ego_speed=3., crossing=dict(conflict_ahead_m=25., entry_ahead_m=-6.)), c)
+    assert inside['target'] == 'conflict_margin' and inside['stop_distance_m'] == pytest.approx(15.)
+    # No mapped junction lanelet: margin point.
+    plain = crossing_stop(Facts(ego_speed=3., crossing=dict(conflict_ahead_m=25.)), c)
+    assert plain['target'] == 'conflict_margin'
+
+
+def test_junction_entry_station(corridor):
+    # Route 2 -> 3 has no turn_direction lanelets: no entry.
+    assert corridor.junction_entry_s(500.) is None
+    from cuip_v2x_emergency_yield.route_geometry import RouteCorridor
+    cross = RouteCorridor(road_graph(), [31, 32, 33], [[31], [32], [33]], lookback_m=100., lookahead_m=100.)
+    s32 = cross.s0[32]
+    assert cross.junction_entry_s(s32+10.) == pytest.approx(s32)     # inside the junction lanelet
+    assert cross.junction_entry_s(s32-10.) is None                    # before it
+
+
+def test_junction_entry_prefers_the_stop_line_and_ignores_long_straight_runs():
+    from cuip_v2x_emergency_yield.route_geometry import RouteCorridor, LaneGraph
+    # Every lanelet tagged 'straight' (as on edney_fhwa); a traffic-light stop line
+    # across lane 52 at x=730, the conflict at x=742.
+    lanes = [lane(51, [(0., 0.), (700., 0.)], succ=[52], turn_direction='straight'),
+             lane(52, [(700., 0.), (760., 0.)], pred=[51], succ=[53], turn_direction='straight',
+                  stop_lines=[[(730., -1.6), (730., 1.6)]]),
+             lane(53, [(760., 0.), (900., 0.)], pred=[52], turn_direction='straight')]
+    c = RouteCorridor(LaneGraph(lanes), [51, 52, 53], lookback_m=10., lookahead_m=10.)
+    assert c.stop_line_s == [pytest.approx(730.)]
+    assert c.junction_entry_s(742.) == pytest.approx(730.)
+    # Conflict 60 m past the stop line: outside the 50 m window. The 'straight' run
+    # starts at 0 (742 m back), which is not a junction: no entry.
+    assert c.junction_entry_s(790.) is None
+    no_line = RouteCorridor(LaneGraph([lane(l.id, l.center, pred=l.pred, succ=l.succ, turn_direction='straight')
+                                       for l in lanes]), [51, 52, 53], lookback_m=10., lookahead_m=10.)
+    assert no_line.junction_entry_s(742.) is None
+
+
+def test_crossing_stop_profile_leads_the_planner():
+    from cuip_v2x_emergency_yield.response_arbiter import crossing_stop, TriggerConfig
+    from cuip_v2x_emergency_yield.ev_classifier import Facts
+    c = TriggerConfig(crossing_enabled=True)
+    lim = lambda d: crossing_stop(Facts(ego_speed=11., crossing=dict(conflict_ahead_m=d+10.)), c)['limit']
+    # v*1.5 + v^2/2 <= d: 60 m -> 9.56 m/s (plain sqrt(2 a d) would give 10.95)
+    assert lim(60.) == pytest.approx(9.56, abs=.01)
+    for d in (2., 5., 10., 30., 60.):
+        v = lim(d)
+        assert v*c.crossing_response_time_s+v*v/(2*c.crossing_comfort_decel_mps2) == pytest.approx(d)
+    assert lim(.2) == 0.
+    # Without the response time the old profile is recovered.
+    c0 = TriggerConfig(crossing_enabled=True, crossing_response_time_s=0.)
+    assert crossing_stop(Facts(ego_speed=11., crossing=dict(conflict_ahead_m=70.)), c0)['limit'] == pytest.approx(math.sqrt(120.))

@@ -51,12 +51,31 @@ class Lane:
     rights: list = field(default_factory=list)
     subtype: str = 'road'
     turn_direction: str = ''
+    stop_lines: list = field(default_factory=list)   # polylines: traffic-light / sign / marking stop lines
 
     def __post_init__(self):
         self.center = _dedupe(self.center)
         if len(self.center) < 2:
             raise ValueError(f'lanelet {self.id}: centerline has fewer than 2 points')
         self.length = polyline_length(self.center)
+
+
+def _line_station(center, line):
+    """Arc length along ``center`` where polyline ``line`` crosses it (first
+    crossing), else None."""
+    run = 0.
+    for a, b in zip(center, center[1:]):
+        seg = math.dist(a, b)
+        for c, d in zip(line, line[1:]):
+            den = (b[0]-a[0])*(d[1]-c[1])-(b[1]-a[1])*(d[0]-c[0])
+            if abs(den) < 1e-12:
+                continue
+            u = ((c[0]-a[0])*(d[1]-c[1])-(c[1]-a[1])*(d[0]-c[0]))/den
+            w = ((c[0]-a[0])*(b[1]-a[1])-(c[1]-a[1])*(b[0]-a[0]))/den
+            if -1e-9 <= u <= 1+1e-9 and -1e-9 <= w <= 1+1e-9:
+                return run+u*seg
+        run += seg
+    return None
 
 
 class Segments:
@@ -145,6 +164,27 @@ def from_lanelet2(lanelet_map, routing_graph, subtypes=('road', 'road_shoulder')
     """LaneGraph from a lanelet2 LaneletMap and RoutingGraph (objects passed in)."""
     def attr(primitive, key):
         return primitive.attributes[key] if key in primitive.attributes else ''
+    def stop_lines(ll):
+        # Stop lines that apply to this lanelet: the ref_line of its regulatory
+        # elements (traffic light, traffic sign, right of way, ...) and road-marking
+        # stop lines.
+        out = []
+        for re in ll.regulatoryElements:
+            try:
+                params = re.parameters
+                lines = list(params['ref_line']) if 'ref_line' in params else []
+                if 'refers' in params:
+                    lines += [x for x in params['refers'] if attr(x, 'type') == 'stop_line']
+            except (KeyError, TypeError, AttributeError, RuntimeError):
+                continue
+            for ls in lines:
+                try:
+                    pts = [(p.x, p.y) for p in ls]
+                except (TypeError, AttributeError):
+                    continue
+                if len(pts) >= 2:
+                    out.append(pts)
+        return out
     lanes = []
     for ll in lanelet_map.laneletLayer:
         subtype = attr(ll, 'subtype')
@@ -159,7 +199,7 @@ def from_lanelet2(lanelet_map, routing_graph, subtypes=('road', 'road_shoulder')
                 pred=[x.id for x in routing_graph.previous(ll)],
                 lefts=[x.id for x in routing_graph.lefts(ll)],
                 rights=[x.id for x in routing_graph.rights(ll)],
-                subtype=subtype, turn_direction=attr(ll, 'turn_direction')))
+                subtype=subtype, turn_direction=attr(ll, 'turn_direction'), stop_lines=stop_lines(ll)))
         except ValueError:
             continue
     return LaneGraph(lanes)
@@ -224,6 +264,11 @@ class RouteCorridor:
         self.s_min = min(self.s0.values())
         self.s_max = max(self.s0[lid]+graph.lanes[lid].length for lid in ids)
         self.route_set = set(route_ids)
+        # Stations where a stop line crosses a route / lookahead lanelet centreline.
+        self.stop_line_s = sorted({round(s, 2) for lid in ids if self.role[lid] in ('route', 'lookahead')
+                                   for line in graph.lanes[lid].stop_lines
+                                   for s in [_line_station(graph.lanes[lid].center, line)] if s is not None
+                                   for s in [self.s0[lid]+s]})
 
     def project(self, x, y, hint_s=None, prefer_route=False, hint_window_m=50.):
         """Nearest corridor projection. Near-ties (within 1 m) prefer the station
@@ -283,6 +328,28 @@ class RouteCorridor:
                 stack.append((_dedupe(pts+c), length+self.graph.lanes[n].length, n, seen | {n}))
         paths.extend(pts for pts, _, _, _ in stack[:max(0, max_paths-len(paths))])
         return paths, start
+
+    def junction_entry_s(self, s, window_m=50.):
+        """Station where the junction containing station ``s`` starts, None if unknown.
+
+        First choice: the last stop line (traffic light, sign, right of way or
+        road-marking stop line on a route / lookahead lanelet) in ``[s - window_m,
+        s + 0.5]``. Otherwise the start of the run of consecutive lanelets carrying a
+        ``turn_direction`` that contains ``s``, if it is within ``window_m``: some
+        maps (edney_fhwa) tag every road lanelet ``straight``, so a longer run is not
+        a junction."""
+        lines = [x for x in self.stop_line_s if s-window_m <= x <= s+.5]
+        if lines:
+            return lines[-1]
+        lanes = sorted(((self.s0[l], l) for l in self.s0 if self.role.get(l) in ('route', 'lookahead')))
+        idx = next((k for k, (s0, l) in enumerate(lanes)
+                    if s0 <= s < s0+self.graph.lanes[l].length), None)
+        if idx is None or not self.graph.lanes[lanes[idx][1]].turn_direction:
+            return None
+        while idx > 0 and self.graph.lanes[lanes[idx-1][1]].turn_direction and \
+                abs(lanes[idx-1][0]+self.graph.lanes[lanes[idx-1][1]].length-lanes[idx][0]) < 1.:
+            idx -= 1
+        return lanes[idx][0] if s-lanes[idx][0] <= window_m else None
 
     def first_conflict(self, path, s_from, s_to, radius=2., step=2.):
         """First point of ``path`` within ``radius`` of a corridor centerline with a

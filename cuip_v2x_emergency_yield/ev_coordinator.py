@@ -215,6 +215,8 @@ class EvCoordinator:
             else:
                 st.crossing = None
             f.crossing = self._sticky_crossing(st, f, now)
+            if f.crossing and f.crossing.get('entry_s') is not None and math.isfinite(f.ego_s):
+                f.crossing = dict(f.crossing, entry_ahead_m=round(f.crossing['entry_s']-f.ego_s, 1))
             cls = st.classifier.step(now, f)
             if cls != st.last_class:
                 self.events.append((now, sid, st.last_class, cls, st.classifier.state.reason))
@@ -267,19 +269,19 @@ class EvCoordinator:
             st.last_conflict = None
             return x
         if x is not None and x.get('conflict_s') is not None:
-            st.last_conflict = (x['conflict_s'], now)
+            st.last_conflict = (x['conflict_s'], now, x.get('entry_s'))
             if x.get('eta_ambulance_s', math.inf) <= self.cls_config.max_time_to_conflict_s and \
                     x.get('conflict_ahead_m', -1) > 0:
                 return dict(x, overlap=True, sticky=True)
             return x
         if st.last_conflict is None or now is None or not f.valid or not math.isfinite(f.ego_s):
             return x
-        conflict_s, since = st.last_conflict
+        conflict_s, since, entry_s = (tuple(st.last_conflict)+(None,))[:3]
         ahead = conflict_s-f.ego_s
         if (abs(f.d_lat) < self.c.crossing_clear_m and ahead > 0
                 and now-since <= self.c.crossing_hold_max_s):
             return dict(x or {}, conflict_s=conflict_s, conflict_ahead_m=round(ahead, 1), eta_ambulance_s=0.,
-                        overlap=True, sticky=True, clearing=True)
+                        entry_s=entry_s, overlap=True, sticky=True, clearing=True)
         st.last_conflict = None
         return x
 
