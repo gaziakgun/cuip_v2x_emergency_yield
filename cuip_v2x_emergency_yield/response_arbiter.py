@@ -83,8 +83,10 @@ def _distance_rule(f, c):
 
 
 def crossing_stop(f, c):
-    """Velocity limit that stops the ego ``crossing_stop_margin_m`` before the
-    junction conflict: dict(limit, hard, feasible, stop_distance_m, ...).
+    """Velocity limit for a full stop before a junction conflict: at the junction
+    entry when one is mapped (``target`` stop_line / crosswalk / junction_area), else
+    ``crossing_stop_margin_m`` before the conflict (front bumper):
+    dict(limit, hard, feasible, stop_distance_m (base_link), target, ...).
 
     ``feasible`` is judged against the conflict point itself: an ego that is late
     for the margin point but can still stop before the conflict at
@@ -95,16 +97,17 @@ def crossing_stop(f, c):
     ahead = x.get('conflict_ahead_m')
     if ahead is None:
         return None
-    stop = ahead-c.crossing_stop_margin_m
-    # Full stop before the intersection entry (first junction lanelet before the
-    # conflict), front bumper crossing_entry_gap_m short of it, when the ego is
-    # still before it; otherwise the margin point before the conflict.
-    entry = x.get('entry_ahead_m')
+    # Stop targets are front-bumper stations (entry_ahead_m, margin_ahead_m from the
+    # corridor: crossing.entry_gap_m before the stop line / crosswalk / junction area,
+    # or crossing.stop_margin_m before the conflict, never inside a crosswalk or the
+    # junction area). Prefer the junction entry while the ego is still before it.
+    front = c.crossing_front_offset_m
+    margin = x.get('margin_ahead_m')
+    stop = (ahead-c.crossing_stop_margin_m if margin is None else margin)-front
     target = 'conflict_margin'
-    if entry is not None:
-        at_entry = entry-c.crossing_front_offset_m-c.crossing_entry_gap_m
-        if at_entry > -.5 and at_entry < stop:
-            stop, target = max(0., at_entry), 'junction_entry'
+    entry = x.get('entry_ahead_m')
+    if entry is not None and entry-front > -.5:
+        stop, target = max(0., entry-front), x.get('entry_kind') or 'junction_entry'
 
     v = max(0., f.ego_speed)
     # Largest speed that still stops within ``stop`` after a response time

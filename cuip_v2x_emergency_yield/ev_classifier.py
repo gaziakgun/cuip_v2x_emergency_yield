@@ -133,7 +133,7 @@ def track_facts(corridor, track, ego_xy, ego_speed, config, ego_hint=None, track
     return f
 
 
-def crossing_facts(corridor, track, facts, config, ego_speed):
+def crossing_facts(corridor, track, facts, config, ego_speed, entry_gap_m=1., stop_margin_m=10.):
     """Junction conflict of a moving track whose path leaves or crosses the corridor:
     dict(conflict_s, eta_ambulance_s, eta_ego_s, overlap, lane_id) or None."""
     if not facts.reliable or facts.speed < config.moving_speed_mps:
@@ -157,9 +157,13 @@ def crossing_facts(corridor, track, facts, config, ego_speed):
     eta_e = ahead/ego_speed if ego_speed > .5 else math.inf
     overlap = bool(ahead > 0 and eta_a <= config.max_time_to_conflict_s
                    and abs(eta_a-eta_e) <= config.conflict_window_s)
-    entry = corridor.junction_entry_s(conflict_s)
+    # Front-bumper stop stations: before the junction entry (stop line, crosswalk or
+    # junction area) and the margin point before the conflict, never inside a
+    # crosswalk or the junction area.
+    target = corridor.stop_target(conflict_s, entry_gap_m, stop_margin_m)
     return dict(conflict_s=round(conflict_s, 1), conflict_ahead_m=round(ahead, 1),
-                entry_s=round(entry, 1) if entry is not None else None,
+                entry_s=round(target['entry_s'], 1) if target['entry_s'] is not None else None,
+                entry_kind=target['entry_kind'], margin_s=round(target['margin_s'], 1),
                 eta_ambulance_s=round(eta_a, 2), eta_ego_s=round(eta_e, 2) if math.isfinite(eta_e) else None,
                 lane_id=lane_id, start_lane=start, overlap=overlap)
 

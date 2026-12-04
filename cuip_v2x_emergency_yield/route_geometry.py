@@ -52,6 +52,7 @@ class Lane:
     subtype: str = 'road'
     turn_direction: str = ''
     stop_lines: list = field(default_factory=list)   # polylines: traffic-light / sign / marking stop lines
+    conflicts: list = field(default_factory=list)    # lanelet2 conflicting lanelets (crossing / merging)
 
     def __post_init__(self):
         self.center = _dedupe(self.center)
@@ -76,6 +77,56 @@ def _line_station(center, line):
                 return run+u*seg
         run += seg
     return None
+
+
+def _point_in_polygon(x, y, poly):
+    inside = False
+    for (x1, y1), (x2, y2) in zip(poly, poly[1:]+poly[:1]):
+        if (y1 > y) != (y2 > y) and x < x1+(y-y1)*(x2-x1)/(y2-y1):
+            inside = not inside
+    return inside
+
+
+def _inside_intervals(center, poly):
+    """Arc-length intervals [(a, b)] of polyline ``center`` inside polygon ``poly``."""
+    xs, ys = [p[0] for p in poly], [p[1] for p in poly]
+    cx, cy = [p[0] for p in center], [p[1] for p in center]
+    if max(cx) < min(xs) or min(cx) > max(xs) or max(cy) < min(ys) or min(cy) > max(ys):
+        return []
+    cuts, run, segs = [0.], 0., []
+    for a, b in zip(center, center[1:]):
+        seg = math.dist(a, b)
+        segs.append((run, a, b, seg))
+        for c, d in zip(poly, poly[1:]+poly[:1]):
+            den = (b[0]-a[0])*(d[1]-c[1])-(b[1]-a[1])*(d[0]-c[0])
+            if abs(den) < 1e-12:
+                continue
+            u = ((c[0]-a[0])*(d[1]-c[1])-(c[1]-a[1])*(d[0]-c[0]))/den
+            w = ((c[0]-a[0])*(b[1]-a[1])-(c[1]-a[1])*(b[0]-a[0]))/den
+            if 0 <= u <= 1 and 0 <= w <= 1:
+                cuts.append(run+u*seg)
+        run += seg
+    cuts = sorted(set(cuts+[run]))
+    def at(s):
+        for r0, a, b, seg in segs:
+            if s <= r0+seg or (r0, a, b, seg) == segs[-1]:
+                t = 0. if seg == 0 else min(1., max(0., (s-r0)/seg))
+                return a[0]+t*(b[0]-a[0]), a[1]+t*(b[1]-a[1])
+    out = []
+    for s0, s1 in zip(cuts, cuts[1:]):
+        if s1-s0 > 1e-6 and _point_in_polygon(*at((s0+s1)/2), poly):
+            out.append((s0, s1))
+    return _merge_intervals(out)
+
+
+def _merge_intervals(intervals, tol=.05):
+    out = []
+    for a, b in sorted(intervals):
+        if out and a <= out[-1][1]+tol:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
 
 
 class Segments:
@@ -136,8 +187,11 @@ class Projection:
 
 
 class LaneGraph:
-    def __init__(self, lanes):
+    def __init__(self, lanes, crosswalks=(), intersection_areas=()):
         self.lanes = {lane.id: lane for lane in lanes}
+        # Polygons [(x, y), ...]: crosswalk lanelets and intersection_area polygons.
+        self.crosswalks = [list(p) for p in crosswalks if len(p) >= 3]
+        self.intersection_areas = [list(p) for p in intersection_areas if len(p) >= 3]
         self.segments = Segments([(lane.id, lane.center) for lane in self.lanes.values()])
 
     def __contains__(self, lid):
@@ -185,9 +239,17 @@ def from_lanelet2(lanelet_map, routing_graph, subtypes=('road', 'road_shoulder')
                 if len(pts) >= 2:
                     out.append(pts)
         return out
-    lanes = []
+    def conflicts(ll):
+        try:
+            return [x.id for x in routing_graph.conflicting(ll)]
+        except (AttributeError, RuntimeError, TypeError):
+            return []
+    lanes, crosswalks = [], []
     for ll in lanelet_map.laneletLayer:
         subtype = attr(ll, 'subtype')
+        if subtype == 'crosswalk':
+            crosswalks.append([(p.x, p.y) for p in ll.leftBound]+[(p.x, p.y) for p in reversed(ll.rightBound)])
+            continue
         if subtypes and subtype not in subtypes:
             continue
         try:
@@ -199,10 +261,14 @@ def from_lanelet2(lanelet_map, routing_graph, subtypes=('road', 'road_shoulder')
                 pred=[x.id for x in routing_graph.previous(ll)],
                 lefts=[x.id for x in routing_graph.lefts(ll)],
                 rights=[x.id for x in routing_graph.rights(ll)],
-                subtype=subtype, turn_direction=attr(ll, 'turn_direction'), stop_lines=stop_lines(ll)))
+                subtype=subtype, turn_direction=attr(ll, 'turn_direction'), stop_lines=stop_lines(ll), conflicts=conflicts(ll)))
         except ValueError:
             continue
-    return LaneGraph(lanes)
+    areas = []
+    for poly in lanelet_map.polygonLayer:
+        if attr(poly, 'type') == 'intersection_area':
+            areas.append([(p.x, p.y) for p in poly])
+    return LaneGraph(lanes, crosswalks, areas)
 
 
 class RouteCorridor:
@@ -269,6 +335,31 @@ class RouteCorridor:
                                    for line in graph.lanes[lid].stop_lines
                                    for s in [_line_station(graph.lanes[lid].center, line)] if s is not None
                                    for s in [self.s0[lid]+s]})
+        # Station intervals where the route centreline is inside a crosswalk, and inside
+        # the junction area: a conflicting lanelet (lanelet2 'conflicting', i.e. a crossing
+        # or merging lane), a lanelet with turn_direction left/right, or an
+        # intersection_area polygon. turn_direction 'straight' is not used: some maps
+        # (edney_fhwa) tag every road lanelet 'straight'.
+        ahead_ids = [lid for lid in ids if self.role[lid] in ('route', 'lookahead')]
+        def polygon(lane):
+            return (lane.left+list(reversed(lane.right))) if len(lane.left) >= 2 and len(lane.right) >= 2 else None
+        cw, ju = [], []
+        for lid in ahead_ids:
+            lane, base = graph.lanes[lid], self.s0[lid]
+            for poly in graph.crosswalks:
+                cw += [(base+a, base+b) for a, b in _inside_intervals(lane.center, poly)]
+            for poly in graph.intersection_areas:
+                ju += [(base+a, base+b) for a, b in _inside_intervals(lane.center, poly)]
+            if lane.turn_direction in ('left', 'right'):
+                ju.append((base, base+lane.length))
+            near = set(lane.pred+lane.succ+lane.lefts+lane.rights+[lid])
+            for cid in lane.conflicts:
+                other = graph.lanes.get(cid)
+                poly = polygon(other) if other is not None and cid not in near else None
+                if poly:
+                    ju += [(base+a, base+b) for a, b in _inside_intervals(lane.center, poly)]
+        self.crosswalk_intervals = _merge_intervals(cw)
+        self.junction_intervals = _merge_intervals(ju)
 
     def project(self, x, y, hint_s=None, prefer_route=False, hint_window_m=50.):
         """Nearest corridor projection. Near-ties (within 1 m) prefer the station
@@ -329,27 +420,49 @@ class RouteCorridor:
         paths.extend(pts for pts, _, _, _ in stack[:max(0, max_paths-len(paths))])
         return paths, start
 
-    def junction_entry_s(self, s, window_m=50.):
-        """Station where the junction containing station ``s`` starts, None if unknown.
-
-        First choice: the last stop line (traffic light, sign, right of way or
-        road-marking stop line on a route / lookahead lanelet) in ``[s - window_m,
-        s + 0.5]``. Otherwise the start of the run of consecutive lanelets carrying a
-        ``turn_direction`` that contains ``s``, if it is within ``window_m``: some
-        maps (edney_fhwa) tag every road lanelet ``straight``, so a longer run is not
-        a junction."""
+    def junction_entry(self, s, window_m=50.):
+        """(entry station, kind) of the junction containing the conflict at station
+        ``s``, in this order: the last mapped stop line in ``[s - window_m, s + 0.5]``
+        ('stop_line'); else the start of the last crosswalk starting in that window
+        ('crosswalk'); else the start of the junction area containing ``s`` or the last
+        one starting in the window ('junction_area'). (None, None) if none."""
         lines = [x for x in self.stop_line_s if s-window_m <= x <= s+.5]
         if lines:
-            return lines[-1]
-        lanes = sorted(((self.s0[l], l) for l in self.s0 if self.role.get(l) in ('route', 'lookahead')))
-        idx = next((k for k, (s0, l) in enumerate(lanes)
-                    if s0 <= s < s0+self.graph.lanes[l].length), None)
-        if idx is None or not self.graph.lanes[lanes[idx][1]].turn_direction:
-            return None
-        while idx > 0 and self.graph.lanes[lanes[idx-1][1]].turn_direction and \
-                abs(lanes[idx-1][0]+self.graph.lanes[lanes[idx-1][1]].length-lanes[idx][0]) < 1.:
-            idx -= 1
-        return lanes[idx][0] if s-lanes[idx][0] <= window_m else None
+            return lines[-1], 'stop_line'
+        walks = [a for a, b in self.crosswalk_intervals if s-window_m <= a <= s+.5]
+        if walks:
+            return walks[-1], 'crosswalk'
+        areas = [a for a, b in self.junction_intervals if a <= s+.5 and (b >= s or a >= s-window_m)]
+        areas = [a for a in areas if a >= s-window_m]
+        if areas:
+            return areas[-1], 'junction_area'
+        return None, None
+
+    def junction_entry_s(self, s, window_m=50.):
+        return self.junction_entry(s, window_m)[0]
+
+    def clear_of_junction(self, x, gap_m):
+        """Move a front-bumper stop station ``x`` back until it is not inside a
+        crosswalk or the junction area (``gap_m`` before the interval it was in)."""
+        forbidden = self.crosswalk_intervals+self.junction_intervals
+        for _ in range(50):
+            hit = next((a for a, b in forbidden if a+1e-6 < x < b-1e-6), None)
+            if hit is None:
+                return x
+            x = hit-gap_m
+        return x
+
+    def stop_target(self, conflict_s, gap_m=1., margin_m=10., window_m=50.):
+        """Front-bumper stop stations for a junction conflict at ``conflict_s``:
+        dict(entry_s, entry_kind, margin_s). ``entry_s``: ``gap_m`` before the
+        junction entry (see junction_entry), None if no entry is mapped; ``margin_s``:
+        ``margin_m`` before the conflict. Neither is ever inside a crosswalk or the
+        junction area, and neither is past ``conflict_s - gap_m``."""
+        entry, kind = self.junction_entry(conflict_s, window_m)
+        cap = conflict_s-gap_m
+        entry_s = None if entry is None else self.clear_of_junction(min(entry-gap_m, cap), gap_m)
+        margin_s = self.clear_of_junction(min(conflict_s-margin_m, cap), gap_m)
+        return dict(entry_s=entry_s, entry_kind=kind, margin_s=margin_s)
 
     def first_conflict(self, path, s_from, s_to, radius=2., step=2.):
         """First point of ``path`` within ``radius`` of a corridor centerline with a

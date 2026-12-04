@@ -398,9 +398,9 @@ def test_crossing_stop_feasibility():
     c = TriggerConfig(crossing_enabled=True)
     f = facts(s_rel=900., ego_speed=11., crossing=dict(conflict_ahead_m=110.))
     x = crossing_stop(f, c)
-    assert x['feasible'] and not x['hard'] and x['limit'] == pytest.approx(-1.5+math.sqrt(1.5**2+2*100.))
+    assert x['feasible'] and not x['hard'] and x['limit'] == pytest.approx(-1.5+math.sqrt(1.5**2+2*(100.-4.049)))   # front bumper 10 m short
     x = crossing_stop(facts(ego_speed=11., crossing=dict(conflict_ahead_m=30.)), c)
-    assert x['hard'] and x['feasible'] and x['required_decel_mps2'] == pytest.approx(121/40, abs=.01) or not x['feasible']
+    assert x['hard'] and x['feasible'] and x['required_decel_mps2'] == pytest.approx(121/(2*(20.-4.049)), abs=.01) or not x['feasible']
     assert not crossing_stop(facts(ego_speed=15., crossing=dict(conflict_ahead_m=20.)), c)['feasible']
 
 
@@ -758,10 +758,11 @@ def test_crossing_stop_holds_a_standing_ego_inside_the_margin():
     assert stopped['feasible'] and stopped['limit'] == 0.
     moving = crossing_stop(Facts(ego_speed=8., crossing=dict(conflict_ahead_m=8.)), c)
     assert not moving['feasible']                         # 8 m/s, 8 m: 4 m/s^2 > 2.5 -> proceed (flagged)
-    # Late for the margin point (3.3 m) but can stop 13.3 m before the conflict: keep braking.
-    late = crossing_stop(Facts(ego_speed=4.4, crossing=dict(conflict_ahead_m=13.3)), c)
+    # Late for the margin point (front bumper 7.4 m, base_link 3.35 m ahead) but can stop
+    # 17.4 m before the conflict: keep braking.
+    late = crossing_stop(Facts(ego_speed=4.4, crossing=dict(conflict_ahead_m=17.4)), c)
     assert late['feasible'] and late['hard'] and late['required_decel_mps2'] > 2.5
-    assert late['conflict_decel_mps2'] == pytest.approx(.73, abs=.01)
+    assert late['conflict_decel_mps2'] == pytest.approx(.56, abs=.01)
     past = crossing_stop(Facts(ego_speed=3., crossing=dict(conflict_ahead_m=6.)), c)
     assert past['feasible'] and past['limit'] == 0.       # inside the margin: stop now
 
@@ -836,29 +837,39 @@ def test_crossing_stop_targets_the_junction_entry():
     from cuip_v2x_emergency_yield.response_arbiter import crossing_stop, TriggerConfig
     from cuip_v2x_emergency_yield.ev_classifier import Facts
     c = TriggerConfig(crossing_enabled=True)
-    # Conflict 60 m ahead inside a junction entered 40 m ahead: stop with the front
-    # bumper 1 m before the entry (base_link 40 - 4.049 - 1 = 34.95 m), not at 50 m.
-    x = crossing_stop(Facts(ego_speed=8., crossing=dict(conflict_ahead_m=60., entry_ahead_m=40.)), c)
-    assert x['target'] == 'junction_entry' and x['stop_distance_m'] == pytest.approx(35.0, abs=.1)
+    # Conflict 60 m ahead; the corridor put the front-bumper target 40 m ahead (1 m
+    # before a stop line): base_link stops 40 - 4.049 = 35.95 m ahead, not near the conflict.
+    x = crossing_stop(Facts(ego_speed=8., crossing=dict(conflict_ahead_m=60., entry_ahead_m=40.,
+                                                         entry_kind='stop_line')), c)
+    assert x['target'] == 'stop_line' and x['stop_distance_m'] == pytest.approx(35.95, abs=.1)
     # At the entry and standing: limit 0 (full stop), always feasible.
-    held = crossing_stop(Facts(ego_speed=0., crossing=dict(conflict_ahead_m=26., entry_ahead_m=5.)), c)
+    held = crossing_stop(Facts(ego_speed=0., crossing=dict(conflict_ahead_m=26., entry_ahead_m=4.)), c)
     assert held['limit'] == 0. and held['feasible'] and held['target'] == 'junction_entry'
     # Already inside the junction: fall back to the margin before the conflict.
-    inside = crossing_stop(Facts(ego_speed=3., crossing=dict(conflict_ahead_m=25., entry_ahead_m=-6.)), c)
-    assert inside['target'] == 'conflict_margin' and inside['stop_distance_m'] == pytest.approx(15.)
+    inside = crossing_stop(Facts(ego_speed=3., crossing=dict(conflict_ahead_m=25., entry_ahead_m=-6.,
+                                                              margin_ahead_m=15.)), c)
+    assert inside['target'] == 'conflict_margin' and inside['stop_distance_m'] == pytest.approx(10.95, abs=.06)   # rounded to 0.1
     # No mapped junction lanelet: margin point.
     plain = crossing_stop(Facts(ego_speed=3., crossing=dict(conflict_ahead_m=25.)), c)
     assert plain['target'] == 'conflict_margin'
 
 
 def test_junction_entry_station(corridor):
-    # Route 2 -> 3 has no turn_direction lanelets: no entry.
+    # Route 2 -> 3: no stop line, crosswalk or junction area: no entry.
     assert corridor.junction_entry_s(500.) is None
     from cuip_v2x_emergency_yield.route_geometry import RouteCorridor
+    # Lane 32 is tagged 'straight' only (no conflicts mapped): not a junction.
     cross = RouteCorridor(road_graph(), [31, 32, 33], [[31], [32], [33]], lookback_m=100., lookahead_m=100.)
-    s32 = cross.s0[32]
-    assert cross.junction_entry_s(s32+10.) == pytest.approx(s32)     # inside the junction lanelet
-    assert cross.junction_entry_s(s32-10.) is None                    # before it
+    assert cross.junction_entry_s(cross.s0[32]+10.) is None
+    # A left-turn lanelet is junction area.
+    lanes = [lane(61, [(0., 0.), (100., 0.)], succ=[62]),
+             lane(62, [(100., 0.), (120., 20.)], pred=[61], succ=[63], turn_direction='left'),
+             lane(63, [(120., 20.), (120., 200.)], pred=[62])]
+    from cuip_v2x_emergency_yield.route_geometry import LaneGraph
+    turn = RouteCorridor(LaneGraph(lanes), [61, 62, 63], lookback_m=10., lookahead_m=10.)
+    s62 = turn.s0[62]
+    assert turn.junction_entry(s62+10.) == (pytest.approx(s62), 'junction_area')
+    assert turn.junction_entry_s(s62-10.) is None                     # before it
 
 
 def test_junction_entry_prefers_the_stop_line_and_ignores_long_straight_runs():
@@ -884,7 +895,7 @@ def test_crossing_stop_profile_leads_the_planner():
     from cuip_v2x_emergency_yield.response_arbiter import crossing_stop, TriggerConfig
     from cuip_v2x_emergency_yield.ev_classifier import Facts
     c = TriggerConfig(crossing_enabled=True)
-    lim = lambda d: crossing_stop(Facts(ego_speed=11., crossing=dict(conflict_ahead_m=d+10.)), c)['limit']
+    lim = lambda d: crossing_stop(Facts(ego_speed=11., crossing=dict(conflict_ahead_m=d+10.+4.049)), c)['limit']
     # v*1.5 + v^2/2 <= d: 60 m -> 9.56 m/s (plain sqrt(2 a d) would give 10.95)
     assert lim(60.) == pytest.approx(9.56, abs=.01)
     for d in (2., 5., 10., 30., 60.):
@@ -893,4 +904,95 @@ def test_crossing_stop_profile_leads_the_planner():
     assert lim(.2) == 0.
     # Without the response time the old profile is recovered.
     c0 = TriggerConfig(crossing_enabled=True, crossing_response_time_s=0.)
-    assert crossing_stop(Facts(ego_speed=11., crossing=dict(conflict_ahead_m=70.)), c0)['limit'] == pytest.approx(math.sqrt(120.))
+    assert crossing_stop(Facts(ego_speed=11., crossing=dict(conflict_ahead_m=74.049)), c0)['limit'] == pytest.approx(math.sqrt(120.))
+
+
+def _straight_route(n_lanes=3, length=100., extra=None):
+    """Eastbound route y=0 of ``n_lanes`` lanelets 3.5 m wide (ids 71, 72, ...)."""
+    from cuip_v2x_emergency_yield.route_geometry import Lane
+    ids = [71+k for k in range(n_lanes)]
+    lanes = []
+    for k, lid in enumerate(ids):
+        x0, x1 = k*length, (k+1)*length
+        lanes.append(Lane(id=lid, center=[(x0, 0.), (x1, 0.)], left=[(x0, 1.75), (x1, 1.75)],
+                          right=[(x0, -1.75), (x1, -1.75)], pred=ids[k-1:k] if k else [],
+                          succ=ids[k+1:k+2], **(extra or {}).get(lid, {})))
+    return lanes, ids
+
+
+def _crossing_lane(lid, x, conflicts=()):
+    from cuip_v2x_emergency_yield.route_geometry import Lane
+    # Northbound road 7 m wide across the route at x (x-3.5 .. x+3.5).
+    return Lane(id=lid, center=[(x, -50.), (x, 50.)], left=[(x-3.5, -50.), (x-3.5, 50.)],
+                right=[(x+3.5, -50.), (x+3.5, 50.)], conflicts=list(conflicts))
+
+
+def _rect(x0, x1, y0=-6., y1=6.):
+    return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+
+def test_junction_entry_fallback_order():
+    from cuip_v2x_emergency_yield.route_geometry import LaneGraph, RouteCorridor
+    lanes, ids = _straight_route(extra={72: dict(conflicts=[90])})
+    cross = _crossing_lane(90, 150., conflicts=[72])
+    # Junction area only (conflicting lanelet 146.5 .. 153.5): entry at its boundary.
+    c = RouteCorridor(LaneGraph(lanes+[cross]), ids, lookback_m=10., lookahead_m=10.)
+    assert c.junction_intervals == [(pytest.approx(146.5), pytest.approx(153.5))]
+    assert c.junction_entry(150.) == (pytest.approx(146.5), 'junction_area')
+    t = c.stop_target(150., gap_m=1., margin_m=10.)
+    assert t['entry_kind'] == 'junction_area' and t['entry_s'] == pytest.approx(145.5)
+    assert t['margin_s'] == pytest.approx(140.)
+    # A crosswalk 141..144 before the junction: its start wins over the junction area.
+    c = RouteCorridor(LaneGraph(lanes+[cross], crosswalks=[_rect(141., 144.)]), ids, lookback_m=10., lookahead_m=10.)
+    assert c.crosswalk_intervals == [(pytest.approx(141.), pytest.approx(144.))]
+    t = c.stop_target(150.)
+    assert t['entry_kind'] == 'crosswalk' and t['entry_s'] == pytest.approx(140.)
+    # A mapped stop line at 138 wins over both.
+    lanes[1].stop_lines = [[(138., -1.75), (138., 1.75)]]
+    c = RouteCorridor(LaneGraph(lanes+[cross], crosswalks=[_rect(141., 144.)]), ids, lookback_m=10., lookahead_m=10.)
+    t = c.stop_target(150.)
+    assert t['entry_kind'] == 'stop_line' and t['entry_s'] == pytest.approx(137.)
+    # Nothing within 50 m before the conflict: no entry (the margin point is used).
+    plain, ids = _straight_route()
+    assert RouteCorridor(LaneGraph(plain), ids, lookback_m=10., lookahead_m=10.).stop_target(150.)['entry_s'] is None
+
+
+def test_stop_target_never_inside_crosswalk_or_junction_area():
+    from cuip_v2x_emergency_yield.route_geometry import LaneGraph, RouteCorridor
+    lanes, ids = _straight_route(extra={72: dict(conflicts=[90])})
+    cross = _crossing_lane(90, 150., conflicts=[72])
+    # Stop line at 143 drawn inside a crosswalk 141..145: target moves to 1 m before the crosswalk.
+    lanes[1].stop_lines = [[(143., -1.75), (143., 1.75)]]
+    c = RouteCorridor(LaneGraph(lanes+[cross], crosswalks=[_rect(141., 145.)]), ids, lookback_m=10., lookahead_m=10.)
+    t = c.stop_target(150.)
+    assert t['entry_kind'] == 'stop_line' and t['entry_s'] == pytest.approx(140.)
+    # Margin point (conflict 150 - 6 = 144) inside the crosswalk: moved before it too.
+    assert c.stop_target(150., margin_m=6.)['margin_s'] == pytest.approx(140.)
+    # Margin point inside the junction area (150 - 2 = 148 in 146.5..153.5): moved out.
+    lanes, ids = _straight_route(extra={72: dict(conflicts=[90])})
+    c = RouteCorridor(LaneGraph(lanes+[cross]), ids, lookback_m=10., lookahead_m=10.)
+    assert c.stop_target(150., margin_m=2.)['margin_s'] == pytest.approx(145.5)
+    # Intersection_area polygon 130..160: the whole box is forbidden and is the entry.
+    plain, ids = _straight_route()
+    c = RouteCorridor(LaneGraph(plain, intersection_areas=[_rect(130., 160.)]), ids, lookback_m=10., lookahead_m=10.)
+    t = c.stop_target(150.)
+    assert t['entry_kind'] == 'junction_area' and t['entry_s'] == pytest.approx(129.)
+    assert t['margin_s'] == pytest.approx(129.)
+    # Chained areas: a crosswalk right before the junction area pushes the target past both.
+    c = RouteCorridor(LaneGraph(lanes+[cross], crosswalks=[_rect(143., 146.)]), ids, lookback_m=10., lookahead_m=10.)
+    x = c.clear_of_junction(147., 1.)     # in the junction -> 145.5 in the crosswalk -> 142
+    assert x == pytest.approx(142.) and not any(a < x < b for a, b in c.crosswalk_intervals+c.junction_intervals)
+
+
+def test_crossing_facts_carry_the_stop_targets():
+    from cuip_v2x_emergency_yield.response_arbiter import crossing_stop, TriggerConfig
+    from cuip_v2x_emergency_yield.ev_classifier import Facts
+    c = TriggerConfig(crossing_enabled=True)
+    # Corridor targets 40 m (junction area entry) and 35 m (margin) ahead, front bumper.
+    x = crossing_stop(Facts(ego_speed=5., crossing=dict(conflict_ahead_m=50., entry_ahead_m=40.,
+                                                         entry_kind='junction_area', margin_ahead_m=35.)), c)
+    assert x['target'] == 'junction_area' and x['stop_distance_m'] == pytest.approx(35.95, abs=.06)
+    # Past the entry target: the margin target (never inside the junction) is used.
+    x = crossing_stop(Facts(ego_speed=2., crossing=dict(conflict_ahead_m=12., entry_ahead_m=2.,
+                                                         entry_kind='crosswalk', margin_ahead_m=2.)), c)
+    assert x['target'] == 'conflict_margin' and x['stop_distance_m'] == pytest.approx(-2.05, abs=.06)

@@ -137,18 +137,28 @@ Class transitions are logged (`EV station N: OLD -> NEW (reason)`).
 ## Junction stop (CROSSING) clearance
 
 The junction stop is a full stop (velocity limit 0 at a target station), not a crawl. Target:
-the front bumper `crossing.entry_gap_m` (1 m) before the junction entry, when that point is
-between the ego front and the conflict margin point; otherwise `crossing.stop_margin_m` before
-the conflict. Junction entry (`RouteCorridor.junction_entry_s`): the last stop line (ref_line of
-a traffic light, traffic sign or right-of-way element, or a road-marking stop line) on the route
-within 50 m before the conflict; without one, the start of the run of `turn_direction` lanelets
-containing the conflict if that is within 50 m (edney_fhwa tags every road lanelet `straight`,
-so a longer run is not a junction). The limit is the largest speed that still stops at the
+the front bumper `crossing.entry_gap_m` (1 m) before the junction entry while the ego is still
+before that point; otherwise the front bumper `crossing.stop_margin_m` before the conflict.
+Junction entry (`RouteCorridor.junction_entry` / `stop_target`), first match within 50 m before
+the conflict:
+1. the last mapped stop line (ref_line of a traffic light, traffic sign or right-of-way element,
+   or a road-marking stop line);
+2. else the start of the last crosswalk (crosswalk lanelet);
+3. else the boundary of the junction area: where the route centreline enters a conflicting
+   lanelet (lanelet2 `conflicting`), a `turn_direction` left/right lanelet or an
+   `intersection_area` polygon. `straight` is not used: edney_fhwa tags every road lanelet
+   `straight`.
+No match: the conflict margin point. A stop target is never inside a crosswalk or the junction
+area: a target that falls inside one moves to `crossing.entry_gap_m` before it (repeated for
+adjacent areas), and never past `conflict - entry_gap_m`. Status `crossing.target`:
+`stop_line`, `crosswalk`, `junction_area` or `conflict_margin`. Junction inventory of the
+maps and the approaches that need a stop line: `~/ev_classifier_work/junctions.md` (sim tools).
+
+The limit is the largest speed that still stops at the
 target after `crossing.response_time_s` (1.5 s): `v*t + v^2/(2a) <= d`, `a` =
 `follow.comfort_decel_mps2`. Sim 2026-12-04: with the plain `sqrt(2 a d)` profile the planner lagged
 the falling limit by 1-2 m/s and the ego passed the margin point at 4.5 m/s. The front offset is
-`planning_factors.base_link_to_front_m`. Status `crossing.target` says `junction_entry` or
-`conflict_margin`.
+`planning_factors.base_link_to_front_m`.
 The stop is dropped as infeasible only when the ego cannot stop before the conflict point itself at
 `follow.max_decel_mps2`; an ego that is late for the target keeps braking, and a
 standing ego (< 0.3 m/s) always holds. Once CROSSING, the last conflict (and junction entry) is

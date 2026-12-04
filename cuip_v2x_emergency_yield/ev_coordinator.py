@@ -209,14 +209,19 @@ class EvCoordinator:
                 st.s_hint = self.ego_proj.s+f.s_rel
             if self._needs_crossing(st, f) and f.valid:
                 if mono-st.crossing_time >= self.c.crossing_period_s:
-                    st.crossing = crossing_facts(corridor, track, f, self.cls_config, ego_speed)
+                    st.crossing = crossing_facts(corridor, track, f, self.cls_config, ego_speed,
+                                                 self.trigger_config.crossing_entry_gap_m,
+                                                 self.trigger_config.crossing_stop_margin_m)
                     st.crossing_time = mono
                 f.crossing = st.crossing
             else:
                 st.crossing = None
             f.crossing = self._sticky_crossing(st, f, now)
-            if f.crossing and f.crossing.get('entry_s') is not None and math.isfinite(f.ego_s):
-                f.crossing = dict(f.crossing, entry_ahead_m=round(f.crossing['entry_s']-f.ego_s, 1))
+            if f.crossing and math.isfinite(f.ego_s):
+                extra = {k+'_ahead_m': round(f.crossing[k+'_s']-f.ego_s, 1) for k in ('entry', 'margin')
+                         if f.crossing.get(k+'_s') is not None}
+                if extra:
+                    f.crossing = dict(f.crossing, **extra)
             cls = st.classifier.step(now, f)
             if cls != st.last_class:
                 self.events.append((now, sid, st.last_class, cls, st.classifier.state.reason))
@@ -269,19 +274,20 @@ class EvCoordinator:
             st.last_conflict = None
             return x
         if x is not None and x.get('conflict_s') is not None:
-            st.last_conflict = (x['conflict_s'], now, x.get('entry_s'))
+            st.last_conflict = (x['conflict_s'], now, x.get('entry_s'), x.get('margin_s'), x.get('entry_kind'))
             if x.get('eta_ambulance_s', math.inf) <= self.cls_config.max_time_to_conflict_s and \
                     x.get('conflict_ahead_m', -1) > 0:
                 return dict(x, overlap=True, sticky=True)
             return x
         if st.last_conflict is None or now is None or not f.valid or not math.isfinite(f.ego_s):
             return x
-        conflict_s, since, entry_s = (tuple(st.last_conflict)+(None,))[:3]
+        conflict_s, since, entry_s, margin_s, kind = (tuple(st.last_conflict)+(None,)*3)[:5]
         ahead = conflict_s-f.ego_s
         if (abs(f.d_lat) < self.c.crossing_clear_m and ahead > 0
                 and now-since <= self.c.crossing_hold_max_s):
             return dict(x or {}, conflict_s=conflict_s, conflict_ahead_m=round(ahead, 1), eta_ambulance_s=0.,
-                        entry_s=entry_s, overlap=True, sticky=True, clearing=True)
+                        entry_s=entry_s, margin_s=margin_s, entry_kind=kind, overlap=True, sticky=True,
+                        clearing=True)
         st.last_conflict = None
         return x
 
