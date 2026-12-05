@@ -25,29 +25,36 @@ def corridor():
     return RouteCorridor(road_graph(), [2, 3], [[2], [3]], lookback_m=1500., lookahead_m=500.)
 
 
-def coordinator(corridor, **trigger):
+def coordinator(corridor, input_config=None, **trigger):
+    from cuip_v2x_emergency_yield.ev_coordinator import SettleConfig
+    from cuip_v2x_emergency_yield.input_fusion import InputConfig
     c = EvCoordinator(CoordinatorConfig(), TimeConfig(), ClassifierConfig(),
                       TriggerConfig(**dict(dict(trigger_mode='time', trigger_time_s=15., oncoming_enabled=True,
-                                                oncoming_trigger_time_s=15.), **trigger)), FollowConfig())
+                                                oncoming_trigger_time_s=15.), **trigger)), FollowConfig(),
+                      SettleConfig(), input_config or InputConfig())
     c.set_corridor(corridor)
     return c
 
 
-def ob(sid, source, t, heading=None, speed=None):
+def ob(sid, source, t, heading=None, speed=None, accuracy=None):
+    acc = None if accuracy is None else dict(semi_major_m=accuracy, semi_minor_m=accuracy, orientation_deg=0.)
     return EmergencyVehicleObservation(
         station_id=sid, source=source, lat=0., lon=0., arrival_time=1e9+t, heading_deg=heading, speed_mps=speed,
-        quality=quality_flags(heading=heading is not None, speed=speed is not None))
+        quality=quality_flags(heading=heading is not None, speed=speed is not None), accuracy=acc)
 
 
 def simulate(coord, seconds, feeds, ego=(0., 0.), ego_speed=0., yield_after_trigger=False, start=0.):
-    """feeds(t) -> [(sid, source, x, y, heading, speed, alt_xy)]; 10 Hz. Returns per-tick log."""
+    """feeds(t) -> [(sid, source, x, y, heading, speed, alt_xy[, bsm accuracy m])]; 10 Hz.
+    Returns per-tick log."""
     log = []
     active, station = False, None
     for k in range(int(round(seconds*10))):
         t = start+k*.1
-        for i, (sid, source, x, y, heading, speed, alt) in enumerate(feeds(t)):
+        for i, item in enumerate(feeds(t)):
+            sid, source, x, y, heading, speed, alt = item[:7]
             ts = t+.01*i
-            coord.ingest(ob(sid, source, ts, heading, speed), x, y, ts, ts, True, alt_xy=alt)
+            coord.ingest(ob(sid, source, ts, heading, speed, item[7] if len(item) > 7 else None), x, y, ts, ts,
+                         True, alt_xy=alt)
         d = coord.step(t+.09, t+.09, ego, ego_speed, active, station)
         if yield_after_trigger and d.trigger and not active:
             active, station = True, d.focus
@@ -294,7 +301,7 @@ def test_unreliable_conflict_splits_once_the_ids_are_no_longer_identical(corrido
 def test_source_conflict_in_factor_detail_and_arbitration():
     f = SimpleNamespace(s_rel=-120., distance=120., valid=True)
     e = Entry(19, 'BEHIND_APPROACHING', f, True, 8., 'tau', unreliable='source conflict (x)')
-    assert describe(e, 19).endswith('; source conflict')
+    assert describe(e, 19).endswith(', source conflict')
     e2 = Entry(19, 'AHEAD_MOVING', SimpleNamespace(s_rel=400., distance=400., valid=True), unreliable='source conflict')
     d = arbitrate([e2], True, 19, TriggerConfig())
     assert d.clear is False and 'operator' in d.reason

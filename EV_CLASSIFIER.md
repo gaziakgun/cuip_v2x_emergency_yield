@@ -100,7 +100,46 @@ alone decides.
   longitudinal; sigma 0.5 m: >= 1.5 m lateral, >= 1 m longitudinal (simultaneous
   rotations; staggered: all tested down to 0.5 m / 1 m); sigma 1 m: >= 3 m lateral, >= 2 m
   longitudinal (simultaneous; staggered: all). Closer than that, simultaneous rotations
-  of two vehicles can swap their ids: the stable-id feed requirement stays.
+  of two vehicles can swap their ids: the stable-id feed requirement stays;
+- **adaptive gate** (2026-12-05): with a valid BSM `coreData.accuracy` (1 sigma, semi-major
+  axis = worst direction; semi-minor and orientation are parsed and shown but not used)
+  the gate is `clamp(assoc_gate_k * sigma, assoc_gate_min_m, assoc_gate_max_m)` (4, 2 m,
+  10 m), using the larger of the track's and the new observation's accuracy. The BSM/SRM
+  conflict threshold becomes `clamp(position_conflict_k * sigma, position_conflict_m,
+  position_conflict_max_m)` (5; 10 m; 25 m) and the BSM tracker's GNSS noise tolerance
+  (jump check and velocity residual) `max(1 m, tracker_noise_k * sigma)` (2). After a
+  GNSS-jump reset the association still predicts from the last state before the jump
+  (one outlier must not lose a rotation). Accuracy missing or "unavailable": the fixed
+  defaults (5 m gate, 10 m conflict, 1 m tracker noise). Status per track:
+  `inputs.assoc_gate_m`, `gate_basis` (`bsm accuracy` / `default`), `bsm_accuracy`,
+  `bsm_tracker_noise_m`, `position_conflict_m`;
+- **simultaneous rotation warning:** two tracks within `rotation_sync_radius_m` (30 m) whose
+  ids change within `rotation_sync_window_s` (0.2 s; the time the new ids first appeared)
+  log a WARN and add "simultaneous ID rotation nearby: stations A and B ..." to the
+  decision flags for 10 s (`rotation_warning` in the status).
+
+**Separation sweep with the adaptive gate (2026-12-05, offline, `ev/sep_sweep2.py`):** two
+vehicles at 15 m/s, BSM ids rotating every 8 s, white noise sigma per axis on every
+position, the reported accuracy = sigma (adaptive) or absent (fixed 5 m gate); 5 seeds per
+cell; "single" = one rotating vehicle (every 4 s) kept as one track, 10 seeds. Smallest
+separation with 5/5 seeds:
+
+| sigma | gate | single | simultaneous rotation: lateral / longitudinal | staggered (4 s): lateral / longitudinal |
+|---|---|---|---|---|
+| 0.5 m | fixed 5 m | 10/10 | 1.5 m / 1 m | 0.5 m / 1 m (all tested) |
+| 0.5 m | adaptive (2 m) | 10/10 | 1.5 m / 1 m | 0.5 m / 1 m |
+| 1 m | fixed 5 m | 10/10 | 3 m / 2 m | 0.5 m / 1 m |
+| 1 m | adaptive (4 m) | 10/10 | 3 m / 2 m | 0.5 m / 1 m |
+| 2 m | fixed 5 m | **5/10** | none (<= 2/5 up to 10 m) | none (3-4/5) |
+| 2 m | adaptive (8 m) | 10/10 | 6 m / 4 m | 0.5 m / 1 m |
+
+The adaptive gate does not change the minimum separation at sigma <= 1 m (the joint
+assignment decides between two vehicles, not the gate); it keeps a noisy track together:
+at sigma 2 m the fixed tolerances lose a single rotating vehicle in half the seeds (the
+tracker's 1 m noise tolerance resets it on noise "jumps" and the 5 m gate misses).
+Simultaneous rotations need roughly 3 sigma lateral and 2 sigma longitudinal; staggered
+rotations are not separation-limited. Measure sigma on the vehicle (VEHICLE_TEST_PLAN
+stage 3b) before relying on rotation.
 
 **Fusion (`input_fusion.py`):** each source has its own clock and tracker.
 - Kinematics and time come from `input.primary` (default `bsm`) while it is fresh
@@ -111,12 +150,24 @@ alone decides.
   - ids not guaranteed identical (a source linked by position): split into two tracks.
     This also applies when a conflict that started with identical ids (unreliable)
     persists after an id change (e.g. the BSM id rotated and rejoined by position): the
-    track splits and the unreliable state ends;
+    track splits and the unreliable state ends. A split track left with the SRM only
+    keeps triggering (two real vehicles cannot be told from one faulty source) and is
+    marked "unconfirmed: SRM-only after split" (status `unconfirmed`, `flags`, factor
+    detail). Split tracks whose predictions agree again (within the gate, heading and
+    speed tolerances) for `input.remerge_persist_s` (2 s) merge back into the older track:
+    key, class, settle and trigger state are kept (no re-trigger, no reset); the node
+    follows the surviving key for an active yield;
   - ids identical: the BSM stays active but the track is UNRELIABLE. The trigger is
     evaluated on both positions and the more threatening one (smaller τ / distance) wins;
     an active yield is never released (radius release and SRM-hold timeout grant are
     withheld) until the conflict resolves or the operator releases. "source conflict" is
-    shown in the status (`unreliable`, `flags`) and in the planning factor detail.
+    shown in the status (`unreliable`, `flags`) and in the planning factor detail. During
+    a conflict the detail shows every position and the one driving the decision (the most
+    threatening), e.g. "ambulance 19 behind, 120 m (used: SRM) / BSM 135 m, tau 8.0 s,
+    source conflict" (status `position_sources`); without a conflict the short
+    single-distance text. The status always carries per-source values
+    (`inputs.sources.<bsm|srm>.values`: distance, s_rel, tau, speed, heading, velocity
+    source) next to the per-source quality flags.
 - **Measured kinematics:** a measured speed/heading has priority (J2735 8191 / 28800 =
   missing). The derived values (position regression) are a consistency check: a
   disagreement > `input.kin_speed_tol_mps` (3) or `input.kin_heading_tol_deg` (30) for
@@ -135,11 +186,18 @@ alone decides.
 
 **Feed requirements:**
 - **BSM, 10 Hz:**
-  - coreData with `id` = the vehicle's SRM stationID. **The OBU must keep a stable
-    temporary ID for emergency vehicles, or provide a mapping**; the position association
-    is a fallback only;
-  - `secMark`, `lat`, `long`, `elev`, `speed`, `heading`, `msgCnt`;
+  - coreData with `id` = the vehicle's SRM stationID;
+  - `secMark`, `lat`, `long`, `elev`, `speed`, `heading`, `msgCnt`, and `accuracy` with a
+    real 1-sigma value (or "unavailable"; it scales the association gate);
   - vehicleAlerts `lightsUse`, `sirenUse`, `responseType`.
+- **Sender IDs:**
+  - preferred: emergency vehicles on duty keep a **stable** temporary ID (or a mapping to
+    the SRM stationID is provided);
+  - if rotation is required by policy: each vehicle rotates **independently, with
+    randomized timing**, never fleet-synchronized. Simultaneous rotations of two nearby
+    vehicles are the case that can swap identities (separation sweep above); the node
+    warns "simultaneous ID rotation nearby";
+  - the position association is a fallback only.
 - **SRM, optional fields to request upstream:**
   - `timeStamp`/`second`/`sequenceNumber`;
   - `requestor.position.position`, `heading`, `speed`;

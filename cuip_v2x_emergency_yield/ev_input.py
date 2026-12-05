@@ -60,6 +60,9 @@ class EmergencyVehicleObservation:
     position_field: str = ''
     alt_lat: object = None
     alt_lon: object = None
+    # BSM coreData.accuracy (J2735 PositionalAccuracy, one standard deviation):
+    # dict(semi_major_m, semi_minor_m, orientation_deg) or None (absent / unavailable).
+    accuracy: object = None
 
     def __post_init__(self):
         if self.source not in SOURCES:

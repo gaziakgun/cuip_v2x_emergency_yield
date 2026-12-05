@@ -178,10 +178,20 @@ flag: `measured`, `derived` or `missing`. Observations are fused per vehicle
   `input_stats.bsm.ignored_reasons`: "ignored: not active: ..."). The station allowlist
   `monitored_station_ids` is a separate filter (tests: `[19]`; empty in real use).
 - **Identity:** the sender's stable id (BSM TemporaryID = SRM stationID). Fallback, always
-  active: an unknown id within `input.assoc_gate_m` (5 m) of a track's predicted position,
+  active: an unknown id within the association gate of a track's predicted position,
   with a consistent heading and speed, joins that track (BSM id rotation, or an SRM id that
   differs from the BSM id). The track keeps its identity and settle state: no reset,
   re-settle or re-trigger.
+- **Adaptive gate:** with a valid BSM `coreData.accuracy` (1 sigma semi-major axis) the gate
+  is `clamp(input.assoc_gate_k * sigma, input.assoc_gate_min_m, input.assoc_gate_max_m)`
+  (4 x sigma in [2, 10] m); the BSM/SRM conflict threshold rises to
+  `input.position_conflict_k * sigma` (never below 10 m, at most 25 m) and the BSM tracker's
+  noise tolerance to `input.tracker_noise_k * sigma` (never below 1 m). Without an accuracy
+  (absent or "unavailable"): the fixed 5 m gate. Status per track: `inputs.assoc_gate_m`,
+  `gate_basis`, `bsm_accuracy`.
+- **Simultaneous rotation:** two tracks within `input.rotation_sync_radius_m` (30 m) whose
+  ids change within `input.rotation_sync_window_s` (0.2 s) log a WARN and show
+  "simultaneous ID rotation nearby" in the status flags (10 s) and `rotation_warning`.
 - **Source selection:** kinematics and time come from `input.primary` (default `bsm`)
   while it is fresh. After `input.fallback_after_s` (0.5 s) without it, they come from the
   other source.
@@ -189,7 +199,17 @@ flag: `measured`, `derived` or `missing`. Observations are fused per vehicle
   ids are not guaranteed identical, the sources are split into two tracks. If they are
   identical, the track is UNRELIABLE: the trigger uses the more threatening position, and an
   active yield is never released while it lasts (only when the conflict resolves or by
-  the operator). Status and planning factor: "source conflict".
+  the operator). Status and planning factor: "source conflict". During a conflict the
+  factor detail shows both positions and the one driving the decision, e.g. "ambulance 19
+  behind, 120 m (used: SRM) / BSM 135 m, tau 8.0 s, source conflict"; otherwise the short
+  single-distance text. The status always has per-source values
+  (`inputs.sources.<bsm|srm>.values`: distance, tau, speed, heading) next to the quality
+  flags.
+- **After a split:** a track left with the SRM only keeps triggering (a second vehicle cannot
+  be told from a faulty source) and is marked "unconfirmed: SRM-only after split" in the
+  status and the factor detail. When the split tracks agree again (gate, heading, speed)
+  for `input.remerge_persist_s` (2 s) they merge back into the older track: its key,
+  class, settle and trigger state are kept (no re-trigger, no reset).
 - **Measured kinematics first:** the BSM speed/heading (8191 / 28800 = missing) are used;
   the values derived from positions are a consistency check (> 3 m/s or 30 deg for > 1 s:
   `kinematics_inconsistent`: the class then follows the position-derived motion, and the
@@ -203,10 +223,17 @@ flag: `measured`, `derived` or `missing`. Observations are fused per vehicle
   ignored messages are counted per source and reason in `ev_classifier.input_stats`.
 
 **Feed requirements:**
-- **BSM:** 10 Hz, coreData `id`, `secMark`, `lat`, `long`, `elev`, `speed`, `heading`, plus
-  partII vehicleAlerts `lightsUse`, `sirenUse`, `responseType`. **The OBU must keep a stable
-  temporary ID for emergency vehicles, or provide a mapping** (to the SRM stationID); the
-  position association is only a fallback.
+- **BSM:** 10 Hz, coreData `id`, `secMark`, `lat`, `long`, `elev`, `speed`, `heading`,
+  `accuracy` (a real 1-sigma value, or "unavailable"), plus partII vehicleAlerts
+  `lightsUse`, `sirenUse`, `responseType`.
+- **Sender IDs:**
+  - preferred: an emergency vehicle on duty keeps a **stable** temporary ID (equal to its
+    SRM stationID, or a mapping is provided);
+  - if policy requires rotation: each vehicle rotates **independently, with randomized
+    timing**, never fleet-synchronized. Two nearby vehicles that rotate at the same moment
+    can swap identities when they are close (see the separation sweep in
+    `EV_CLASSIFIER.md`); the node warns ("simultaneous ID rotation nearby").
+  The position association is a fallback only.
 - **SRM, optional fields to request:** `timeStamp`/`second`, `requestor.position.position`,
   `heading`, `speed`, `outBoundLane`.
 - **Senders:** UTC time sync on every sender.

@@ -32,12 +32,25 @@ for all unknown ids, on the mean distance of all buffered samples from each trac
 smoothed same-source prediction (``EmergencyTracker.predict``). The track keeps its identity and settle state (no reset, re-settle or re-trigger). Each
 source records how it is linked (``link`` 'id' or 'position') and the ids seen.
 
+Adaptive gate: a valid BSM ``coreData.accuracy`` (one standard deviation; the
+semi-major axis, the worst direction) sets the gate to ``clamp(assoc_gate_k * sigma,
+assoc_gate_min_m, assoc_gate_max_m)`` (the larger of the track's and the new
+observation's accuracy); the conflict threshold to ``clamp(position_conflict_k * sigma,
+position_conflict_m, position_conflict_max_m)``; and the BSM tracker's GNSS noise
+tolerance (jump check, velocity residual) to ``max(1 m, tracker_noise_k * sigma)``.
+Without an accuracy (absent or "unavailable") the fixed defaults apply. The gate in use
+is in the status per track.
+
 Conflict: when both sources are fresh their positions are compared at the same
 sample time (the other source's last position, moved along its velocity); more than
-``position_conflict_m`` apart for ``conflict_persist_s`` is a source conflict:
+the conflict threshold apart for ``conflict_persist_s`` is a source conflict:
 
 - ids not guaranteed identical (a position-linked source): the coordinator splits it
-  into its own track (also when the ids stop being identical while the conflict lasts);
+  into its own track (also when the ids stop being identical while the conflict lasts).
+  A split track without a BSM keeps triggering, marked "unconfirmed: SRM-only after
+  split" (two vehicles cannot be told from one faulty source). Split tracks that are
+  consistent again (gate, heading, speed) for ``remerge_persist_s`` merge back into the
+  older one: its identity, classifier, settle and trigger state are kept;
 - ids identical: the track stays on the active source but is UNRELIABLE: the
   trigger uses whichever position is more threatening, and an active yield is never
   released while it lasts ("source conflict" in the status and the planning factor).
@@ -83,6 +96,22 @@ class InputConfig:
     kin_speed_tol_mps: float = 3.       # measured vs derived speed
     kin_heading_tol_deg: float = 30.    # measured vs derived heading
     kin_persist_s: float = 1.
+    # Adaptive gate: a valid BSM coreData.accuracy (1 sigma, semi-major axis) scales
+    # the gate: clamp(k * accuracy, min, max); without it assoc_gate_m. The conflict
+    # threshold grows with it too (never below position_conflict_m).
+    assoc_gate_k: float = 4.
+    assoc_gate_min_m: float = 2.
+    assoc_gate_max_m: float = 10.
+    position_conflict_k: float = 5.
+    position_conflict_max_m: float = 25.
+    # The BSM tracker's GNSS noise tolerance (jump check, velocity residual) is
+    # max(tracker default 1 m, tracker_noise_k * sigma) with a valid BSM accuracy.
+    tracker_noise_k: float = 2.
+    # Split tracks consistent again (gate, heading, speed) this long: merged back.
+    remerge_persist_s: float = 2.
+    # Two tracks within this radius whose ids change within this window: WARN.
+    rotation_sync_window_s: float = .2
+    rotation_sync_radius_m: float = 30.
 
     def __post_init__(self):
         if self.primary not in SOURCES:
@@ -93,10 +122,16 @@ class InputConfig:
             raise ValueError(f'input.primary {self.primary} is disabled')
         for name in ('fallback_after_s', 'position_conflict_m', 'conflict_persist_s', 'srm_mismatch_m',
                      'assoc_gate_m', 'assoc_heading_tol_deg', 'assoc_speed_tol_mps', 'assoc_confirm_s',
-                     'kin_speed_tol_mps', 'kin_heading_tol_deg', 'kin_persist_s'):
+                     'kin_speed_tol_mps', 'kin_heading_tol_deg', 'kin_persist_s', 'assoc_gate_k',
+                     'assoc_gate_min_m', 'assoc_gate_max_m', 'position_conflict_k', 'position_conflict_max_m',
+                     'tracker_noise_k', 'remerge_persist_s', 'rotation_sync_window_s', 'rotation_sync_radius_m'):
             value = getattr(self, name)
             if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f'input.{name} must be finite and positive')
+        if self.assoc_gate_min_m > self.assoc_gate_max_m:
+            raise ValueError('input.assoc_gate_min_m must not exceed input.assoc_gate_max_m')
+        if self.position_conflict_m > self.position_conflict_max_m:
+            raise ValueError('input.position_conflict_m must not exceed input.position_conflict_max_m')
 
     def enabled(self, source):
         return self.bsm_enabled if source == 'bsm' else self.srm_enabled
@@ -109,6 +144,7 @@ class InputConfig:
 class SourceTrack:
     def __init__(self, timeout, time_config, shared_monitor):
         self.tracker = EmergencyTracker(timeout=timeout)
+        self.base_noise = self.tracker.noise
         self.clock = StationClock(time_config, shared_monitor)
         self.last_receipt = -math.inf       # monotonic
         self.last_obs = None
@@ -294,6 +330,45 @@ class StationInputs:
             self.tracker._inner = (source, fresh.tracker.generation)
         self.conflict = PersistentFlag(self.c.conflict_persist_s)
 
+    def attach(self, source, slot):
+        """Take over another station's ``source`` (re-merge after a split)."""
+        self.sources[source] = slot
+        self.tracker.trackers[source] = slot.tracker
+        if self.tracker.active == source:
+            self.tracker._inner = (source, slot.tracker.generation)
+        self.conflict = PersistentFlag(self.c.conflict_persist_s)
+
+    # ------------------------------------------------------- accuracy
+    def accuracy(self):
+        """The latest BSM coreData.accuracy of this station (dict) or None."""
+        obs = self.sources['bsm'].last_obs
+        return getattr(obs, 'accuracy', None) if obs is not None else None
+
+    def gate(self, obs_accuracy=None):
+        """(association gate m, basis): clamp(assoc_gate_k * sigma, min, max) with sigma
+        the larger semi-major axis of this station's and the observation's BSM accuracy;
+        assoc_gate_m when neither is available."""
+        c = self.c
+        sig = [a['semi_major_m'] for a in (self.accuracy(), obs_accuracy) if a]
+        if not sig:
+            return c.assoc_gate_m, 'default'
+        return min(c.assoc_gate_max_m, max(c.assoc_gate_min_m, c.assoc_gate_k*max(sig))), 'bsm accuracy'
+
+    def tracker_noise(self, source, obs_accuracy):
+        """GNSS noise tolerance for ``source``'s tracker: raised from the BSM accuracy."""
+        base = self.sources[source].base_noise
+        if source != 'bsm' or not obs_accuracy:
+            return base
+        return max(base, self.c.tracker_noise_k*obs_accuracy['semi_major_m'])
+
+    def conflict_threshold(self):
+        """BSM/SRM conflict distance: position_conflict_m, raised with a poor BSM
+        accuracy to position_conflict_k * sigma (at most position_conflict_max_m)."""
+        c, a = self.c, self.accuracy()
+        if not a:
+            return c.position_conflict_m
+        return min(c.position_conflict_max_m, max(c.position_conflict_m, c.position_conflict_k*a['semi_major_m']))
+
     # ------------------------------------------------------- reliability
     @property
     def unreliable(self):
@@ -343,7 +418,7 @@ class StationInputs:
         dt = t-tb
         ox, oy = (est.x+est.vx*dt, est.y+est.vy*dt) if est.reliable else (est.x, est.y)
         d = math.hypot(x-ox, y-oy)
-        return self.conflict.update(d > self.c.position_conflict_m, utc, round(d, 2))
+        return self.conflict.update(d > self.conflict_threshold(), utc, round(d, 2))
 
     def check_mismatch(self, x, y, alt_xy, utc):
         """SRM J2735 requestor position (x, y) vs the wrapper lat/lon ``alt_xy``."""
@@ -418,7 +493,11 @@ class StationInputs:
                                  quality=dict(st.last_obs.quality) if st.last_obs else None,
                                  flags=list(st.last_obs.flags) if st.last_obs else [],
                                  time=self._clock_brief(st))
+        gate, basis = self.gate()
         return dict(primary=self.c.primary, active=self.active, switches=self.tracker.switches,
+                    assoc_gate_m=round(gate, 2), gate_basis=basis, bsm_accuracy=self.accuracy(),
+                    bsm_tracker_noise_m=round(self.sources['bsm'].tracker.noise, 2),
+                    position_conflict_m=round(self.conflict_threshold(), 2),
                     ids=self.ids(), ids_identical=self.ids_identical(), unreliable=self.unreliable,
                     fields=self.fields(mono, velocity_source), sources=sources,
                     position_conflict=self.conflict.status(), srm_position_mismatch=self.mismatch.status(),

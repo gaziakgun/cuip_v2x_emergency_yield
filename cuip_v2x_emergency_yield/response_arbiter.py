@@ -73,6 +73,8 @@ class Entry:
     stop_limit: object = None      # (limit, hard, reason) for a stop before a junction entry
     suppressed: bool = False
     unreliable: object = None      # reason (source conflict): never released while set
+    unconfirmed: object = None     # e.g. 'SRM-only after split': still triggers, marked
+    sources: object = None         # source conflict: dict(used=label, distances={label: m})
     flags: list = field(default_factory=list)
 
     @property

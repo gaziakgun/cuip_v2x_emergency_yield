@@ -18,13 +18,16 @@ from dataclasses import dataclass
 import math
 
 from .ev_time import TimeConfig, LatencyMonitor
-from .input_fusion import InputConfig, StationInputs
+from .input_fusion import InputConfig, PersistentFlag, StationInputs
 from .ev_classifier import (ClassifierConfig, EvClassifier, track_facts, crossing_facts, RESPONSE, _heading_from,
                             derived_only)
 from .follow_policy import FollowBand, FollowConfig
 from .response_arbiter import Entry, TriggerConfig, arbitrate, crossing_stop, follow_for, yield_trigger
 
 YIELD_STARTERS = ('BEHIND_APPROACHING', 'ONCOMING', 'WRONG_WAY', 'CROSSING')
+ROTATION_WARN_HOLD_S = 10.      # the simultaneous-rotation warning stays in the status this long
+UNCONFIRMED_SRM_ONLY = 'SRM-only after split'
+POSITION_ALTS = {'srm position': 'SRM', 'bsm position': 'BSM', 'SRM lat/lon position': 'SRM lat/lon'}
 
 
 def j2735_velocity(heading_deg, speed_mps):
@@ -119,6 +122,23 @@ class Station:
         self.triggered = False              # time-trigger hysteresis
         self.speeds = deque()               # (now, speed estimate) for the settle check
         self.settle = dict(settling=True, waiting_for=['age', 'samples', 'speed_spread'])
+        c._created_seq += 1
+        self.created = c._created_seq           # creation order: the older identity survives a re-merge
+        self.split_partners = set()         # keys of tracks split from / off this one
+        self.source_values = {}             # per source: distance, tau, speed, heading (status)
+
+    def present_sources(self, mono, limit):
+        """Sources with an id that sent within ``limit`` s."""
+        return {n for n, v in self.inputs.sources.items() if v.station_id is not None and v.fresh(mono, limit)}
+
+    @property
+    def unconfirmed(self):
+        """'SRM-only after split' for a track that was split and has no BSM: it keeps
+        triggering (two vehicles cannot be told from one faulty source), marked."""
+        if self.split_partners and self.inputs.sources['bsm'].station_id is None and \
+                self.inputs.sources['srm'].station_id is not None:
+            return UNCONFIRMED_SRM_ONLY
+        return None
 
 
 class EvCoordinator:
@@ -147,6 +167,12 @@ class EvCoordinator:
         self.alias = {}
         self.pending = {}       # (source, id) -> dict(key, first_mono, buffer): association waiting
         self._key_seq = 0
+        self._created_seq = 0
+        self.renamed = {}       # merged-away key -> surviving key (re-merge after a split)
+        self.remerge = {}       # (older key, younger key) -> PersistentFlag
+        self.id_changes = []    # (mono the new id appeared, key, source, new id): rotation sync check
+        self.rotation_warning = None    # dict(time, stations, text) of the last simultaneous rotation
+        self.warnings = []      # (time, text) for WARN logging (drained by the node)
 
     # ------------------------------------------------------------- input
     def set_corridor(self, corridor, reason=''):
@@ -171,7 +197,7 @@ class EvCoordinator:
             oldest = min(evictable, key=lambda s: s.last_receipt)
             self._forget(oldest.id)
         key = sid
-        while key in self.stations:
+        while key in self.stations or key in self.renamed:
             self._key_seq += 1
             key = 10**10+self._key_seq          # beyond any J2735 id
         st = self.stations[key] = Station(key, self)
@@ -181,10 +207,23 @@ class EvCoordinator:
         self.stations.pop(key, None)
         for k in [k for k, v in self.alias.items() if v == key]:
             del self.alias[k]
+        for st in self.stations.values():
+            st.split_partners.discard(key)
+        for pair in [p for p in self.remerge if key in p]:
+            del self.remerge[pair]
+
+    def resolve(self, key):
+        """The current key of a track that may have been merged into another."""
+        seen = set()
+        while key in self.renamed and key not in seen:
+            seen.add(key)
+            key = self.renamed[key]
+        return key
 
     def _match(self, st, obs, x, y, ros_now):
-        """Distance of (x, y) from ``st``'s predicted position when within
-        ``assoc_gate_m`` with a consistent heading / speed, else None. The prediction is
+        """Distance of (x, y) from ``st``'s predicted position when within the
+        association gate (``StationInputs.gate``: from the BSM accuracy, else
+        ``assoc_gate_m``) with a consistent heading / speed, else None. The prediction is
         the smoothed one (``predict``) of the same source when it has samples (an id
         rotation is that source's continuity: a BSM keeps its measured kinematics even
         after the fused track fell back to the SRM), else of the fused track."""
@@ -199,7 +238,7 @@ class EvCoordinator:
             pred = (est.x, est.y, None, None)
         px, py, vx, vy = pred
         d = math.hypot(px-x, py-y)
-        if d > c.assoc_gate_m:
+        if d > st.inputs.gate(getattr(obs, 'accuracy', None))[0]:
             return None
         if vx is None:
             return d
@@ -224,12 +263,14 @@ class EvCoordinator:
                 out.append((d, st))
         return sorted(out, key=lambda a: a[0])
 
-    def _bind(self, st, source, sid, link, ros_now, why=''):
+    def _bind(self, st, source, sid, link, ros_now, why='', mono=None):
         self.alias[(source, sid)] = st.id
         slot = st.inputs.sources[source]
         if slot.station_id == sid:
             return
         if slot.station_id is not None:
+            if mono is not None:
+                self.id_changes.append((mono, st.id, source, sid))
             slot.clock.new_sender()
             self.events.append((ros_now, st.id, f'{source} id {slot.station_id}', f'{source} id {sid}',
                                 f'id change, {link} association{why}'))
@@ -272,7 +313,8 @@ class EvCoordinator:
                 key, cost = joined[k]
                 st = self.stations[key]
                 self._bind(st, source, sid, 'position', ros_now,
-                           f' (old id silent {confirm:g} s, mean {cost:.1f} m over {len(p["buffer"])} samples)')
+                           f' (old id silent {confirm:g} s, mean {cost:.1f} m over {len(p["buffer"])} samples)',
+                           mono=p['first_mono'])
             else:
                 # Not a rotation: the same id on the other source (resolved meanwhile)
                 # identifies the vehicle; otherwise a new track.
@@ -318,7 +360,7 @@ class EvCoordinator:
                 # vehicle close by. Wait until the old id falls silent.
                 self.pending[(source, sid)] = dict(key=st.id, first_mono=mono_now, buffer=[args], d=d)
                 return True, 'association pending'
-            self._bind(st, source, sid, 'position', ros_now, f' ({d:.1f} m from the prediction)')
+            self._bind(st, source, sid, 'position', ros_now, f' ({d:.1f} m from the prediction)', mono=mono_now)
             return self._ingest_into(st, *args)
         st = self._new_station(sid, protected)
         if st is None:
@@ -342,6 +384,8 @@ class EvCoordinator:
             return None
         for k in moved:
             self.alias[k] = new.id
+        st.split_partners.add(new.id)
+        new.split_partners.add(st.id)
         self.events.append((ros_now, st.id, 'inputs', 'split',
                             f'{source} id {sid} split into track {new.id}: BSM/SRM {d} m apart for '
                             f'> {self.input_config.conflict_persist_s:g} s, ids not identical'))
@@ -355,6 +399,7 @@ class EvCoordinator:
             return self._reject(obs.source, f'station {sid} {obs.source}: {verdict.reason}')
         src.tracker.shift(verdict.rebase_s)
         src.alt_tracker.shift(verdict.rebase_s)
+        src.tracker.noise = st.inputs.tracker_noise(obs.source, getattr(obs, 'accuracy', None))
         t = ros_now-verdict.correction_s
         event = st.inputs.check_conflict(obs.source, t, x, y, mono_now, obs.arrival_time)
         # A conflict that started with identical ids (unreliable) splits as soon as the
@@ -410,6 +455,10 @@ class EvCoordinator:
                     if mono-st.last_receipt > self.c.lost_forget_s and sid != yield_station]:
             self._forget(sid)
         self._resolve_pending(mono, (yield_station,))
+        self._remerge_split_tracks(now, mono)
+        yield_station = self.resolve(yield_station) if yield_station is not None else None
+        suppressed = self.resolve(suppressed) if suppressed is not None else None
+        self._check_rotation_sync(now, mono)
         entries = []
         corridor = self.corridor
         self.ego_proj = None
@@ -478,17 +527,25 @@ class EvCoordinator:
             # and the measured kinematics (kinematics inconsistent, decision 4). The
             # trigger fires on the most threatening one (smallest tau / distance).
             alts = self._alternatives(st, reported, now, ego_xy, ego_speed)
+            used, used_key = st.inputs.active.upper(), (0 if trigger else 1, tau)
+            dists = {used: f.s_rel}
             for label, fa in alts:
                 ta, taua, whya = yield_trigger(cls, fa, self.trigger_config, st.triggered, settled)
+                if label in POSITION_ALTS:
+                    dists[POSITION_ALTS[label]] = fa.s_rel
+                    if (0 if ta else 1, taua) < used_key:
+                        used, used_key = POSITION_ALTS[label], (0 if ta else 1, taua)
                 if ta and (not trigger or taua < tau):
                     why = f'{whya} ({label})'
                 trigger, tau = trigger or ta, min(tau, taua)
+            st.source_values = self._source_values(st, cls, now, ego_xy, ego_speed, settled)
             st.triggered = bool(trigger)
             if cls == 'CROSSING' and self.trigger_config.crossing_enabled:
                 trigger = False      # stop before the junction entry instead (velocity limit)
             e = Entry(sid, cls, f, trigger, tau, why, suppressed=(sid == suppressed))
             e.unreliable = st.inputs.unreliable
-            e.flags = st.inputs.flags()
+            e.unconfirmed = st.unconfirmed
+            e.flags = st.inputs.flags() + ([f'unconfirmed: {e.unconfirmed}'] if e.unconfirmed else [])
             if cls in YIELD_STARTERS and st.first_classified is None:
                 st.first_classified = now
                 if trigger and cls != 'WRONG_WAY':
@@ -503,6 +560,7 @@ class EvCoordinator:
                             alt = follow_for(Entry(sid, cls, fa), self.follow_config, ego_speed)
                             if alt.limit < e.follow.limit:
                                 e.follow = alt
+                                used = POSITION_ALTS.get(label, used)
             else:
                 st.follow_band.active = False
             if cls in ('CROSSING', 'ONCOMING', 'WRONG_WAY') and self.trigger_config.crossing_enabled and \
@@ -510,12 +568,158 @@ class EvCoordinator:
                 # An oncoming vehicle whose predicted path turns across the route
                 # ahead: also stop before that junction entry.
                 e.stop_limit = crossing_stop(f, self.trigger_config)
+            if st.inputs.conflict.active or st.inputs.mismatch.active:
+                # Source conflict: the factor detail shows every position and which one
+                # drives the decision (the most threatening).
+                if st.inputs.conflict.active:
+                    for label in ('BSM', 'SRM'):
+                        dists.setdefault(label, None)       # shown as n/a (no estimate this tick)
+                e.sources = dict(used=used, distances={k: abs(v) if v is not None and math.isfinite(v) else None
+                                                       for k, v in dists.items()})
             st.entry = e
             entries.append(e)
         self.entries = entries
         prev = self.decision.focus if self.decision is not None else None
+        prev = self.resolve(prev) if prev is not None else None
         self.decision = arbitrate(entries, yield_active, yield_station, self.trigger_config, prev)
+        if self.rotation_warning and now-self.rotation_warning['time'] <= ROTATION_WARN_HOLD_S:
+            self.decision.flags.append(self.rotation_warning['text'])
         return self.decision
+
+    # ------------------------------------------------------ per source
+    def _source_values(self, st, cls, now, ego_xy, ego_speed, settled):
+        """Per source (status): distance, along-route offset, tau, speed, heading."""
+        out = {}
+        for name, src in st.inputs.sources.items():
+            if src.station_id is None:
+                continue
+            t = src.tracker.estimate(now, self.c.max_extrapolation_s, src.latency)
+            if t is None:
+                out[name] = dict(available=False)
+                continue
+            fa = track_facts(self.corridor, t, ego_xy, ego_speed, self.cls_config, ego_proj=self.ego_proj)
+            tau = yield_trigger(cls, fa, self.trigger_config, st.triggered, settled)[1] if fa.valid else math.inf
+            spd = math.hypot(t.vx, t.vy) if t.reliable else None
+            yaw = t.measured_yaw if t.measured_yaw is not None else (
+                math.atan2(t.vy, t.vx) if spd is not None and spd >= self.cls_config.min_speed_for_heading_mps
+                else None)
+            out[name] = dict(
+                available=True, distance_m=round(fa.distance, 1) if math.isfinite(fa.distance) else None,
+                s_rel_m=round(fa.s_rel, 1) if fa.valid and math.isfinite(fa.s_rel) else None,
+                tau_s=round(tau, 2) if math.isfinite(tau) else None,
+                speed_mps=round(fa.speed, 2) if fa.valid and math.isfinite(fa.speed) else None,
+                derived_speed_mps=round(spd, 2) if spd is not None else None,
+                heading_deg=None if yaw is None else round((90.-math.degrees(yaw)) % 360., 1),
+                velocity_source=fa.velocity_source)
+        return out
+
+    # ------------------------------------------------------- re-merge
+    def _consistent(self, a, b, now, mono):
+        """(consistent, detail) for two split tracks with disjoint present sources:
+        predicted positions within the gate, heading and speed within the association
+        tolerances."""
+        c = self.input_config
+        sa, sb = a.present_sources(mono, self.c.srm_timeout_s), b.present_sources(mono, self.c.srm_timeout_s)
+        if not sa or not sb or sa & sb:
+            return False, None
+        pa = a.inputs.sources[sorted(sa)[0]].tracker.predict(now, self.c.max_extrapolation_s)
+        pb = b.inputs.sources[sorted(sb)[0]].tracker.predict(now, self.c.max_extrapolation_s)
+        if pa is None or pb is None:
+            return False, None
+        d = math.hypot(pa[0]-pb[0], pa[1]-pb[1])
+        gate = max(a.inputs.gate()[0], b.inputs.gate()[0])
+        detail = dict(distance_m=round(d, 2), gate_m=round(gate, 2))
+        if d > gate or pa[2] is None or pb[2] is None:
+            return False, detail
+        va, vb = math.hypot(pa[2], pa[3]), math.hypot(pb[2], pb[3])
+        detail['speed_diff_mps'] = round(abs(va-vb), 2)
+        if abs(va-vb) > c.assoc_speed_tol_mps:
+            return False, detail
+        if min(va, vb) >= self.cls_config.min_speed_for_heading_mps:
+            dh = abs(math.degrees(math.remainder(math.atan2(pa[3], pa[2])-math.atan2(pb[3], pb[2]), 2*math.pi)))
+            detail['heading_diff_deg'] = round(dh, 1)
+            if dh > c.assoc_heading_tol_deg:
+                return False, detail
+        return True, detail
+
+    def _remerge_split_tracks(self, now, mono):
+        """Split tracks consistent again for ``remerge_persist_s``: merged back into the
+        older one (identity, classifier, settle and trigger state kept; no re-trigger)."""
+        pairs = set()
+        for st in self.stations.values():
+            for other in st.split_partners:
+                if other in self.stations:
+                    a, b = sorted((st, self.stations[other]), key=lambda s: s.created)
+                    pairs.add((a.id, b.id))
+        for pair in [p for p in self.remerge if p not in pairs]:
+            del self.remerge[pair]
+        for older_id, younger_id in sorted(pairs):
+            older, younger = self.stations.get(older_id), self.stations.get(younger_id)
+            if older is None or younger is None:
+                continue
+            ok, detail = self._consistent(older, younger, now, mono)
+            flag = self.remerge.setdefault((older_id, younger_id), PersistentFlag(self.input_config.remerge_persist_s))
+            if flag.update(ok, now, detail) == 'onset':
+                self._merge(older, younger, now, mono, detail)
+
+    def _merge(self, older, younger, now, mono, detail):
+        moved = []
+        for name, slot in list(younger.inputs.sources.items()):
+            if slot.station_id is not None:
+                older.inputs.attach(name, slot)
+                moved.append(f'{name} id {slot.station_id}')
+        for k in [k for k, v in self.alias.items() if v == younger.id]:
+            self.alias[k] = older.id
+        older.triggered = older.triggered or younger.triggered
+        older.last_receipt = max(older.last_receipt, younger.last_receipt)
+        older.split_partners |= younger.split_partners
+        older.split_partners -= {older.id, younger.id}
+        for st in self.stations.values():
+            if younger.id in st.split_partners:
+                st.split_partners.discard(younger.id)
+                if st is not older:
+                    st.split_partners.add(older.id)
+        for p in self.pending.values():
+            if p['key'] == younger.id:
+                p['key'] = older.id
+        del self.stations[younger.id]
+        self.remerge.pop((older.id, younger.id), None)
+        self.renamed[younger.id] = older.id
+        older.inputs.select(mono)
+        self.events.append((now, older.id, 'split', 'merged',
+                            f'track {younger.id} ({", ".join(moved)}) merged back: consistent for '
+                            f'>= {self.input_config.remerge_persist_s:g} s ({detail}); identity and state kept'))
+
+    # --------------------------------------------------- rotation sync
+    def _check_rotation_sync(self, now, mono):
+        """WARN when two tracks within ``rotation_sync_radius_m`` change ids within
+        ``rotation_sync_window_s`` (fleet-synchronised rotation: a swap risk)."""
+        c = self.input_config
+        horizon = max(c.rotation_sync_window_s, c.assoc_confirm_s)*2+1.
+        self.id_changes = [ch for ch in self.id_changes if mono-ch[0] <= horizon]
+        if all(len(ch) > 4 for ch in self.id_changes):
+            return
+        changes = sorted(self.id_changes, key=lambda ch: ch[0])
+        for i, a in enumerate(changes):
+            for b in changes[i+1:]:
+                if b[0]-a[0] > c.rotation_sync_window_s:
+                    break
+                if a[1] == b[1] or (len(a) > 4 and len(b) > 4):
+                    continue
+                ka, kb = self.resolve(a[1]), self.resolve(b[1])
+                sa, sb = self.stations.get(ka), self.stations.get(kb)
+                if sa is None or sb is None or ka == kb:
+                    continue
+                ta, tb = sa.tracker.estimate(now), sb.tracker.estimate(now)
+                if ta is None or tb is None:
+                    continue
+                d = math.hypot(ta.x-tb.x, ta.y-tb.y)
+                if d <= c.rotation_sync_radius_m:
+                    text = (f'simultaneous ID rotation nearby: stations {ka} and {kb} '
+                            f'({d:.0f} m apart) changed ids within {abs(b[0]-a[0]):.2f} s')
+                    self.rotation_warning = dict(time=now, stations=[ka, kb], distance_m=round(d, 1), text=text)
+                    self.warnings.append((now, text))
+        self.id_changes = [ch if len(ch) > 4 else ch+('checked',) for ch in self.id_changes]
 
     def _alternatives(self, st, track, now, ego_xy, ego_speed):
         """[(label, Facts)] to evaluate besides the primary facts (conservative)."""
@@ -583,6 +787,14 @@ class EvCoordinator:
         return x
 
     # ------------------------------------------------------------ access
+    @staticmethod
+    def _inputs_status(st, mono, velocity_source):
+        out = st.inputs.status(mono, velocity_source)
+        for name, values in st.source_values.items():
+            if name in out['sources']:
+                out['sources'][name]['values'] = values
+        return out
+
     def station(self, sid):
         return self.stations.get(sid)
 
@@ -609,8 +821,10 @@ class EvCoordinator:
                 stop_limit=e.stop_limit if e else None,
                 late_detection=st.late_detection, time=st.inputs.active_source.clock.status(), settle=st.settle,
                 srm_age_s=r(mono-st.last_receipt) if math.isfinite(st.last_receipt) else None,
-                inputs=st.inputs.status(mono, f.velocity_source if f else None),
-                unreliable=st.inputs.unreliable, flags=st.inputs.flags(),
+                inputs=self._inputs_status(st, mono, f.velocity_source if f else None),
+                unreliable=st.inputs.unreliable, unconfirmed=st.unconfirmed,
+                split_partners=sorted(st.split_partners), flags=e.flags if e else st.inputs.flags(),
+                position_sources=e.sources if e is not None else None,
                 class_changes=st.classifier.transitions, history=st.classifier.state.history[-6:]))
         d = self.decision
         return dict(available=self.corridor is not None, corridor_reason=self.corridor_reason,
@@ -623,6 +837,7 @@ class EvCoordinator:
                     velocity_limit_source=d.limit_source if d else None, hard_limit=d.hard if d else False,
                     flags=d.flags if d else [], rejected_srm=self.rejected, last_rejected=self.last_reject,
                     rejected_by_source=dict(self.rejected_by_source),
+                    rotation_warning=self.rotation_warning, merged_tracks=dict(list(self.renamed.items())[-8:]),
                     pending_associations={f'{k[0]}:{k[1]}': dict(track=v['key'], distance_m=round(v['d'], 2))
                                           for k, v in self.pending.items()},
                     input=dict(primary=self.input_config.primary, bsm_enabled=self.input_config.bsm_enabled,

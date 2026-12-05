@@ -337,6 +337,16 @@ class EvNodeMixin:
         for t, sid, old, new, why in self.ev.events:
             self.get_logger().info(f'EV station {sid}: {old} -> {new} ({why})')
         self.ev.events.clear()
+        for t, text in self.ev.warnings:
+            self.get_logger().warn(f'EV: {text}')
+        self.ev.warnings.clear()
+        # A re-merge after a split keeps the older track's key: follow it.
+        if self.yield_station is not None and self.ev.resolve(self.yield_station) != self.yield_station:
+            self.get_logger().info(f'EV yield station {self.yield_station} merged into '
+                                   f'{self.ev.resolve(self.yield_station)}')
+            self.yield_station = self.ev.resolve(self.yield_station)
+        if self.retrigger.active and self.retrigger.station_id is not None:
+            self.retrigger.station_id = self.ev.resolve(self.retrigger.station_id)
         focus = decision.focus
         if not self.ev_available():
             # Fail-safe: the distance rule over the nearest live station.

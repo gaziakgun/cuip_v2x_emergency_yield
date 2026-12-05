@@ -47,6 +47,7 @@ class EmergencyTracker:
         self.residual = None
         self.started = None            # first sample time of this generation
         self.count = 0                 # samples accepted in this generation
+        self.before_jump = None        # (time, predict) at the last sample before a GNSS-jump reset
 
     def reset(self, reason):
         self.samples.clear()
@@ -58,6 +59,7 @@ class EmergencyTracker:
         self.residual = None
         self.started = None
         self.count = 0
+        self.before_jump = None
 
     def update(self, now, x, y, reported=None, measured=None):
         """Add a sample. ``reported``: optional map-frame (vx, vy) from the message.
@@ -77,7 +79,11 @@ class EmergencyTracker:
             if dt < 0 or dt > self.timeout:
                 self.reset('track time discontinuity/SRM gap')
             elif math.hypot(x-px, y-py) > self.max_speed*dt + self.noise:
+                snap = self.predict(t)
                 self.reset('GNSS jump; reacquiring track')
+                # Association only (``predict``): a single noise outlier must not erase
+                # where the vehicle was going (an id rotation right after it).
+                self.before_jump = (t, snap) if snap is not None else None
                 # Do not retain the outlier as a valid new track.
                 return
         self.samples.append((now, x, y))
@@ -116,7 +122,13 @@ class EmergencyTracker:
         window moved along the velocity (the measured one when the last sample carries
         it, else the regression). Averages per-sample GNSS noise, unlike ``estimate``
         (anchored on the last sample). None with < 2 samples or a last sample older than
-        ``max_ahead_s``."""
+        ``max_ahead_s``; right after a GNSS-jump reset (< 2 new samples): the prediction
+        from before the jump, moved along its velocity."""
+        if len(self.samples) < 2 and self.before_jump is not None:
+            t0, (px, py, pvx, pvy) = self.before_jump
+            if -1e-6 <= now-t0 <= max_ahead_s:
+                return px+pvx*(now-t0), py+pvy*(now-t0), pvx, pvy
+            return None
         if len(self.samples) < 2 or not -1e-6 <= now-self.samples[-1][0] <= max_ahead_s:
             return None
         n = len(self.samples)

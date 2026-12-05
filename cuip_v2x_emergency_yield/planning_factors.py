@@ -79,11 +79,27 @@ CLASSIFIER, UNAVAILABLE, DISTANCE = 'classifier', 'unavailable', 'distance'
 
 
 def describe(entry, station, mode=CLASSIFIER, distance_m=None, limit=None):
-    """``_describe`` plus "; source conflict" when the track is unreliable."""
+    """``_describe`` plus ", source conflict" while the sources disagree and
+    "; unconfirmed: ..." for an unconfirmed track (SRM-only after a split). During a
+    source conflict the distance part shows every source and the one used, e.g.
+    ``ambulance 19 behind, 120 m (used: SRM) / BSM 135 m, tau 8.0 s, source conflict``."""
     text = _describe(entry, station, mode, distance_m, limit)
-    if entry is not None and mode == CLASSIFIER and getattr(entry, 'unreliable', None):
-        text += '; source conflict'
+    if entry is not None and mode == CLASSIFIER:
+        if getattr(entry, 'unreliable', None) or getattr(entry, 'sources', None):
+            text += ', source conflict'
+        if getattr(entry, 'unconfirmed', None):
+            text += f'; unconfirmed: {entry.unconfirmed}'
     return text
+
+
+def _distances(entry, fallback):
+    """'120 m (used: SRM) / BSM 135 m' during a source conflict, else ``fallback``."""
+    src = getattr(entry, 'sources', None)
+    if not src or not src.get('distances') or not _finite(src['distances'].get(src.get('used'))):
+        return fallback
+    used = src['used']
+    others = ''.join(f' / {k} {_m(v) if _finite(v) else "n/a"}' for k, v in src['distances'].items() if k != used)
+    return f'{_m(src["distances"][used])} (used: {used}){others}'
 
 
 def _describe(entry, station, mode=CLASSIFIER, distance_m=None, limit=None):
@@ -98,7 +114,7 @@ def _describe(entry, station, mode=CLASSIFIER, distance_m=None, limit=None):
         return f'ambulance {station}, {where} ({why})'
     f, cls, sid = entry.facts, entry.cls, entry.station
     along = abs(f.s_rel) if _finite(f.s_rel) else f.distance
-    dist = _m(along) if _finite(along) else 'distance unknown'
+    dist = _distances(entry, _m(along) if _finite(along) else 'distance unknown')
     tau = entry.tau if _finite(entry.tau) else None
     lim = f' (limit {limit:.1f} m/s)' if _finite(limit) and limit > ZERO_VELOCITY_MPS else ''
     if cls == 'BEHIND_APPROACHING':

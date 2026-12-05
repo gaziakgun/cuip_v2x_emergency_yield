@@ -19,7 +19,12 @@ object. ``bsm``:
 - ``elev`` -4096..61439 (0.1 m; -4096 unavailable);
 - ``speed`` 0..8191 (0.02 m/s; 8191 unavailable);
 - ``heading`` 0..28800 (0.0125 deg clockwise from north; 28800 unavailable);
-- ``msgCnt`` 0..127, optional (replay / reorder check).
+- ``msgCnt`` 0..127, optional (replay / reorder check);
+- ``accuracy`` (PositionalAccuracy), optional: ``semiMajor`` and ``semiMinor`` 0..255
+  (0.05 m, one standard deviation; 254 means >= 12.7 m, 255 unavailable) and
+  ``orientation`` 0..65535 (0.0054932479 deg from north; 65535 unavailable). A
+  semi-major axis that is unavailable makes the whole accuracy unavailable; a valid
+  one scales the association gate (``input_fusion``).
 
 ``partII`` (optional): a list of ``{"partII-Id": 0..63, "partII-Value": value}``.
 For ``partII-Id`` 1 (SpecialVehicleExtensions) the value is
@@ -68,6 +73,7 @@ class Bsm:
     siren: object = None             # SirenInUse name
     response_type: object = None     # ResponseType name
     has_alerts: bool = False
+    accuracy: object = None          # dict(semi_major_m, semi_minor_m, orientation_deg) or None
 
 
 def enum(value, names, name):
@@ -118,6 +124,23 @@ def vehicle_alerts(part2):
     return found
 
 
+def positional_accuracy(value):
+    """J2735 PositionalAccuracy -> dict or None (unavailable). Raises on a wrong type/range."""
+    if not isinstance(value, dict):
+        raise ValueError('invalid coreData accuracy')
+    major = optional_int(value, 'semiMajor', 0, 255)
+    minor = optional_int(value, 'semiMinor', 0, 255)
+    orient = optional_int(value, 'orientation', 0, 65535)
+    if major is None or minor is None or orient is None:
+        raise ValueError('coreData accuracy needs semiMajor/semiMinor/orientation')
+    if major == 255:
+        return None
+    major_m = major*.05
+    minor_m = None if minor == 255 else min(minor*.05, major_m)
+    return dict(semi_major_m=round(major_m, 2), semi_minor_m=None if minor_m is None else round(minor_m, 2),
+                orientation_deg=None if orient == 65535 else round(orient*.0054932479, 2))
+
+
 def parse_bsm(payload, monitored=()):
     """Decode one BSM. ``monitored``: station allowlist; empty: every station."""
     try:
@@ -148,6 +171,7 @@ def parse_bsm(payload, monitored=()):
         speed = optional_int(core, 'speed', 0, 8191, unavailable=8191)
         heading = optional_int(core, 'heading', 0, 28800, unavailable=28800)
         count = optional_int(core, 'msgCnt', 0, 127)
+        accuracy = positional_accuracy(core['accuracy']) if 'accuracy' in core else None
         alerts = vehicle_alerts(data['partII']) if 'partII' in data else None
         if monitored and sid not in monitored:
             raise ValueError('unmonitored stationID')
@@ -155,7 +179,7 @@ def parse_bsm(payload, monitored=()):
         return Bsm(sid, lat*1e-7, lon*1e-7, second, count,
                    None if elev in (None, -4096) else elev*.1,
                    None if speed is None else speed*.02, None if heading is None else heading*.0125,
-                   lights, siren, response, alerts is not None)
+                   lights, siren, response, alerts is not None, accuracy)
     except (KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as exc:
         raise ValueError('malformed BSM structure') from exc
 
@@ -175,7 +199,7 @@ def observation(bsm, arrival_utc):
         station_id=bsm.station_id, source='bsm', lat=bsm.lat, lon=bsm.lon, arrival_time=arrival_utc,
         source_timestamp=src, heading_deg=bsm.heading_deg, speed_mps=bsm.speed_mps,
         elevation_m=bsm.elevation_m, msg_count=bsm.msg_count, lightbar_active=lights, siren_active=siren,
-        lightbar_raw=bsm.lightbar, siren_raw=bsm.siren, response_type=response,
+        lightbar_raw=bsm.lightbar, siren_raw=bsm.siren, response_type=response, accuracy=bsm.accuracy,
         quality=quality_flags(elevation=bsm.elevation_m is not None, heading=bsm.heading_deg is not None,
                               speed=bsm.speed_mps is not None, time=src is not None,
                               lightbar=lights is not None, siren=siren is not None,
