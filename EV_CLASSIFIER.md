@@ -1,0 +1,387 @@
+# Emergency-vehicle classifier (in-lane yield)
+
+Status: Phases 1 and 2 of `v2x_ev_classification_design.md`, simulation-validated only.
+Off by default (`ev_classifier.enabled: false`): the vehicle profiles are unchanged and
+keep the single-station distance policy. Supported with the in-lane yield only; startup
+is refused together with `native_pull_over.enabled`.
+
+Simulation profile: `config/sim_ev_classifier.yaml`.
+
+## What it does
+
+SRMs arrive over the network, without a range limit. Instead of "any SRM within 100 m",
+each emergency vehicle is tracked and classified against the ego route, and only the
+vehicles that matter get a response.
+
+| Class | Meaning | Response |
+|---|---|---|
+| BEHIND_APPROACHING (a) | behind on the route, same direction, closing (`v_a - v_e > 0.5 m/s`) | in-lane yield when `tau = gap / v_a <= trigger_time_in_lane_s` (`trigger_mode: time`), or inside `yield_trigger_distance_m` |
+| BEHIND_NOT_CLOSING | behind, not closing | none; yields only inside `classify.behind_close_yield_m` (50 m) |
+| AHEAD_MOVING (b) | ahead, same direction, moving | follow limit: never overtake, keep 152.4 m |
+| AHEAD_STOPPED (b') | ahead, stationary (red light, traffic) | hold behind: the follow limit reaches 0 at 152.4 m behind it |
+| ON_SCENE (c) | stationary ahead for 20 s | Move Over is Phase 3; until then hold behind |
+| ONCOMING (d) | ahead, opposite direction, closing | with `oncoming.enabled`: yield when the meeting time `gap / (v_a + v_e) <= trigger_time_oncoming_s`, stop biased to the right edge; otherwise the distance rule |
+| WRONG_WAY (d) | opposite direction in the ego's own lane | immediate yield (any `oncoming.enabled`, any `trigger_mode`) |
+| CROSSING (e') | its predicted path crosses or merges into the route ahead, arrival windows within 10 s | with `crossing.enabled`: full stop with the front bumper `crossing.entry_gap_m` before the junction entry (else `crossing.stop_margin_m` before the conflict); if even 2.5 m/s^2 cannot stop there, proceed and flag; otherwise the distance rule |
+| PASSED | opposite direction, behind the ego, moving away | none |
+| IRRELEVANT (e) | off the route corridor and no junction conflict | none (status only) |
+| UNKNOWN_AHEAD / UNKNOWN_BEHIND | no reliable velocity, in the corridor within 150 m | conservative: hold behind / distance-rule yield |
+
+Several vehicles: each is classified on its own. The most protective response wins
+(YIELD > HOLD_BEHIND > FOLLOW > MONITOR > NONE); velocity limits combine by minimum
+through the node's single velocity-limit sender. A yield keeps its station as focus and is
+released only when no vehicle asks for a yield and the focus vehicle is no longer a yield
+class and is beyond `yield_release_distance_m` (plus the existing passed confirmation and
+release checks).
+
+### Route corridor
+
+The ego route (preferred lanelets, their same-segment alternatives, predecessors back to
+`relevance.lookback_m`, successors to `relevance.lookahead_m`) is one station axis
+(`route_geometry.RouteCorridor`, built from `/map/vector_map` and the mission route). A
+route that starts or ends at the map edge is extended straight. Positions project to
+station, lateral offset and tangent; the gap is measured along the route.
+
+Without a corridor (no map, no route, ego off the route) the classifier reports
+`available: false` and the node falls back to the distance rule over the nearest station.
+Nothing is ignored then.
+
+### Hysteresis
+
+Speed bands 1.0 / 2.0 m/s; heading 0.6 rad plus 0.15; corridor 8 m plus 2 m; beside band
+5 m; closing 0.5 m/s with 0.5 m/s hysteresis; wrong-way lane band 1.6 m plus 0.6 m. A class
+change must persist 0.5 s toward a more protective response and 2.0 s toward a less
+protective one (1.5 s for the UNKNOWN classes).
+
+## Inputs: observation layer, BSM and SRM adapters
+
+Design doc section 13. The classifier consumes only `ev_input.EmergencyVehicleObservation`.
+The adapters are the only code that reads raw messages.
+
+| adapter | topic | position | heading / speed | time | other |
+|---|---|---|---|---|---|
+| `bsm_adapter.py` (primary) | `bsm_topic` (`/v2x/bsm`) | coreData `lat`/`long` | coreData `heading`/`speed` | `secMark` + receipt UTC minute (rollover-safe) | vehicleAlerts `lightsUse`, `sirenUse`, `responseType` |
+| `srm_adapter.py` | `srm_topic` (`/v2x/srm`) | wrapper `lat`/`lon` (required, unchanged) | optional `requestor.position` heading/speed | optional `timeStamp` + `second` | intent: intersection, inBound/outBound lanes, request id |
+
+**Field quality, per observation field:**
+- `measured`: carried in the message;
+- `derived`: computed by the node, either heading and speed from the position regression, or
+  time = arrival time;
+- `missing`: not available.
+
+An SRM without the optional fields behaves exactly as before; its heading, speed and time
+are `derived`.
+
+**Which BSMs count (`bsm_adapter.emergency_active`):** vehicleAlerts `responseType` =
+emergency AND (`lightsUse` OR `sirenUse` in use). Missing vehicleAlerts, another response
+type, or lights and siren both off: ignored (no track, no yield), counted in
+`input_stats.bsm.ignored_reasons` as "ignored: not active: ...". The allowlist
+`monitored_station_ids` is separate (tests `[19]`, empty in real use); when empty the rule
+alone decides.
+
+**Identity and association (`ev_coordinator.py`):**
+- primary: the sender's stable id (BSM TemporaryID = SRM stationID);
+- fallback, always active: an unknown id (BSM rotation, or an SRM whose stationID differs
+  from the BSM id) joins an existing track if it is within `input.assoc_gate_m` (5 m) of the
+  track's predicted position and its heading (`assoc_heading_tol_deg`, 30) and speed
+  (`assoc_speed_tol_mps`, 3) are consistent. A rotation is confirmed once the old id has
+  been silent `assoc_confirm_s` (0.3 s); if the old id keeps talking the new id becomes its
+  own track. The joined track keeps its identity, generation and settle state: no reset,
+  re-settle or re-trigger;
+- the decision is taken jointly for all unknown ids once `assoc_confirm_s` has passed:
+  each is scored against every track whose id of that source has gone silent, by the
+  mean distance of all its buffered samples from that track's smoothed prediction (the
+  window mean moved along the same source's velocity, the measured one for a BSM), and
+  pairs are assigned cheapest first, one id per track. One noisy sample cannot swap two
+  vehicles, and a track that fell back to the SRM is still matched on its BSM motion;
+- two distinct vehicles close together do not merge (an id still talking is never taken
+  over; heading/speed must match). Offline sweep (two vehicles at 15 m/s, rotations every
+  8 s, white GNSS noise per axis, 5 seeds): no noise: correct down to 0.5 m lateral / 1 m
+  longitudinal; sigma 0.5 m: >= 1.5 m lateral, >= 1 m longitudinal (simultaneous
+  rotations; staggered: all tested down to 0.5 m / 1 m); sigma 1 m: >= 3 m lateral, >= 2 m
+  longitudinal (simultaneous; staggered: all). Closer than that, simultaneous rotations
+  of two vehicles can swap their ids: the stable-id feed requirement stays;
+- **adaptive gate** (2026-12-05): with a valid BSM `coreData.accuracy` (1 sigma, semi-major
+  axis = worst direction; semi-minor and orientation are parsed and shown but not used)
+  the gate is `clamp(assoc_gate_k * sigma, assoc_gate_min_m, assoc_gate_max_m)` (4, 2 m,
+  10 m), using the larger of the track's and the new observation's accuracy. The BSM/SRM
+  conflict threshold becomes `clamp(position_conflict_k * sigma, position_conflict_m,
+  position_conflict_max_m)` (5; 10 m; 25 m) and the BSM tracker's GNSS noise tolerance
+  (jump check and velocity residual) `max(1 m, tracker_noise_k * sigma)` (2). After a
+  GNSS-jump reset the association still predicts from the last state before the jump
+  (one outlier must not lose a rotation). Accuracy missing or "unavailable": the fixed
+  defaults (5 m gate, 10 m conflict, 1 m tracker noise). Status per track:
+  `inputs.assoc_gate_m`, `gate_basis` (`bsm accuracy` / `default`), `bsm_accuracy`,
+  `bsm_tracker_noise_m`, `position_conflict_m`;
+- **simultaneous rotation warning:** two tracks within `rotation_sync_radius_m` (30 m) whose
+  ids change within `rotation_sync_window_s` (0.2 s; the time the new ids first appeared)
+  log a WARN and add "simultaneous ID rotation nearby: stations A and B ..." to the
+  decision flags for 10 s (`rotation_warning` in the status).
+
+**Separation sweep with the adaptive gate (2026-12-05, offline, `ev/sep_sweep2.py`):** two
+vehicles at 15 m/s, BSM ids rotating every 8 s, white noise sigma per axis on every
+position, the reported accuracy = sigma (adaptive) or absent (fixed 5 m gate); 5 seeds per
+cell; "single" = one rotating vehicle (every 4 s) kept as one track, 10 seeds. Smallest
+separation with 5/5 seeds:
+
+| sigma | gate | single | simultaneous rotation: lateral / longitudinal | staggered (4 s): lateral / longitudinal |
+|---|---|---|---|---|
+| 0.5 m | fixed 5 m | 10/10 | 1.5 m / 1 m | 0.5 m / 1 m (all tested) |
+| 0.5 m | adaptive (2 m) | 10/10 | 1.5 m / 1 m | 0.5 m / 1 m |
+| 1 m | fixed 5 m | 10/10 | 3 m / 2 m | 0.5 m / 1 m |
+| 1 m | adaptive (4 m) | 10/10 | 3 m / 2 m | 0.5 m / 1 m |
+| 2 m | fixed 5 m | **5/10** | none (<= 2/5 up to 10 m) | none (3-4/5) |
+| 2 m | adaptive (8 m) | 10/10 | 6 m / 4 m | 0.5 m / 1 m |
+
+The adaptive gate does not change the minimum separation at sigma <= 1 m (the joint
+assignment decides between two vehicles, not the gate); it keeps a noisy track together:
+at sigma 2 m the fixed tolerances lose a single rotating vehicle in half the seeds (the
+tracker's 1 m noise tolerance resets it on noise "jumps" and the 5 m gate misses).
+Simultaneous rotations need roughly 3 sigma lateral and 2 sigma longitudinal; staggered
+rotations are not separation-limited. Measure sigma on the vehicle (VEHICLE_TEST_PLAN
+stage 3b) before relying on rotation.
+
+**Fusion (`input_fusion.py`):** each source has its own clock and tracker.
+- Kinematics and time come from `input.primary` (default `bsm`) while it is fresh
+  (`input.fallback_after_s`, 0.5 s) and warm. Otherwise they come from the other source.
+- A switch keeps the track generation and its settle state.
+- **Conflict:** BSM and SRM positions more than `input.position_conflict_m` (10 m) apart set
+  `position_conflict`. Persisting `input.conflict_persist_s` (1 s):
+  - ids not guaranteed identical (a source linked by position): split into two tracks.
+    This also applies when a conflict that started with identical ids (unreliable)
+    persists after an id change (e.g. the BSM id rotated and rejoined by position): the
+    track splits and the unreliable state ends. A split track left with the SRM only
+    keeps triggering (two real vehicles cannot be told from one faulty source) and is
+    marked "unconfirmed: SRM-only after split" (status `unconfirmed`, `flags`, factor
+    detail). Split tracks whose predictions agree again (within the gate, heading and
+    speed tolerances) for `input.remerge_persist_s` (2 s) merge back into the older track:
+    key, class, settle and trigger state are kept (no re-trigger, no reset); the node
+    follows the surviving key for an active yield;
+  - ids identical: the BSM stays active but the track is UNRELIABLE. The trigger is
+    evaluated on both positions and the more threatening one (smaller τ / distance) wins;
+    an active yield is never released (radius release and SRM-hold timeout grant are
+    withheld) until the conflict resolves or the operator releases. "source conflict" is
+    shown in the status (`unreliable`, `flags`) and in the planning factor detail. During
+    a conflict the detail shows every position and the one driving the decision (the most
+    threatening), e.g. "ambulance 19 behind, 120 m (used: SRM) / BSM 135 m, tau 8.0 s,
+    source conflict" (status `position_sources`); without a conflict the short
+    single-distance text. The status always carries per-source values
+    (`inputs.sources.<bsm|srm>.values`: distance, s_rel, tau, speed, heading, velocity
+    source) next to the per-source quality flags.
+- **Measured kinematics:** a measured speed/heading has priority (J2735 8191 / 28800 =
+  missing). The derived values (position regression) are a consistency check: a
+  disagreement > `input.kin_speed_tol_mps` (3) or `input.kin_heading_tol_deg` (30) for
+  `input.kin_persist_s` (1 s) flags `kinematics_inconsistent`. While flagged, the class
+  follows the position-derived motion (a wrong reported heading must not make an
+  approaching vehicle IRRELEVANT) and the trigger also evaluates the measured kinematics:
+  the more conservative result (higher closing speed) wins. No heading is derived below `classify.min_speed_for_heading_mps` (1.0): the
+  measured or last valid heading is used. An SRM without kinematics keeps the derived
+  values.
+- **SRM position:** classifier mode uses J2735 `requestor.position` when present, else the
+  wrapper `lat`/`lon` (`fields.position.field` in the status). Both present and more than
+  `input.srm_mismatch_m` (5 m) apart: unreliable, as for an identical-id conflict. The
+  legacy mode (classifier off) uses the wrapper, unchanged.
+- SRM intent is kept as data only; no logic uses it yet (future: crossing and turn
+  prediction).
+
+**Feed requirements:**
+- **BSM, 10 Hz:**
+  - coreData with `id` = the vehicle's SRM stationID;
+  - `secMark`, `lat`, `long`, `elev`, `speed`, `heading`, `msgCnt`, and `accuracy` with a
+    real 1-sigma value (or "unavailable"; it scales the association gate);
+  - vehicleAlerts `lightsUse`, `sirenUse`, `responseType`.
+- **Sender IDs:**
+  - preferred: emergency vehicles on duty keep a **stable** temporary ID (or a mapping to
+    the SRM stationID is provided);
+  - if rotation is required by policy: each vehicle rotates **independently, with
+    randomized timing**, never fleet-synchronized. Simultaneous rotations of two nearby
+    vehicles are the case that can swap identities (separation sweep above); the node
+    warns "simultaneous ID rotation nearby";
+  - the position association is a fallback only.
+- **SRM, optional fields to request upstream:**
+  - `timeStamp`/`second`/`sequenceNumber`;
+  - `requestor.position.position`, `heading`, `speed`;
+  - `outBoundLane`.
+- **Sender clock:** UTC-synced (GNSS or NTP). Otherwise the source time is flagged as skewed
+  and only relative spacing is used.
+
+**Sim check (2026-12-04, design doc 13.7):** behind, ahead-moving and oncoming were run with
+SRM only, BSM only and BSM+SRM. Each run matched the SRM-only references:
+- τ at trigger within 0.12 s;
+- trigger distance within 3 m;
+- margin before 50 m within 0.15 s.
+
+With BSM, the first class arrives about 0.6 s earlier, because heading and speed are
+measured from the first message.
+
+## SRM time, latency and clock skew
+
+Optional J2735 fields are read when present (`timeStamp`, `second`, `sequenceNumber`,
+`requestor.position.heading/speed`; see `srm_adapter.py`). Per station
+(`ev_time.StationClock`):
+
+- `srm_time_source: auto` (default): source time when present; arrival time otherwise,
+  flagged `no_source_time`. `source`: messages without a source time are rejected.
+  `receipt`: arrival time only.
+- Duplicate or older source times and repeated or backward `sequenceNumber` values are
+  dropped (replay or reorder).
+- With a synced host clock (`host_clock_check: auto` reads chronyc, else timedatectl;
+  offset at most `host_max_clock_offset_s`), messages older than `max_srm_age_s` are
+  rejected.
+- Offset `o = t_receipt - t_src` over `clock_window_s`: the station clock is validated when
+  `-max_future_skew_s <= o_min <= max_clock_offset_s` and the jitter is at most
+  `max_latency_jitter_s`. Validated: the sample time is the arrival time minus the measured
+  latency. Not validated: only the jitter is removed (`o - o_min`), flagged. A skew is never
+  subtracted to make data look fresher than its arrival.
+- `o_min` is the minimum over `delay_window_s` (default 60 s); the jitter is measured over
+  `clock_window_s`. When `o_min` changes (a faster message arrives, or the old minimum leaves the
+  window), the stored track samples are shifted by the change, so the speed regression never
+  mixes two time bases.
+- Tracks are extrapolated to now by at most `max_extrapolation_s`, including the validated latency.
+- Latency monitor (status `latency_monitor`, per station and over all stations): arrival delay
+  p50/p95/p99/min/max over `latency_window_s` (300 s), the rejected-as-stale count and
+  `suggested_max_srm_age_s` = p99 + 0.3 s (from 100 samples). Set `max_srm_age_s` (1.0 s) to that
+  once the delay was measured on the real link.
+
+## Trigger timing
+
+- `trigger_time_in_lane_s` (default 15 s): tau threshold for the in-lane stop. Sweep 2026-12-03
+  (sim, ego 5/11 m/s, ambulance 10/15/20 m/s): the smallest tested tau that stops the ego at least
+  2 s before the ambulance is within the planner's `critical_distance_m` (50 m) in every combination;
+  tau 10 s fails at ego 11 m/s (0.66-0.93 s margin). Idle wait at 15 s: 8-12 s.
+- `trigger_time_oncoming_s` (default 15 s): meeting-time threshold `gap / (v_a + v_e)` for the
+  oncoming stop. Sweep 2026-12-04 (sim, tau 8-20 s, ego 5/11 m/s, ambulance 10/15/20 m/s): 12 s is
+  the smallest tau that stops the ego at least 2 s before the ambulance is within 50 m in every
+  combination (worst margin 4.0 s, ego 11 / ambulance 20); 10 s fails at ego 11 m/s (1.3-1.6 s).
+  15 s keeps a worst margin of about 9 s for SRM latency and faster ambulances; idle wait 11.7-19.4 s.
+  The right shift starts `oncoming.shift_lead_s` (8 s) earlier, at 23 s.
+- `trigger_time_pullover_s` (31 s, provisional): declared for the pull-over branch, unused here.
+- `trigger_hysteresis_s` (2 s): an active time trigger holds until tau exceeds the threshold by this.
+- Settling gate: a new track can start a tau or oncoming meeting-time trigger only when it is at least
+  `min_track_age_s` (1 s) old, has `min_track_samples` (5) and the speed standard deviation over
+  `speed_spread_window_s` (1 s) is at most `speed_std_max_mps` (1.5 m/s). Status `track.settle`
+  shows `settling` and what it waits for. The distance backstop and WRONG_WAY are not gated; an
+  active trigger is never withdrawn by the gate.
+- `late_detection` (status, per track): the first classification already met the trigger.
+
+## Oncoming ODD guard
+
+The ODD has no divided roads. Every route lanelet is classified from lanelet2 geometry
+(`RouteCorridor.divided_status`):
+- **undivided:** the opposite lanelet's left bound is within `oncoming.max_undivided_gap_m`;
+- **divided:** a larger gap, or a barrier line type;
+- **no_opposite:** no opposite lanelet alongside.
+
+When an ONCOMING or WRONG_WAY vehicle is tracked while the ego is on a divided or
+no_opposite segment, the node logs `WARN outside ODD: divided road ...` (status
+`ev_classifier.odd_warning`) and still applies the undivided yield.
+
+## Parameters
+
+See `config/sim_ev_classifier.yaml` for every parameter with its value; defaults in
+`ev_node.ev_defaults()`. Main ones: `ev_classifier.enabled`, `monitored_station_ids`
+(empty: all), `trigger_mode`, `trigger_time_in_lane_s`, `trigger_time_oncoming_s`, `trigger_time_pullover_s`,
+`oncoming.enabled`, `oncoming.shift_lead_s`, `crossing.enabled`, `crossing.entry_gap_m`, `crossing.response_time_s`, `crossing.clear_m`,
+`crossing.hold_max_s`, `follow.*`, `classify.*`, `relevance.*`, `settle` parameters, the time parameters above
+(`delay_window_s`, `latency_window_s`, `max_srm_age_s`), the inputs `bsm_topic`, `input.bsm.enabled`,
+`input.srm.enabled`, `input.primary`, `input.fallback_after_s`, `input.position_conflict_m`,
+`input.conflict_persist_s`, `input.srm_mismatch_m`, `input.assoc_gate_m`, `input.assoc_heading_tol_deg`,
+`input.assoc_speed_tol_mps`, `input.assoc_confirm_s`, `input.kin_speed_tol_mps`, `input.kin_heading_tol_deg`,
+`input.kin_persist_s`, `classify.min_speed_for_heading_mps`. Vehicle (stage 4):
+`config/vehicle_ev_classifier.yaml` (`vehicle.launch.py profile:=ev_classifier`); the other vehicle
+profiles keep the classifier off (SRM only, legacy radius, no BSM subscription).
+
+## Status
+
+`/v2x/emergency_yield/status` field `ev_classifier`:
+- `available`, `focus_station`, `trigger`, `clear`, `velocity_limit_mps` and its source,
+  `odd_warning`, `host_clock`;
+- per track: class, candidate, response, `tau_s`, `s_rel_m`, `d_lat_m`, `v_along_mps`,
+  time mode and flags, `late_detection`, follow limit, crossing data, class history;
+- per track `inputs`:
+  - `active` source, `switches`;
+  - `fields`: for each field its source, its quality and, for heading and speed, the
+    estimator used;
+  - per source: age, fresh/warm, quality, flags and a time summary;
+  - `position_conflict`, `intent`;
+- `input_stats`: per source accepted / rejected / ignored, reject counts by reason, last reject;
+  `rejected_by_source`.
+
+Class transitions are logged (`EV station N: OLD -> NEW (reason)`).
+
+## Junction stop (CROSSING) clearance
+
+The junction stop is a full stop (velocity limit 0 at a target station), not a crawl. Target:
+the front bumper `crossing.entry_gap_m` (1 m) before the junction entry while the ego is still
+before that point; otherwise the front bumper `crossing.stop_margin_m` before the conflict.
+Junction entry (`RouteCorridor.junction_entry` / `stop_target`), first match within 50 m before
+the conflict:
+1. the last mapped stop line (ref_line of a traffic light, traffic sign or right-of-way element,
+   or a road-marking stop line);
+2. else the start of the last crosswalk (crosswalk lanelet);
+3. else the boundary of the junction area: where the route centreline enters a conflicting
+   lanelet (lanelet2 `conflicting`), a `turn_direction` left/right lanelet or an
+   `intersection_area` polygon. `straight` is not used: edney_fhwa tags every road lanelet
+   `straight`.
+No match: the conflict margin point. A stop target is never inside a crosswalk or the junction
+area: a target that falls inside one moves to `crossing.entry_gap_m` before it (repeated for
+adjacent areas), and never past `conflict - entry_gap_m`. Status `crossing.target`:
+`stop_line`, `crosswalk`, `junction_area` or `conflict_margin`. Junction inventory of the
+maps and the approaches that need a stop line: `~/ev_classifier_work/junctions.md` (sim tools).
+
+The limit is the largest speed that still stops at the
+target after `crossing.response_time_s` (1.5 s): `v*t + v^2/(2a) <= d`, `a` =
+`follow.comfort_decel_mps2`. Sim 2026-12-04: with the plain `sqrt(2 a d)` profile the planner lagged
+the falling limit by 1-2 m/s and the ego passed the margin point at 4.5 m/s. The front offset is
+`planning_factors.base_link_to_front_m`.
+The stop is dropped as infeasible only when the ego cannot stop before the conflict point itself at
+`follow.max_decel_mps2`; an ego that is late for the target keeps braking, and a
+standing ego (< 0.3 m/s) always holds. Once CROSSING, the last conflict (and junction entry) is
+kept after the ambulance's predicted path stops meeting the corridor, until the ambulance is
+`crossing.clear_m` (8 m) laterally clear of the route centreline, the ego is past the conflict, or
+`crossing.hold_max_s` (10 s) has passed. Sim 2026-12-03: without this the
+limit was dropped while the ambulance was still in the ego lane, 16 m ahead of the ego.
+
+## Following after an overtake
+
+The follow limit is `v = sqrt(v_a^2 + 2 a (s - d_min))` (`d_min = follow.min_follow_distance_m`,
+152.4 m). Below `d_min` that law gives 0, which in the sim held the ego at 0-1.8 m/s for tens of
+seconds after the ambulance passed. It is floored at `v_a * s / d_min`: the ego stays below the
+ambulance speed while the gap is short, so the gap keeps opening, and the limit rises smoothly
+to `v_a` at `d_min` and above. The ambulance speed estimate is kept across class changes
+(BEHIND -> AHEAD), so the limit does not restart from a fresh, unsettled track.
+
+## Phase 2 responses (oncoming, wrong way)
+
+ONCOMING (undivided road, `oncoming.enabled`) and WRONG_WAY stop in the lane and publish a
+right shift on the behavior path planner `input/lateral_offset` (`oncoming.right_bias_*`,
+capped by the lane width: 0.3 m on the 3 m edney lanes), reset to 0 after the yield, only
+if this node published it. The shift is published `oncoming.shift_lead_s` (8 s) of meeting time
+before the stop trigger (settled ONCOMING/WRONG_WAY track only), so the lateral move completes
+while the ego is still slowing down; without the lead the ego stopped before the shift was done. With `multilane.enabled` the node asks for the rightmost lane
+first (`set_preferred_lane` RIGHT). Both appear as SHIFT_RIGHT steering factors.
+
+## Planning factors and RViz walls (`planning_factors.py`)
+
+Every tick the node publishes `/planning/planning_factors/v2x_emergency_yield`
+(`autoware_internal_planning_msgs/PlanningFactorArray`, module `v2x_emergency_yield`): one STOP
+factor while its own moderate stop is requested or held, and one SLOW_DOWN (limit > 0) or STOP
+(limit 0) factor for its own velocity limit; `factors: []` otherwise. Each factor has the stop pose
+(first zero-velocity trajectory point ahead, else the braking-distance point at
+`planning_factors.braking_decel_mps2`, else the ego pose at standstill), its arc-length distance,
+the target velocity, a `detail` reason (for example `ambulance 19 behind, 120 m, tau 12.0 s`) and a
+safety factor with the ambulance position. `/v2x/emergency_yield/virtual_wall` (`MarkerArray`)
+draws the same as Autoware-style walls (red stop, yellow slow-down, text
+`v2x_emergency_yield (<detail>) [APPROACHING|STOPPED]`, ambulance marker and line), with DELETEALL
+first and a 1 s lifetime. APPROACHING/STOPPED uses the AD API rule (stopped >= 1 s within 1 m) and
+is also in the status (`planning_factors`). Observation only (`execute_actions: false`): no stop
+factor. On shutdown: an empty array, or, when the own moderate stop is still held (it survives the
+process), a STOP factor `...; node exited; own moderate stop still held (operator release
+required)` with walls that stay until the next start.
+
+The stock AD API (`/api/planning/velocity_factors`) does not show these factors: its aggregator has a
+compiled-in topic list. The aggregator patch (README) is on the Autoware fork branch
+`feature/adapi-v2x-factor` (not pushed, deployed branch untouched); with it our factors appear
+with behavior `UNKNOWN` and our detail string.
+RViz: add a `tier4_planning_factor_rviz_plugin/PlanningFactorRvizPlugin` display on our topic,
+or a MarkerArray display on the wall topic (README snippet).

@@ -30,7 +30,7 @@ Defaults are for a real vehicle and are non-actuating:
   `planner_parameters_file:=` to override. If either is missing, shoulder
   screening reports `vehicle/planner limits unavailable` and stays disabled.
 - The node subscribes to `/v2x/srm` (`std_msgs/msg/String`, JSON) and tracks the
-  configured `station_id`. See `srm_subscriber.py` for the accepted schema.
+  configured `station_id`. See `srm_adapter.py` for the accepted schema.
 
 The sections below were written during simulation development. They remain as
 the design record; paths to `validation/`, `scripts/run_integration.sh` and
@@ -71,6 +71,10 @@ ROS 2 Humble, installed Autoware in `/home/gazi/cuip_aai_ws`, CARLA 0.9.15 at
 | Current planned trajectory | `/planning/scenario_planning/trajectory`, `autoware_planning_msgs/msg/Trajectory` |
 | Controlled stop and release | `/control/vehicle_cmd_gate/set_stop`, `tier4_control_msgs/srv/SetStop` |
 | Stop ownership, other stop requesters | `/control/vehicle_cmd_gate/is_stopped`, `tier4_control_msgs/msg/IsStopped` |
+| Stop/slow-down reason (published every tick; empty `factors` when idle) | `/planning/planning_factors/v2x_emergency_yield`, `autoware_internal_planning_msgs/msg/PlanningFactorArray` (module `v2x_emergency_yield`, detail = reason) |
+| RViz walls for the same (DELETEALL + 1 s lifetime) | `/v2x/emergency_yield/virtual_wall`, `visualization_msgs/msg/MarkerArray` |
+| AD API reason aggregate (read only) | `/api/planning/velocity_factors`, `/api/planning/steering_factors` (`autoware_adapi_v1_msgs`); the aggregator's topic list and module map are compiled in, so our module needs a fork patch to appear there |
+| Existing wall for our 0 m/s limit (read only) | `/planning/scenario_planning/velocity_smoother/virtual_wall`, `MarkerArray`, labelled with the limit sender; the moderate stop has no wall or factor |
 
 The installed `vehicle_cmd_gate/src/moderate_stop_interface.cpp` maintains a stop
 map indexed by `request_source`; aggregate stop is the OR of all requesters.
@@ -128,6 +132,124 @@ timestamps are ignored and actual time reversal/gaps reacquire the position.
 SRM lacks source timestamps/sequence numbers: receipt ROS time is used for sample
 confirmation and monotonic wall time for transport watchdogs. Sender delay/replay
 cannot be established from this format.
+
+### Stop reason in RViz and the AD API (planning factors)
+
+The node explains its own stops and velocity limits as a planning factor (EV_CLASSIFIER.md,
+"Planning factors and RViz walls"). Autoware's stock `autoware.rviz` does not subscribe to
+our topics; add either display (a ready config is used in the sim verification):
+
+```yaml
+- Class: tier4_planning_factor_rviz_plugin/PlanningFactorRvizPlugin
+  Name: PlanningFactor(V2xEmergencyYield)
+  Topic: {Value: /planning/planning_factors/v2x_emergency_yield, Depth: 5,
+          Durability Policy: Volatile, Reliability Policy: Reliable, History Policy: Keep Last}
+- Class: rviz_default_plugins/MarkerArray
+  Name: VirtualWall (V2xEmergencyYield)
+  Topic: {Value: /v2x/emergency_yield/virtual_wall, Depth: 5,
+          Durability Policy: Volatile, Reliability Policy: Reliable, History Policy: Keep Last}
+```
+
+`/api/planning/velocity_factors` does not include our factor: the AD API aggregator
+(`autoware_default_adapi_universe/src/planning.cpp`) subscribes to a compiled-in topic list
+and drops unknown modules and every `detail`. No Autoware change is made by this package.
+An optional 18-line aggregator patch (our topic, existing `UNKNOWN` behavior, our reason in
+`detail`) is kept outside this repository, on the Autoware fork branch `feature/adapi-v2x-factor`
+(sim-verified, not pushed; the fork's deployed branch is unchanged). To use it, build
+`autoware_default_adapi_universe` from that branch in an overlay and source it after Autoware.
+No new PlanningBehavior value is proposed.
+
+### Inputs: BSM primary, SRM adapter (EV classifier)
+
+**Two input modes:**
+
+| mode | profile | inputs | trigger |
+|---|---|---|---|
+| classifier off (legacy) | `vehicle_in_lane_stop.yaml`, `vehicle_native_pull_over.yaml` | SRM only (wrapper `lat`/`lon`), no BSM subscription | distance radius (100 m trigger / 150 m release) |
+| classifier on | `vehicle_ev_classifier.yaml` (stage 4, `vehicle.launch.py profile:=ev_classifier`), `sim_ev_classifier.yaml` | BSM primary (`bsm_topic`, `/v2x/bsm`) + SRM fallback and intent (`srm_topic`) | classifier (time trigger, follow, oncoming, crossing) with the radius as backstop |
+
+Each message passes through its adapter (`bsm_adapter.py` / `srm_adapter.py`), which
+produces an `EmergencyVehicleObservation`. Each field of an observation carries a quality
+flag: `measured`, `derived` or `missing`. Observations are fused per vehicle
+(`input_fusion.py`, `ev_coordinator.py`).
+
+- **Which BSMs count:** only with vehicleAlerts `responseType` = emergency AND the lightbar
+  OR the siren in use. Anything else is ignored (no track, no yield; status
+  `input_stats.bsm.ignored_reasons`: "ignored: not active: ..."). The station allowlist
+  `monitored_station_ids` is a separate filter (tests: `[19]`; empty in real use).
+- **Identity:** the sender's stable id (BSM TemporaryID = SRM stationID). Fallback, always
+  active: an unknown id within the association gate of a track's predicted position,
+  with a consistent heading and speed, joins that track (BSM id rotation, or an SRM id that
+  differs from the BSM id). The track keeps its identity and settle state: no reset,
+  re-settle or re-trigger.
+- **Adaptive gate:** with a valid BSM `coreData.accuracy` (1 sigma semi-major axis) the gate
+  is `clamp(input.assoc_gate_k * sigma, input.assoc_gate_min_m, input.assoc_gate_max_m)`
+  (4 x sigma in [2, 10] m); the BSM/SRM conflict threshold rises to
+  `input.position_conflict_k * sigma` (never below 10 m, at most 25 m) and the BSM tracker's
+  noise tolerance to `input.tracker_noise_k * sigma` (never below 1 m). Without an accuracy
+  (absent or "unavailable"): the fixed 5 m gate. Status per track: `inputs.assoc_gate_m`,
+  `gate_basis`, `bsm_accuracy`.
+- **Simultaneous rotation:** two tracks within `input.rotation_sync_radius_m` (30 m) whose
+  ids change within `input.rotation_sync_window_s` (0.2 s) log a WARN and show
+  "simultaneous ID rotation nearby" in the status flags (10 s) and `rotation_warning`.
+- **Source selection:** kinematics and time come from `input.primary` (default `bsm`)
+  while it is fresh. After `input.fallback_after_s` (0.5 s) without it, they come from the
+  other source.
+- **Source conflict** (BSM and SRM > 10 m apart for `input.conflict_persist_s`, 1 s): if the
+  ids are not guaranteed identical, the sources are split into two tracks. If they are
+  identical, the track is UNRELIABLE: the trigger uses the more threatening position, and an
+  active yield is never released while it lasts (only when the conflict resolves or by
+  the operator). Status and planning factor: "source conflict". During a conflict the
+  factor detail shows both positions and the one driving the decision, e.g. "ambulance 19
+  behind, 120 m (used: SRM) / BSM 135 m, tau 8.0 s, source conflict"; otherwise the short
+  single-distance text. The status always has per-source values
+  (`inputs.sources.<bsm|srm>.values`: distance, tau, speed, heading) next to the quality
+  flags.
+- **After a split:** a track left with the SRM only keeps triggering (a second vehicle cannot
+  be told from a faulty source) and is marked "unconfirmed: SRM-only after split" in the
+  status and the factor detail. When the split tracks agree again (gate, heading, speed)
+  for `input.remerge_persist_s` (2 s) they merge back into the older track: its key,
+  class, settle and trigger state are kept (no re-trigger, no reset).
+- **Measured kinematics first:** the BSM speed/heading (8191 / 28800 = missing) are used;
+  the values derived from positions are a consistency check (> 3 m/s or 30 deg for > 1 s:
+  `kinematics_inconsistent`: the class then follows the position-derived motion, and the
+  trigger also evaluates the measured kinematics; the higher closing speed wins). No
+  heading is derived below 1 m/s.
+- **SRM position:** classifier mode uses J2735 `requestor.position` when present, else the
+  wrapper `lat`/`lon`; the two are cross-checked (> 5 m: unreliable). Legacy: the wrapper.
+- **Intent:** SRM intent (inBound/outBound lanes) is kept as data only.
+- **Status:** per track, which source supplied which field, the ids seen and how each source
+  is linked (`id` / `position`), `unreliable`, `flags`; pending associations. Rejected and
+  ignored messages are counted per source and reason in `ev_classifier.input_stats`.
+
+**Feed requirements:**
+- **BSM:** 10 Hz, coreData `id`, `secMark`, `lat`, `long`, `elev`, `speed`, `heading`,
+  `accuracy` (a real 1-sigma value, or "unavailable"), plus partII vehicleAlerts
+  `lightsUse`, `sirenUse`, `responseType`.
+- **Sender IDs:**
+  - preferred: an emergency vehicle on duty keeps a **stable** temporary ID (equal to its
+    SRM stationID, or a mapping is provided);
+  - if policy requires rotation: each vehicle rotates **independently, with randomized
+    timing**, never fleet-synchronized. Two nearby vehicles that rotate at the same moment
+    can swap identities when they are close (see the separation sweep in
+    `EV_CLASSIFIER.md`); the node warns ("simultaneous ID rotation nearby").
+  The position association is a fallback only.
+- **SRM, optional fields to request:** `timeStamp`/`second`, `requestor.position.position`,
+  `heading`, `speed`, `outBoundLane`.
+- **Senders:** UTC time sync on every sender.
+
+Details: `EV_CLASSIFIER.md` ("Inputs") and design doc section 13.
+
+### SRM age limit and latency monitor (EV classifier)
+
+`ev_classifier.max_srm_age_s` (default 1.0 s) rejects source-timed SRMs older than that
+when the host clock is synced. The status field `ev_classifier.latency_monitor` reports the
+arrival delay (receipt minus source time) over `latency_window_s` (default 300 s): p50,
+p95, p99, min and max, the sample count, the rejected-as-stale count (window and total)
+and `suggested_max_srm_age_s` (p99 + 0.3 s, once at least 100 samples exist). Per station,
+the same block is in the track's time status. **Once the delay has been measured on the
+real radio link, set `max_srm_age_s` to about the p99 latency + 0.3 s.** The 1.0 s default
+is a sim value, not a measured one.
 
 ## State and route handling
 

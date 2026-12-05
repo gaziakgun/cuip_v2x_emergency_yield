@@ -1,0 +1,164 @@
+# Vehicle deployment profile, STAGE 4 of VEHICLE_TEST_PLAN.md: in-lane Emergency Yield
+# with the emergency-vehicle classifier (EV_CLASSIFIER.md). Classifier mode: BSM is the
+# primary input (the node subscribes to bsm_topic), the SRM is the fallback and carries
+# the intent. The other vehicle profiles keep the classifier off (SRM-only, legacy
+# distance radius, no BSM subscription). This profile COMMANDS the vehicle's stop gate.
+# Enable one feature per sub-stage (oncoming / crossing below; both off by default).
+# Start it with launch/vehicle.launch.py profile:=ev_classifier.
+/**:
+  ros__parameters:
+    use_sim_time: false
+    srm_topic: /v2x/srm
+    station_id: 19
+    # Trigger: horizontal distance <= 100 m, from any direction.
+    yield_trigger_distance_m: 100.0
+    # Release: distance > 150 m, plus explicit operator confirmation.
+    yield_release_distance_m: 150.0
+    srm_timeout_s: 1.0
+    control_update_rate_hz: 10.0
+    preferred_shoulder_side: right
+    yield_confirmation_s: 0.5
+    passed_confirmation_s: 2.0
+    stopped_confirmation_s: 1.0
+    input_timeout_s: 1.0
+    # Inputs may be stamped up to this far ahead of the node clock (the node's
+    # update can lag the data under load).
+    future_stamp_tolerance_s: 0.2
+    ego_topic: /localization/kinematic_state
+    route_topic: /planning/mission_planning/route
+    trajectory_topic: /planning/scenario_planning/trajectory
+    stop_service: /control/vehicle_cmd_gate/set_stop
+    request_source: cuip_v2x_emergency_yield
+    # Real effect: requests and releases this package's own stop source only.
+    execute_actions: true
+    # SRM-timeout hold (srm_hold.py). While a yield is active and SRMs stop:
+    #  - last known ambulance ahead of the ego and moving away (opening faster than
+    #    min_opening_mps): release after passed_release_grace_s;
+    #  - otherwise (behind, approaching, unknown): hold max_hold_s, WARN every
+    #    warn_period_s, then release; max_hold_s <= 0 holds indefinitely.
+    # A release only replaces the clearance evidence: the own stop, route, mode and
+    # trajectory checks of the normal release path still apply. A fresh SRM cancels
+    # the hold. Operator release: ros2 service call /emergency_yield/release_yield
+    # std_srvs/srv/Trigger.
+    srm_hold:
+      passed_release_grace_s: 2.0
+      max_hold_s: 30.0
+      min_opening_mps: 0.5
+      warn_period_s: 1.0
+    # Re-trigger suppression: after a completed yield or ~/release_yield, the
+    # same station_id starts no new yield until it is seen ahead of the ego
+    # beyond yield_release_distance_m, or no SRM arrives from it for this long.
+    retrigger:
+      srm_silence_s: 10.0
+    native_pull_over:
+      enabled: false
+      dry_run: true
+      route_actions_enabled: false
+    pull_over:
+      enabled: false
+    # ---------------- emergency-vehicle classifier (ev_node.py) ----------------
+    ev_classifier:
+      enabled: true
+    # Station allowlist (BSM TemporaryID = SRM stationID), used in tests; empty in real use
+    # (station_id above is then unused). Separate from the activity rule, which always
+    # applies: a BSM counts only with vehicleAlerts.responseType = emergency AND the
+    # lightbar OR the siren in use ("ignored: not active" otherwise).
+    monitored_station_ids: [19]   # test station only (VEHICLE_TEST_PLAN.md section 5)
+    max_tracks: 8
+    # Inputs (EV_CLASSIFIER.md section 13): BSM primary, SRM fallback + intent.
+    bsm_topic: /v2x/bsm
+    input:
+      bsm:
+        enabled: true
+      srm:
+        enabled: true
+      primary: bsm                # kinematics/time from this source while fresh
+      fallback_after_s: 0.5       # primary silent this long -> the other source (< srm_timeout_s)
+      position_conflict_m: 10.0   # BSM/SRM positions further apart: position_conflict flag
+      conflict_persist_s: 1.0     # conflict this long: split (ids differ) / unreliable (ids identical)
+      srm_mismatch_m: 5.0         # SRM requestor.position vs lat/lon: unreliable beyond this
+      # ID rotation: an unknown id joins a track within the gate of its predicted
+      # position with consistent heading/speed (always active; primary: stable sender ids).
+      assoc_gate_m: 5.0
+      assoc_heading_tol_deg: 30.0
+      assoc_speed_tol_mps: 3.0
+      assoc_confirm_s: 0.3        # old id silent this long before the new id takes over
+      # Adaptive gate: a valid BSM coreData.accuracy (1 sigma semi-major axis) gives
+      # gate = clamp(k * sigma, min, max); without it assoc_gate_m. The BSM/SRM conflict
+      # threshold rises to position_conflict_k * sigma (never below position_conflict_m).
+      assoc_gate_k: 4.0
+      assoc_gate_min_m: 2.0
+      assoc_gate_max_m: 10.0
+      position_conflict_k: 5.0
+      position_conflict_max_m: 25.0
+      tracker_noise_k: 2.0        # BSM tracker GNSS noise tolerance: max(1 m, k * sigma)
+      remerge_persist_s: 2.0      # split tracks consistent this long: merged back (older identity)
+      rotation_sync_window_s: 0.2 # two tracks within the radius changing ids within this: WARN
+      rotation_sync_radius_m: 30.0
+      # Measured BSM speed/heading take priority; derived values are a consistency check.
+      kin_speed_tol_mps: 3.0
+      kin_heading_tol_deg: 30.0
+      kin_persist_s: 1.0
+    # Source time: receipt | source | auto (source time when present, flagged fallback).
+    # Applies to both inputs (BSM secMark, SRM timeStamp/second).
+    srm_time_source: auto
+    max_srm_age_s: 1.0
+    max_future_skew_s: 0.2
+    max_clock_offset_s: 0.5
+    max_latency_jitter_s: 0.3
+    clock_window_s: 10.0
+    delay_window_s: 60.0          # minimum delay over this window (follows a permanent rise)
+    latency_window_s: 300.0       # arrival-delay statistics (status latency_monitor)
+    # A track starts a speed-dependent (tau / meeting-time) yield only once settled.
+    min_track_age_s: 1.0
+    min_track_samples: 5
+    speed_std_max_mps: 1.5
+    speed_spread_window_s: 1.0
+    host_clock_check: auto        # chronyc / timedatectl
+    host_max_clock_offset_s: 0.05
+    max_extrapolation_s: 1.0
+    # (a) behind: trigger on tau = gap / v_ambulance (time) or the radius (distance).
+    trigger_mode: time
+    trigger_time_in_lane_s: 15.0    # sweep 2026-12-03: smallest grid tau with >= 2 s margin before 50 m (ego 5/11, amb 10/15/20)
+    trigger_time_pullover_s: 31.0   # provisional (t_stop + 2 s, design doc); unused until the pull-over branch is rebased
+    max_trigger_distance_m: 1500.0
+    relevance:
+      corridor_half_width_m: 8.0
+      corridor_hysteresis_m: 2.0
+      lookback_m: 1500.0
+      lookahead_m: 1500.0
+      max_time_to_conflict_s: 60.0
+      conflict_window_s: 10.0
+    classify:
+      heading_tolerance_rad: 0.6
+      min_speed_for_heading_mps: 1.0   # no derived heading below this (measured / last valid)
+      heading_hysteresis_rad: 0.15
+      stationary_speed_mps: 1.0
+      moving_speed_mps: 2.0
+      beside_band_m: 5.0
+      escalate_confirm_s: 0.5
+      relax_confirm_s: 2.0
+      on_scene_dwell_s: 20.0
+      min_closing_mps: 0.5
+      unknown_hold_distance_m: 150.0
+      behind_close_yield_m: 50.0
+    # (b) never overtake a moving ambulance ahead; keep 152.4 m (500 ft).
+    follow:
+      min_follow_distance_m: 152.4
+      comfort_decel_mps2: 1.0
+      max_decel_mps2: 2.5
+      release_distance_m: 300.0
+    # (d) undivided oncoming: yield on the meeting time. Wrong-way overtake yields regardless.
+    trigger_time_oncoming_s: 15.0   # meeting time gap / (v_a + v_e) for the oncoming yield (sweep 2026-12-04)
+    oncoming:
+      enabled: false   # per sub-stage (4c / 4d)
+      shift_lead_s: 8.0             # right bias starts this long before the meeting-time trigger
+      max_undivided_gap_m: 0.5
+    # (e') junction conflict: stop before the entry when the arrival windows overlap.
+    crossing:
+      enabled: false   # per sub-stage (4c / 4d)
+      stop_margin_m: 10.0
+      entry_gap_m: 1.0              # full stop: front bumper this far before the junction entry
+      response_time_s: 1.5          # stop profile v*t + v^2/2a <= distance (planner lag)
+      clear_m: 8.0                  # hold until the ambulance is this far from the route centreline
+      hold_max_s: 10.0
