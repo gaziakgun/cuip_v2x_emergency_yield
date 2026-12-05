@@ -281,6 +281,30 @@ SRM only, BSM only and BSM+SRM. Each run matched the SRM-only references:
 With BSM, the first class arrives about 0.6 s earlier, because heading and speed are
 measured from the first message.
 
+## Known limitations (accepted 2026-12-05)
+
+Two vehicles side by side (3 m lateral) whose BSM ids rotate at the same time, position
+noise sigma 2 m, ambulance behind at 15 m/s:
+
+1. **Early triggers with SRMs present at sigma > 1 m.** The first trigger comes
+   **0.3-3.3 s EARLY** compared with stable ids (offline, 5 seeds, rotation phase swept;
+   BSM only: -0.2...+0.6 s). The early triggers come from the OLD tracks: after their BSM
+   id rotates away they keep only their SRM, which has no speed field, so they derive the
+   speed from the sigma 2 m SRM positions (16-18.3 m/s instead of 15). The inherited prior
+   applies only to new tracks and does not change this. **Accepted as conservative** (an
+   early yield, never a late one). Smoothing that speed would delay a trigger for a
+   vehicle that is really accelerating, so it is not done. Stage 4 already requires stable
+   ids or independently randomized rotation when the BSM sigma measured in
+   VEHICLE_TEST_PLAN stage 3b is above 1 m.
+2. **4 steady tracks with SRMs instead of 2.** Each vehicle keeps one SRM track (stable
+   SRM id) and one track for its current BSM id. They are not paired while the other
+   vehicle is inside the gate: the no-merge-while-ambiguous rule is kept on purpose,
+   because a wrong pairing would mix the two vehicles. Sim (run e, BSM+SRM): **4 tracks
+   steady**, 5-6 for about 0.5 s after a rotation, never above 6 (BSM only: 2 steady, at
+   most 4). The status groups them as one "ambiguous cluster (N tracks)", the planning
+   factor shows one entry per active yield, and the normal re-merge applies once the
+   vehicles separate.
+
 ## SRM time, latency and clock skew
 
 Optional J2735 fields are read when present (`timeStamp`, `second`, `sequenceNumber`,
