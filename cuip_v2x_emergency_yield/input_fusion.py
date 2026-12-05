@@ -35,15 +35,20 @@ source records how it is linked (``link`` 'id' or 'position') and the ids seen.
 Adaptive gate: a valid BSM ``coreData.accuracy`` (one standard deviation; the
 semi-major axis, the worst direction) sets the gate to ``clamp(assoc_gate_k * sigma,
 assoc_gate_min_m, assoc_gate_max_m)`` (the larger of the track's and the new
-observation's accuracy); the conflict threshold to ``clamp(position_conflict_k * sigma,
-position_conflict_m, position_conflict_max_m)``; and the BSM tracker's GNSS noise
+observation's accuracy); and the BSM tracker's GNSS noise
 tolerance (jump check, velocity residual) to ``max(1 m, tracker_noise_k * sigma)``.
 Without an accuracy (absent or "unavailable") the fixed defaults apply. The gate in use
 is in the status per track.
 
-Conflict: when both sources are fresh their positions are compared at the same
-sample time (the other source's last position, moved along its velocity); more than
-the conflict threshold apart for ``conflict_persist_s`` is a source conflict:
+Coasting: a source tracker (``coast_max_s``) does not reset on a position outlier; it
+coasts on its prediction until a consistent sample resumes it or ``coast_max_s`` has
+passed (then it resets and the sample starts the new track). Status ``coasting``.
+
+Conflict: when both sources are fresh their smoothed positions (``predict``: window
+mean moved along the velocity; the raw sample until a source has two samples) are
+compared at the same time; more than the per-track threshold
+``max(position_conflict_m, gate + conflict_margin_m)`` apart for ``conflict_persist_s``
+is a source conflict:
 
 - ids not guaranteed identical (a position-linked source): the coordinator splits it
   into its own track (also when the ids stop being identical while the conflict lasts).
@@ -102,11 +107,15 @@ class InputConfig:
     assoc_gate_k: float = 4.
     assoc_gate_min_m: float = 2.
     assoc_gate_max_m: float = 10.
-    position_conflict_k: float = 5.
-    position_conflict_max_m: float = 25.
+    # Effective conflict threshold per track: max(position_conflict_m, gate +
+    # conflict_margin_m): never blind as the gate grows, the gate always below it.
+    conflict_margin_m: float = 3.
     # The BSM tracker's GNSS noise tolerance (jump check, velocity residual) is
     # max(tracker default 1 m, tracker_noise_k * sigma) with a valid BSM accuracy.
     tracker_noise_k: float = 2.
+    # An outlier (position jump) does not reset a source track: it coasts on its
+    # prediction this long ("coasting"); consistent samples resume it, else a reset.
+    coast_max_s: float = .5
     # Split tracks consistent again (gate, heading, speed) this long: merged back.
     remerge_persist_s: float = 2.
     # Two tracks within this radius whose ids change within this window: WARN.
@@ -123,15 +132,13 @@ class InputConfig:
         for name in ('fallback_after_s', 'position_conflict_m', 'conflict_persist_s', 'srm_mismatch_m',
                      'assoc_gate_m', 'assoc_heading_tol_deg', 'assoc_speed_tol_mps', 'assoc_confirm_s',
                      'kin_speed_tol_mps', 'kin_heading_tol_deg', 'kin_persist_s', 'assoc_gate_k',
-                     'assoc_gate_min_m', 'assoc_gate_max_m', 'position_conflict_k', 'position_conflict_max_m',
-                     'tracker_noise_k', 'remerge_persist_s', 'rotation_sync_window_s', 'rotation_sync_radius_m'):
+                     'assoc_gate_min_m', 'assoc_gate_max_m', 'conflict_margin_m',
+                     'tracker_noise_k', 'coast_max_s', 'remerge_persist_s', 'rotation_sync_window_s', 'rotation_sync_radius_m'):
             value = getattr(self, name)
             if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f'input.{name} must be finite and positive')
         if self.assoc_gate_min_m > self.assoc_gate_max_m:
             raise ValueError('input.assoc_gate_min_m must not exceed input.assoc_gate_max_m')
-        if self.position_conflict_m > self.position_conflict_max_m:
-            raise ValueError('input.position_conflict_m must not exceed input.position_conflict_max_m')
 
     def enabled(self, source):
         return self.bsm_enabled if source == 'bsm' else self.srm_enabled
@@ -142,8 +149,8 @@ class InputConfig:
 
 
 class SourceTrack:
-    def __init__(self, timeout, time_config, shared_monitor):
-        self.tracker = EmergencyTracker(timeout=timeout)
+    def __init__(self, timeout, time_config, shared_monitor, coast_max_s=0.):
+        self.tracker = EmergencyTracker(timeout=timeout, coast_max_s=coast_max_s)
         self.base_noise = self.tracker.noise
         self.clock = StationClock(time_config, shared_monitor)
         self.last_receipt = -math.inf       # monotonic
@@ -154,7 +161,7 @@ class SourceTrack:
         self.link = None                    # 'id' (matched by id) | 'position' (associated)
         self.ids_seen = set()
         # SRM wrapper lat/lon track while the J2735 requestor position is the one used.
-        self.alt_tracker = EmergencyTracker(timeout=timeout)
+        self.alt_tracker = EmergencyTracker(timeout=timeout, coast_max_s=coast_max_s)
 
     def fresh(self, mono, limit):
         return mono-self.last_receipt <= limit
@@ -301,7 +308,7 @@ class StationInputs:
     def __init__(self, config, timeout, time_config, shared_monitor):
         self.c = config
         self.timeout, self.time_config, self.shared_monitor = timeout, time_config, shared_monitor
-        self.sources = {s: SourceTrack(timeout, time_config, shared_monitor) for s in SOURCES}
+        self.sources = {s: SourceTrack(timeout, time_config, shared_monitor, config.coast_max_s) for s in SOURCES}
         self.tracker = FusedTracker({s: v.tracker for s, v in self.sources.items()}, config.primary)
         self.intent = None                  # latest SRM intent (data only)
         self.intent_time = None
@@ -323,7 +330,7 @@ class StationInputs:
 
     def detach(self, source):
         """Drop ``source`` from this station (split): a fresh source in its place."""
-        fresh = SourceTrack(self.timeout, self.time_config, self.shared_monitor)
+        fresh = SourceTrack(self.timeout, self.time_config, self.shared_monitor, self.c.coast_max_s)
         self.sources[source] = fresh
         self.tracker.trackers[source] = fresh.tracker
         if self.tracker.active == source:
@@ -355,19 +362,21 @@ class StationInputs:
         return min(c.assoc_gate_max_m, max(c.assoc_gate_min_m, c.assoc_gate_k*max(sig))), 'bsm accuracy'
 
     def tracker_noise(self, source, obs_accuracy):
-        """GNSS noise tolerance for ``source``'s tracker: raised from the BSM accuracy."""
+        """GNSS noise tolerance for ``source``'s tracker: max(1 m, tracker_noise_k * sigma)
+        with sigma from the BSM accuracy: the message's own for a BSM; for the SRM (no
+        accuracy field) the track's latest BSM accuracy (the same vehicle's GNSS)."""
         base = self.sources[source].base_noise
-        if source != 'bsm' or not obs_accuracy:
+        acc = obs_accuracy if source == 'bsm' else self.accuracy()
+        if not acc:
             return base
-        return max(base, self.c.tracker_noise_k*obs_accuracy['semi_major_m'])
+        return max(base, self.c.tracker_noise_k*acc['semi_major_m'])
 
     def conflict_threshold(self):
-        """BSM/SRM conflict distance: position_conflict_m, raised with a poor BSM
-        accuracy to position_conflict_k * sigma (at most position_conflict_max_m)."""
-        c, a = self.c, self.accuracy()
-        if not a:
-            return c.position_conflict_m
-        return min(c.position_conflict_max_m, max(c.position_conflict_m, c.position_conflict_k*a['semi_major_m']))
+        """Effective BSM/SRM conflict distance of this track: max(position_conflict_m,
+        current gate + conflict_margin_m). It grows only with the gate (at most
+        assoc_gate_max_m + margin), so a real conflict is never hidden and the gate is
+        always below it."""
+        return max(self.c.position_conflict_m, self.gate()[0]+self.c.conflict_margin_m)
 
     # ------------------------------------------------------- reliability
     @property
@@ -379,8 +388,13 @@ class StationInputs:
             return 'source conflict (SRM J2735 position vs lat/lon)'
         return None
 
+    def coasting(self):
+        """Sources whose track is coasting over a rejected outlier."""
+        return [n for n, v in self.sources.items() if v.station_id is not None and v.tracker.coasting]
+
     def flags(self):
         return ((['source conflict'] if self.unreliable else [])
+                + [f'coasting ({n})' for n in self.coasting()]
                 + (['kinematics inconsistent'] if self.kinematics.active else []))
 
     @property
@@ -412,12 +426,20 @@ class StationInputs:
         tb = other.tracker.samples[-1][0]
         if abs(t-tb) > self.c.fallback_after_s:
             return None
-        est = other.tracker.estimate(tb)
-        if est is None:
-            return None
-        dt = t-tb
-        ox, oy = (est.x+est.vx*dt, est.y+est.vy*dt) if est.reliable else (est.x, est.y)
-        d = math.hypot(x-ox, y-oy)
+        # Smoothed positions of both sources at t (window mean moved along the velocity):
+        # single-sample GNSS noise must not interrupt a real conflict (sigma 2 m: raw
+        # samples flicker around the threshold) nor fake one.
+        lim = self.c.fallback_after_s
+        mine = self.sources[source].tracker.predict(t, lim)
+        theirs = other.tracker.predict(t, lim)
+        if theirs is None:
+            est = other.tracker.estimate(tb)
+            if est is None:
+                return None
+            dt = t-tb
+            theirs = (est.x+est.vx*dt, est.y+est.vy*dt) if est.reliable else (est.x, est.y)
+        mx, my = (mine[0], mine[1]) if mine is not None else (x, y)
+        d = math.hypot(mx-theirs[0], my-theirs[1])
         return self.conflict.update(d > self.conflict_threshold(), utc, round(d, 2))
 
     def check_mismatch(self, x, y, alt_xy, utc):
@@ -490,6 +512,7 @@ class StationInputs:
             sources[name] = dict(enabled=self.c.enabled(name), station_id=st.station_id, link=st.link,
                                  ids_seen=sorted(st.ids_seen), age_s=r(mono-st.last_receipt),
                                  fresh=st.fresh(mono, self.c.fallback_after_s), warm=st.warm(),
+                                 coasting=st.tracker.coasting, coasts=st.tracker.coasts,
                                  quality=dict(st.last_obs.quality) if st.last_obs else None,
                                  flags=list(st.last_obs.flags) if st.last_obs else [],
                                  time=self._clock_brief(st))

@@ -83,13 +83,13 @@
       assoc_confirm_s: 0.3        # old id silent this long before the new id takes over
       # Adaptive gate: a valid BSM coreData.accuracy (1 sigma semi-major axis) gives
       # gate = clamp(k * sigma, min, max); without it assoc_gate_m. The BSM/SRM conflict
-      # threshold rises to position_conflict_k * sigma (never below position_conflict_m).
+      # threshold per track is max(position_conflict_m, gate + conflict_margin_m).
       assoc_gate_k: 4.0
       assoc_gate_min_m: 2.0
       assoc_gate_max_m: 10.0
-      position_conflict_k: 5.0
-      position_conflict_max_m: 25.0
-      tracker_noise_k: 2.0        # BSM tracker GNSS noise tolerance: max(1 m, k * sigma)
+      conflict_margin_m: 3.0
+      tracker_noise_k: 2.0        # BSM (and the same track's SRM) tracker GNSS noise tolerance: max(1 m, k * sigma)
+      coast_max_s: 0.5            # an outlier coasts on the prediction this long before a reset
       remerge_persist_s: 2.0      # split tracks consistent this long: merged back (older identity)
       rotation_sync_window_s: 0.2 # two tracks within the radius changing ids within this: WARN
       rotation_sync_radius_m: 30.0

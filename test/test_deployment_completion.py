@@ -991,3 +991,15 @@ def test_published_orientation_rounding_pins_only_at_rounding_level(boundary, mo
     assert (status['state'] == 'PULLING_OVER') is accepted, (status['state'], status['reason'])
     if not accepted:
         assert status['reason'] == 'published route/modified goal failed verification'
+
+
+def test_every_test_file_is_registered_with_colcon():
+    """colcon test runs only the files registered in CMakeLists.txt (2026-12-05: two
+    files were silently missing)."""
+    import pathlib
+    import re
+    root = pathlib.Path(__file__).resolve().parent.parent
+    cmake = (root/'CMakeLists.txt').read_text()
+    registered = set(re.findall(r'ament_add_pytest_test\(\s*\S+\s+(test/test_\w+\.py)', cmake))
+    files = {f'test/{p.name}' for p in (root/'test').glob('test_*.py')}
+    assert files <= registered, sorted(files-registered)

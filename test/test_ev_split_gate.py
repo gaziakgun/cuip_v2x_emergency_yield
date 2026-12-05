@@ -184,12 +184,7 @@ def test_gate_scales_with_the_accuracy_and_is_clamped():
         assert inputs.gate() == (pytest.approx(gate), 'bsm accuracy')
     inputs.sources['bsm'].last_obs = SimpleNamespace(accuracy=dict(semi_major_m=1.))
     assert inputs.gate(dict(semi_major_m=2.))[0] == pytest.approx(8.)      # the larger one
-    assert inputs.conflict_threshold() == 10.                               # never below the default
-    inputs.sources['bsm'].last_obs = SimpleNamespace(accuracy=dict(semi_major_m=3.))
-    assert inputs.conflict_threshold() == 15.
-    inputs.sources['bsm'].last_obs = SimpleNamespace(accuracy=dict(semi_major_m=12.7))
-    assert inputs.conflict_threshold() == 25.
-    for bad in (dict(assoc_gate_min_m=11.), dict(assoc_gate_k=0.), dict(position_conflict_max_m=5.),
+    for bad in (dict(assoc_gate_min_m=11.), dict(assoc_gate_k=0.), dict(conflict_margin_m=0.),
                 dict(remerge_persist_s=-1.), dict(rotation_sync_radius_m=math.nan)):
         with pytest.raises(ValueError):
             InputConfig(**bad)
@@ -226,8 +221,8 @@ def test_simultaneous_rotation_of_two_nearby_vehicles_warns(corridor):
     log = simulate(coord, 20., two_vehicle_feed(3., 0., phase=0.))
     warned = rotation_warnings(coord, log)
     assert warned and warned[0].t == pytest.approx(8.3, abs=.4)
-    assert coord.warnings and 'stations 19 and 20' in coord.warnings[0][1]
-    assert sorted(coord.status(20.)['rotation_warning']['stations']) == [19, 20]
+    assert coord.warnings and 'stations 1019 and 1020' in coord.warnings[0][1]
+    assert sorted(coord.status(20.)['rotation_warning']['stations']) in ([1019, 1020], [2019, 2020])
 
 
 @pytest.mark.parametrize('lateral, longitudinal, phase', [(3., 0., 4.), (0., 80., 0.)])
@@ -245,7 +240,9 @@ def test_tracker_noise_tolerance_follows_the_bsm_accuracy():
     assert inputs.tracker_noise('bsm', None) == 1.
     assert inputs.tracker_noise('bsm', dict(semi_major_m=.3)) == 1.          # never below the default
     assert inputs.tracker_noise('bsm', dict(semi_major_m=2.)) == 4.
-    assert inputs.tracker_noise('srm', dict(semi_major_m=2.)) == 1.          # SRM unchanged
+    assert inputs.tracker_noise('srm', dict(semi_major_m=2.)) == 1.          # no BSM accuracy on the track
+    inputs.sources['bsm'].last_obs = SimpleNamespace(accuracy=dict(semi_major_m=2.))
+    assert inputs.tracker_noise('srm', None) == 4.                          # the track's BSM accuracy
 
 
 def test_prediction_survives_a_gnss_jump_reset():
@@ -274,3 +271,218 @@ def test_one_noisy_rotating_vehicle_stays_one_track_with_accuracy(corridor, sigm
     coord = coordinator(corridor)
     log = simulate(coord, 30., feed)
     assert all(e.keys == [19] for e in log[5:])
+
+
+# ------------------------------------- decision 1 (round 3): conflict threshold
+@pytest.mark.parametrize('sigma, gate, threshold', [
+    (None, 5., 10.), (.5, 2., 10.), (1., 4., 10.), (2., 8., 11.), (2.5, 10., 13.), (12.7, 10., 13.)])
+def test_conflict_threshold_is_max_of_default_and_gate_plus_margin(sigma, gate, threshold):
+    from cuip_v2x_emergency_yield.ev_time import TimeConfig, LatencyMonitor
+    from cuip_v2x_emergency_yield.input_fusion import StationInputs
+    inputs = StationInputs(InputConfig(), 1., TimeConfig(), LatencyMonitor(5.))
+    if sigma is not None:
+        inputs.sources['bsm'].last_obs = SimpleNamespace(accuracy=dict(semi_major_m=sigma))
+    assert inputs.gate()[0] == pytest.approx(gate)
+    assert inputs.conflict_threshold() == pytest.approx(threshold)
+    assert inputs.gate()[0] < inputs.conflict_threshold()          # never >=
+
+
+@pytest.mark.parametrize('k, margin', [(4., 3.), (10., .5), (1., 10.)])
+@pytest.mark.parametrize('sigma', [.1, .5, 1., 2., 5., 12.7])
+def test_gate_is_never_at_or_above_the_conflict_threshold(k, margin, sigma):
+    from cuip_v2x_emergency_yield.ev_time import TimeConfig, LatencyMonitor
+    from cuip_v2x_emergency_yield.input_fusion import StationInputs
+    c = InputConfig(assoc_gate_k=k, conflict_margin_m=margin, assoc_gate_max_m=20.)
+    inputs = StationInputs(c, 1., TimeConfig(), LatencyMonitor(5.))
+    inputs.sources['bsm'].last_obs = SimpleNamespace(accuracy=dict(semi_major_m=sigma))
+    assert inputs.gate()[0] < inputs.conflict_threshold()
+
+
+@pytest.mark.parametrize('sigma', [.5, 1., 2.])
+@pytest.mark.parametrize('seed', [1, 2, 3, 4, 5])
+def test_a_real_15_m_conflict_is_detected_under_gnss_noise(corridor, sigma, seed):
+    """BSM and SRM of one vehicle (same id), GNSS noise sigma on both, the SRM 15 m
+    ahead: unreliable within 2 s; the per-track threshold is in the status."""
+    import random
+    rnd = random.Random(seed)
+
+    def feed(t):
+        x = -500.+15.*t
+        return [(19, 'bsm', x+rnd.gauss(0., sigma), rnd.gauss(0., sigma), 90., 15., None, sigma),
+                (19, 'srm', x+15.+rnd.gauss(0., sigma), rnd.gauss(0., sigma), None, None, None)]
+    coord = coordinator(corridor)
+    simulate(coord, 6., feed)
+    onset = [ev[0] for ev in coord.events if ev[3] == 'unreliable']
+    assert onset and onset[0] <= 2.
+    st = coord.stations[19]
+    assert st.inputs.unreliable
+    tr = coord.status(6.)['tracks'][0]['inputs']
+    assert tr['position_conflict_m'] == max(10., tr['assoc_gate_m']+3.)
+    assert tr['assoc_gate_m'] < tr['position_conflict_m'] < 15.
+
+
+@pytest.mark.parametrize('sigma', [.5, 1., 2.])
+def test_no_conflict_from_noise_alone(corridor, sigma):
+    import random
+    rnd = random.Random(9)
+
+    def feed(t):
+        x = -500.+15.*t
+        return [(19, 'bsm', x+rnd.gauss(0., sigma), rnd.gauss(0., sigma), 90., 15., None, sigma),
+                (19, 'srm', x+rnd.gauss(0., sigma), rnd.gauss(0., sigma), None, None, None)]
+    coord = coordinator(corridor)
+    simulate(coord, 20., feed)
+    assert not [ev for ev in coord.events if ev[3] in ('unreliable', 'split')]
+
+
+# ------------------------------------------------- decision 3: coasting
+def test_tracker_coasts_over_an_outlier_and_resumes_without_reset():
+    from cuip_v2x_emergency_yield.emergency_tracker import EmergencyTracker
+    tr = EmergencyTracker(coast_max_s=.5)
+    for k in range(15):
+        tr.update(k*.1, 15.*k*.1, 0.)
+    gen = tr.generation
+    tr.update(1.5, 22.5+15., 0.)                  # 15 m outlier: rejected, coasting
+    assert tr.coasting and tr.generation == gen and tr.samples[-1][0] == pytest.approx(1.4)
+    assert tr.estimate(1.55) is not None          # still tracked while coasting
+    tr.update(1.6, 24., 0.)                       # consistent again
+    assert not tr.coasting and tr.generation == gen and tr.coast_resumed == 1
+    assert tr.samples[-1] == (1.6, 24., 0.)
+
+
+def test_coast_timeout_resets_and_starts_the_new_track_with_the_sample():
+    from cuip_v2x_emergency_yield.emergency_tracker import EmergencyTracker
+    tr = EmergencyTracker(coast_max_s=.5)
+    for k in range(15):
+        tr.update(k*.1, 15.*k*.1, 0.)
+    gen = tr.generation
+    for k in range(15, 21):                        # the position stays 15 m off (offset removed)
+        tr.update(k*.1, 15.*k*.1-15., 0.)
+        if k*.1-1.5 < .5-1e-9:
+            assert tr.coasting and tr.generation == gen, k
+    assert not tr.coasting and tr.generation != gen
+    assert tr.last_reset_reason.startswith('GNSS jump')
+    assert len(tr.samples) == 1 and tr.estimate(2.05) is not None     # no empty tick
+
+
+def test_legacy_tracker_still_resets_at_once():
+    from cuip_v2x_emergency_yield.emergency_tracker import EmergencyTracker
+    tr = EmergencyTracker()
+    for k in range(10):
+        tr.update(k*.1, 15.*k*.1, 0.)
+    tr.update(1., 15.+30., 0.)
+    assert not tr.samples and not tr.coasting
+
+
+def test_srm_jump_on_an_srm_only_track_coasts_with_no_untracked_tick(corridor):
+    """The re-merge run's 15 m SRM jump (offset removed) on the SRM-only track after a
+    split: the yield station is tracked on every tick (coasting, then a new track
+    generation), never 'not tracked'."""
+    coord = coordinator(corridor)
+    log = simulate(coord, 24., conflict_feed(offset_until=14.), yield_after_trigger=True)
+    around = [e for e in log if 13.5 <= e.t <= 17.]
+    assert all(e.active and e.d.reason != 'yield station not tracked' for e in around)
+    assert all(e.d.focus in (19, 1019) for e in around)
+    st = coord.stations[19]
+    assert st.inputs.sources['srm'].tracker.coasts >= 1
+    assert len(by_kind(coord, 'merged')) == 1
+
+
+def test_coasting_is_in_the_status(corridor):
+    coord = coordinator(corridor)
+    simulate(coord, 3., conflict_feed(rotate_at=math.inf, offset=0.))
+    st = coord.stations[19]
+    tr = st.inputs.sources['srm'].tracker
+    tr.update(3.05, tr.samples[-1][1]+40., 0.)
+    out = coord.status(3.1)['tracks'][0]
+    assert out['coasting'] == ['srm'] and out['inputs']['sources']['srm']['coasting']
+
+
+# -------------------------------- decision 2b: ambiguity prefers a split
+def noisy_pair_feed(seed, rotation, srm, phase=0., sigma=2., lateral=3.):
+    """Two vehicles side by side (``lateral`` m), BSM ids rotating simultaneously every
+    ``rotation`` s (shifted by ``phase``), white noise sigma on every position and the
+    BSM accuracy = sigma; optionally their SRMs (stable ids)."""
+    import random
+    rnd = random.Random(seed)
+
+    def feed(t):
+        def n():
+            return rnd.gauss(0., sigma)
+        x, k = -500.+15.*t, int((t+phase)//rotation)
+        out = [(19+1000*k, 'bsm', x+n(), n(), 90., 15., None, sigma),
+               (20+1000*k, 'bsm', x+n(), lateral+n(), 90., 15., None, sigma)]
+        if srm:
+            out += [(19, 'srm', x+n(), n(), None, None, None), (20, 'srm', x+n(), lateral+n(), None, None, None)]
+        return out
+    return feed
+
+
+def first_triggers(corridor, feed, seconds=22.):
+    """(first trigger time per vehicle (id % 1000), coordinator, log) with a yield
+    started on the first trigger."""
+    coord = coordinator(corridor)
+    first, orig = {}, coord.step
+
+    def step(now, *a, **kw):
+        d = orig(now, *a, **kw)
+        for e in coord.entries:
+            st = coord.stations.get(e.station)
+            if e.trigger and st is not None:
+                for lin in {i % 1000 for src in ('bsm', 'srm') for i in st.inputs.sources[src].ids_seen}:
+                    first.setdefault(lin, now)
+        return d
+    coord.step = step
+    log = simulate(coord, seconds, feed, yield_after_trigger=True)
+    return first, coord, log
+
+
+@pytest.mark.parametrize('srm, phase', [(True, 0.), (False, 0.), (False, .6), (False, 1.2)])
+@pytest.mark.parametrize('seed', [1, 2, 3, 4, 5])
+def test_two_vehicles_sigma_2_rotating_together_3_m_apart(corridor, srm, phase, seed):
+    """sigma 2 m, 3 m lateral, simultaneous rotations every 6 s (one 0.6 - 1.2 s before
+    the ideal trigger at ~18.3 s: the worst case for re-settling). No wrong merge, both
+    vehicles trigger, at most 1.5 s later than with stable ids."""
+    base, _, _ = first_triggers(corridor, noisy_pair_feed(seed, 1e9, srm))
+    got, coord, log = first_triggers(corridor, noisy_pair_feed(seed, 6., srm, phase))
+    for st in coord.stations.values():
+        assert len({i % 1000 for src in ('bsm', 'srm') for i in st.inputs.sources[src].ids_seen}) <= 1
+    assert [e for e in coord.events if e[3] == 'ambiguous']
+    assert set(got) == {19, 20} == set(base)
+    for lin in (19, 20):
+        assert got[lin]-base[lin] <= 1.5, (lin, got[lin], base[lin])
+    assert all(e.active and e.d.reason != 'yield station not tracked' for e in log if e.t > max(got.values())+.2)
+
+
+def test_yield_follows_a_successor_after_an_ambiguous_rotation(corridor):
+    """BSM only, yield active on track 19; the next simultaneous rotation opens new
+    tracks (ambiguous): once 19 is silent the yield is handed to the most threatening
+    successor, never 'not tracked'."""
+    got, coord, log = first_triggers(corridor, noisy_pair_feed(1, 6., False, sigma=.5), seconds=21.)
+    hand = [e for e in coord.events if e[3] == 'yield handover']
+    assert hand and hand[0][0] > 18.
+    assert all(e.d.reason != 'yield station not tracked' for e in log if e.active)
+    assert log[-1].active and log[-1].d.focus in coord.stations
+
+
+def test_no_merge_while_a_third_track_is_inside_the_gate(corridor):
+    """3 m apart with SRMs, sigma 1 m (gate 4 m): after the ambiguous rotation the
+    BSM-only tracks never merge back while the other vehicle is inside the gate."""
+    coord = coordinator(corridor)
+    simulate(coord, 20., noisy_pair_feed(2, 8., True, sigma=1.))
+    assert [e for e in coord.events if e[3] == 'ambiguous']
+    assert not [e for e in coord.events if e[3] == 'merged']
+    blocked = [f for f in coord.remerge.values() if isinstance(f.value, dict) and 'ambiguous' in f.value]
+    assert blocked
+
+
+def test_ambiguity_clears_and_split_tracks_merge_back(corridor):
+    """Two vehicles 20 m apart (outside the gate, inside the rotation radius) rotating
+    together: split (simultaneous rotation), then merged back once the WARN has aged."""
+    coord = coordinator(corridor)
+    log = simulate(coord, 30., two_vehicle_feed(0., 20., 0., 1, 0.))
+    amb = [e for e in coord.events if e[3] == 'ambiguous']
+    merged = [e for e in coord.events if e[3] == 'merged']
+    assert amb and merged and merged[0][0] - amb[0][0] >= 2.
+    assert sorted(e[1] for e in merged[:2]) == [19, 20]
+    assert all(e.keys == [19, 20] for e in log if 14. <= e.t < 16.)

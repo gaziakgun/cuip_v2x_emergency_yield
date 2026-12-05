@@ -168,22 +168,47 @@ def two_vehicle_feed(lateral, longitudinal, sigma=0., seed=1, phase=0., rotation
     return feed
 
 
+def lineages(st):
+    return {i % 1000 for src in ('bsm', 'srm') for i in st.inputs.sources[src].ids_seen}
+
+
+def assert_no_wrong_merge(coord, log, mono=None):
+    """No track ever holds ids of both vehicles (checked on the final tracks, which
+    include every merge), and both vehicles still have a live track."""
+    for st in coord.stations.values():
+        assert len(lineages(st)) <= 1, (st.id, lineages(st))
+    mono = log[-1].t+.09 if mono is None else mono
+    live = {next(iter(lineages(st))) for st in coord.stations.values()
+            if lineages(st) and st.present_sources(mono, 1.)}
+    assert live == {19, 20}
+
+
 def assert_two_lineages(coord, log):
-    assert all(e.keys == [19, 20] for e in log[5:])
+    assert_no_wrong_merge(coord, log)
+    assert sorted(coord.stations) == [19, 20]
     for key, st in coord.stations.items():
-        assert {i % 1000 for i in st.inputs.sources['bsm'].ids_seen} == {key}      # no swap
-        assert st.inputs.sources['srm'].ids_seen == {key}
+        assert lineages(st) == {key}
 
 
 @pytest.mark.parametrize('lateral, longitudinal', [(3., 0.), (0., 8.)])
 @pytest.mark.parametrize('sigma, seed', [(0., 1), (.5, 1), (.5, 4), (1., 2)])
 @pytest.mark.parametrize('phase', [0., 4.])
 def test_two_rotating_vehicles_stay_separate(corridor, lateral, longitudinal, sigma, seed, phase):
-    """Simultaneous (phase 0) and staggered rotations, with GNSS noise: one noisy sample
-    must not swap the ids (the decision uses every buffered sample, jointly)."""
+    """Simultaneous (phase 0) and staggered rotations, with GNSS noise: never a wrong
+    merge. Ambiguous id changes (another track inside the gate, or a simultaneous
+    rotation nearby) open a new track instead of joining (2026-12-05 decision 2b);
+    8 m apart (outside the 5 m gate) the split tracks merge back once it has cleared."""
     coord = coordinator(corridor)
     log = simulate(coord, 34., two_vehicle_feed(lateral, longitudinal, sigma, seed, phase))
-    assert_two_lineages(coord, log)
+    assert_no_wrong_merge(coord, log)
+    if longitudinal == 8. and phase == 4.:
+        assert sorted(coord.stations) == [19, 20] and not [e for e in coord.events if e[3] == 'ambiguous']
+    if longitudinal == 8. and phase == 0.:
+        assert [e for e in coord.events if e[3] == 'ambiguous'] and [e for e in coord.events if e[3] == 'merged']
+        assert all(e.keys == [19, 20] for e in log if 30. <= e.t < 32.)    # merged back before the next rotation
+    if lateral == 3.:
+        assert [e for e in coord.events if e[3] == 'ambiguous']
+        assert not [e for e in coord.events if e[3] == 'merged']           # never while 3 m apart
 
 
 def test_focus_does_not_alternate_between_two_vehicles_with_equal_tau(corridor):

@@ -184,18 +184,32 @@ flag: `measured`, `derived` or `missing`. Observations are fused per vehicle
   re-settle or re-trigger.
 - **Adaptive gate:** with a valid BSM `coreData.accuracy` (1 sigma semi-major axis) the gate
   is `clamp(input.assoc_gate_k * sigma, input.assoc_gate_min_m, input.assoc_gate_max_m)`
-  (4 x sigma in [2, 10] m); the BSM/SRM conflict threshold rises to
-  `input.position_conflict_k * sigma` (never below 10 m, at most 25 m) and the BSM tracker's
-  noise tolerance to `input.tracker_noise_k * sigma` (never below 1 m). Without an accuracy
-  (absent or "unavailable"): the fixed 5 m gate. Status per track: `inputs.assoc_gate_m`,
-  `gate_basis`, `bsm_accuracy`.
+  (4 x sigma in [2, 10] m), and the tracker noise tolerance of the track's BSM and SRM to
+  `input.tracker_noise_k * sigma` (never below 1 m). Without an accuracy (absent or
+  "unavailable"): the fixed 5 m gate. The conflict threshold per track is
+  `max(input.position_conflict_m, gate + input.conflict_margin_m)` (10 m; 3 m), so the gate is
+  always below it and a real conflict is never hidden. Status per track:
+  `inputs.assoc_gate_m`, `gate_basis`, `bsm_accuracy`, `position_conflict_m`.
+- **Ambiguous association prefers a split:** an id change while another track is inside
+  the gate, more than one candidate track inside the gate, or another id change nearby at
+  the same time (simultaneous rotation) opens a new track instead of joining one (event
+  "ambiguous"). The tracks it could belong to become re-merge partners; no merge while a
+  third live track is inside the gate or a simultaneous-rotation WARN is younger than
+  `remerge_persist_s`. If an active yield's track falls silent this way, the yield follows
+  the most threatening new track ("yield handover").
+- **Coasting:** a position outlier (e.g. a 15 m jump) does not reset a source track: it
+  coasts on its prediction for up to `input.coast_max_s` (0.5 s) (status `coasting`, flag
+  "coasting (srm)"); consistent samples resume it, otherwise it resets and the sample
+  starts the new track. The track stays tracked meanwhile (no "not tracked", no SRM-timeout
+  hold).
 - **Simultaneous rotation:** two tracks within `input.rotation_sync_radius_m` (30 m) whose
   ids change within `input.rotation_sync_window_s` (0.2 s) log a WARN and show
   "simultaneous ID rotation nearby" in the status flags (10 s) and `rotation_warning`.
 - **Source selection:** kinematics and time come from `input.primary` (default `bsm`)
   while it is fresh. After `input.fallback_after_s` (0.5 s) without it, they come from the
   other source.
-- **Source conflict** (BSM and SRM > 10 m apart for `input.conflict_persist_s`, 1 s): if the
+- **Source conflict** (smoothed BSM and SRM positions more than the per-track threshold
+  apart for `input.conflict_persist_s`, 1 s): if the
   ids are not guaranteed identical, the sources are split into two tracks. If they are
   identical, the track is UNRELIABLE: the trigger uses the more threatening position, and an
   active yield is never released while it lasts (only when the conflict resolves or by
@@ -231,8 +245,10 @@ flag: `measured`, `derived` or `missing`. Observations are fused per vehicle
     SRM stationID, or a mapping is provided);
   - if policy requires rotation: each vehicle rotates **independently, with randomized
     timing**, never fleet-synchronized. Two nearby vehicles that rotate at the same moment
-    can swap identities when they are close (see the separation sweep in
-    `EV_CLASSIFIER.md`); the node warns ("simultaneous ID rotation nearby").
+    become ambiguous (split into new tracks, re-settling; see the separation sweep in
+    `EV_CLASSIFIER.md`); the node warns ("simultaneous ID rotation nearby");
+  - **hard precondition for stage 4 when the measured BSM sigma (VEHICLE_TEST_PLAN stage 3b)
+    is above 1 m:** stable IDs OR independently randomized rotation timing.
   The position association is a fallback only.
 - **SRM, optional fields to request:** `timeStamp`/`second`, `requestor.position.position`,
   `heading`, `speed`, `outBoundLane`.

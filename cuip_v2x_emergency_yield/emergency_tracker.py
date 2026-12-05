@@ -35,8 +35,15 @@ class Track:
 
 
 class EmergencyTracker:
-    def __init__(self, timeout=1.0, window=1.5, max_speed=55.0, noise=1.0):
+    def __init__(self, timeout=1.0, window=1.5, max_speed=55.0, noise=1.0, coast_max_s=0.):
         self.timeout, self.window, self.max_speed, self.noise = timeout, window, max_speed, noise
+        # > 0: an outlier (GNSS jump) does not reset the track; it coasts on its
+        # prediction for up to this long (0: legacy, reset at once).
+        self.coast_max_s = coast_max_s
+        self.coast_since = None        # time of the first rejected sample while coasting
+        self.last_seen = None          # time of the latest sample, accepted or rejected
+        self.coasts = 0                # coasting episodes (status)
+        self.coast_resumed = 0         # episodes that ended with consistent samples
         self.samples = deque()
         self.generation = next(_GENERATIONS)
         self.reported = None      # (time, vx, vy) of the latest SRM heading/speed
@@ -60,6 +67,11 @@ class EmergencyTracker:
         self.started = None
         self.count = 0
         self.before_jump = None
+        self.coast_since = None
+
+    @property
+    def coasting(self):
+        return self.coast_since is not None
 
     def update(self, now, x, y, reported=None, measured=None):
         """Add a sample. ``reported``: optional map-frame (vx, vy) from the message.
@@ -78,14 +90,30 @@ class EmergencyTracker:
                 return
             if dt < 0 or dt > self.timeout:
                 self.reset('track time discontinuity/SRM gap')
+            elif self.coast_since is not None:
+                # Coasting: a sample consistent with the prediction (one-step tolerance)
+                # resumes the track; none within coast_max_s: reset, this sample starts
+                # the new track (no empty tick).
+                pred = self.predict(now, self.coast_max_s+self.timeout)
+                step = now-(self.last_seen if self.last_seen is not None else t)
+                if pred is not None and math.hypot(x-pred[0], y-pred[1]) <= self.max_speed*max(step, 0.)+self.noise:
+                    self.coast_since = None
+                    self.coast_resumed += 1
+                elif now-self.coast_since >= self.coast_max_s:
+                    self._jump_reset(t)
+                else:
+                    self.last_seen = now
+                    return
             elif math.hypot(x-px, y-py) > self.max_speed*dt + self.noise:
-                snap = self.predict(t)
-                self.reset('GNSS jump; reacquiring track')
-                # Association only (``predict``): a single noise outlier must not erase
-                # where the vehicle was going (an id rotation right after it).
-                self.before_jump = (t, snap) if snap is not None else None
+                if self.coast_max_s > 0:
+                    self.coast_since = now
+                    self.coasts += 1
+                    self.last_seen = now
+                    return                 # rejected outlier: coast on the prediction
+                self._jump_reset(t)
                 # Do not retain the outlier as a valid new track.
                 return
+        self.last_seen = now
         self.samples.append((now, x, y))
         if self.started is None:
             self.started = now
@@ -100,6 +128,13 @@ class EmergencyTracker:
         while len(self.samples) > 2 and now-self.samples[0][0] > self.window:
             self.samples.popleft()
 
+    def _jump_reset(self, t):
+        snap = self.predict(t)
+        self.reset('GNSS jump; reacquiring track')
+        # Association only (``predict``): a single noise outlier must not erase
+        # where the vehicle was going (an id rotation right after it).
+        self.before_jump = (t, snap) if snap is not None else None
+
     def shift(self, dt):
         """Shift every stored sample time by ``dt`` (time-base change)."""
         if dt and math.isfinite(dt):
@@ -110,12 +145,17 @@ class EmergencyTracker:
                 self.reported = (self.reported[0]+dt,)+self.reported[1:]
             if self.measured is not None:
                 self.measured = (self.measured[0]+dt,)+self.measured[1:]
+            if self.coast_since is not None:
+                self.coast_since += dt
+            if self.last_seen is not None:
+                self.last_seen += dt
 
     def diagnostics(self):
         return dict(sample_count=len(self.samples),
                     span_s=self.samples[-1][0]-self.samples[0][0] if self.samples else 0.,
                     residual_m=self.residual, duplicate_timestamps=self.duplicate_timestamps,
-                    reason=self.reason, last_reset_reason=self.last_reset_reason)
+                    reason=self.reason, last_reset_reason=self.last_reset_reason,
+                    coasting=self.coasting, coasts=self.coasts, coast_resumed=self.coast_resumed)
 
     def predict(self, now, max_ahead_s=1.):
         """Smoothed (x, y, vx, vy) at ``now`` for association: the mean of the sample

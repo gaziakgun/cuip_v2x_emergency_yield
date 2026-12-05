@@ -104,15 +104,41 @@ alone decides.
 - **adaptive gate** (2026-12-05): with a valid BSM `coreData.accuracy` (1 sigma, semi-major
   axis = worst direction; semi-minor and orientation are parsed and shown but not used)
   the gate is `clamp(assoc_gate_k * sigma, assoc_gate_min_m, assoc_gate_max_m)` (4, 2 m,
-  10 m), using the larger of the track's and the new observation's accuracy. The BSM/SRM
-  conflict threshold becomes `clamp(position_conflict_k * sigma, position_conflict_m,
-  position_conflict_max_m)` (5; 10 m; 25 m) and the BSM tracker's GNSS noise tolerance
-  (jump check and velocity residual) `max(1 m, tracker_noise_k * sigma)` (2). After a
-  GNSS-jump reset the association still predicts from the last state before the jump
-  (one outlier must not lose a rotation). Accuracy missing or "unavailable": the fixed
-  defaults (5 m gate, 10 m conflict, 1 m tracker noise). Status per track:
-  `inputs.assoc_gate_m`, `gate_basis` (`bsm accuracy` / `default`), `bsm_accuracy`,
-  `bsm_tracker_noise_m`, `position_conflict_m`;
+  10 m), using the larger of the track's and the new observation's accuracy. The GNSS
+  noise tolerance (jump check and velocity residual) of the track's BSM tracker, and of its
+  SRM tracker (no accuracy field; the same vehicle's GNSS), is `max(1 m, tracker_noise_k *
+  sigma)` (2). After a GNSS-jump reset the association still predicts from the last state
+  before the jump (one outlier must not lose a rotation). Accuracy missing or
+  "unavailable": the fixed defaults (5 m gate, 1 m tracker noise). **Conflict threshold**
+  per track (round 3): `max(position_conflict_m, gate + conflict_margin_m)` (10 m; 3 m):
+  it grows only with the gate (at most 13 m), so the gate is always below it and a real
+  conflict is never hidden. The conflict compares the smoothed positions of both sources
+  (window mean moved along the velocity): at sigma 2 m raw samples flicker around the
+  threshold and delayed a real 15 m conflict by up to 7 s (smoothed: 1.0-1.9 s, 10/10
+  seeds; no false conflict from noise alone). Status per track: `inputs.assoc_gate_m`,
+  `gate_basis` (`bsm accuracy` / `default`), `bsm_accuracy`, `bsm_tracker_noise_m`,
+  `position_conflict_m`;
+- **ambiguous association prefers a split** (round 3): ambiguous = an id change while
+  another track is inside the gate, more than one candidate track inside the gate, or
+  another id change (or new id) within `rotation_sync_window_s` and
+  `rotation_sync_radius_m` (a simultaneous rotation). Then a new track is opened instead of
+  joining (event "ambiguous"); an id that is the same as the other source's (identity)
+  is never ambiguous. The candidates become the new track's re-merge partners; a merge is
+  blocked while a third live track is inside the gate of either or a simultaneous-rotation
+  WARN involving them is younger than `remerge_persist_s`, then the normal re-merge rule
+  applies. If the active yield's track falls silent this way, the yield is handed to its
+  most threatening successor ("yield handover"; not a merge). Sim-free check (sigma 2 m,
+  3 m lateral, simultaneous rotations every 6 s, BSM only, rotation phase swept): no wrong
+  merge, both vehicles trigger, worst re-settling delay 0.9 s (rotation 0.9 s before the
+  ideal trigger); with SRMs the SRM-only old tracks trigger 0.3-3.3 s EARLY (noisy derived
+  speed, conservative);
+- **coasting** (round 3): a position outlier (jump beyond the one-step tolerance) does not
+  reset a source track: it coasts on the prediction for up to `coast_max_s` (0.5 s) (status
+  `coasting`, flag "coasting (src)"); a sample within the one-step tolerance of the
+  prediction resumes it without a reset; otherwise it resets and that sample starts the new
+  generation (no empty tick). The track stays tracked: no "not tracked", no SRM-timeout
+  hold, no class or generation change while coasting. The legacy (classifier off) tracker
+  is unchanged (reset at once);
 - **simultaneous rotation warning:** two tracks within `rotation_sync_radius_m` (30 m) whose
   ids change within `rotation_sync_window_s` (0.2 s; the time the new ids first appeared)
   log a WARN and add "simultaneous ID rotation nearby: stations A and B ..." to the
@@ -139,7 +165,9 @@ at sigma 2 m the fixed tolerances lose a single rotating vehicle in half the see
 tracker's 1 m noise tolerance resets it on noise "jumps" and the 5 m gate misses).
 Simultaneous rotations need roughly 3 sigma lateral and 2 sigma longitudinal; staggered
 rotations are not separation-limited. Measure sigma on the vehicle (VEHICLE_TEST_PLAN
-stage 3b) before relying on rotation.
+stage 3b) before relying on rotation. (Sweep from round 2, before the ambiguity rule:
+there, "fail" meant a possible id swap; with the ambiguity rule closer vehicles are split
+into new tracks instead, so no swap, at the cost of re-settling.)
 
 **Fusion (`input_fusion.py`):** each source has its own clock and tracker.
 - Kinematics and time come from `input.primary` (default `bsm`) while it is fresh
@@ -195,8 +223,12 @@ stage 3b) before relying on rotation.
     the SRM stationID is provided);
   - if rotation is required by policy: each vehicle rotates **independently, with
     randomized timing**, never fleet-synchronized. Simultaneous rotations of two nearby
-    vehicles are the case that can swap identities (separation sweep above); the node
-    warns "simultaneous ID rotation nearby";
+    vehicles are the ambiguous case (separation sweep above; the node now splits them
+    into new tracks that must re-settle) and the node warns "simultaneous ID rotation
+    nearby";
+  - **hard deployment precondition for stage 4 when the BSM sigma measured in
+    VEHICLE_TEST_PLAN stage 3b is above 1 m:** stable IDs OR independently randomized
+    rotation timing (an explicit stage-4 entry criterion);
   - the position association is a fallback only.
 - **SRM, optional fields to request upstream:**
   - `timeStamp`/`second`/`sequenceNumber`;

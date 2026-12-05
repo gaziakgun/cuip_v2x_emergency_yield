@@ -172,6 +172,7 @@ class EvCoordinator:
         self.remerge = {}       # (older key, younger key) -> PersistentFlag
         self.id_changes = []    # (mono the new id appeared, key, source, new id): rotation sync check
         self.rotation_warning = None    # dict(time, stations, text) of the last simultaneous rotation
+        self.successors = {}    # key -> keys of tracks opened instead of joining it (ambiguity)
         self.warnings = []      # (time, text) for WARN logging (drained by the node)
 
     # ------------------------------------------------------------- input
@@ -211,6 +212,9 @@ class EvCoordinator:
             st.split_partners.discard(key)
         for pair in [p for p in self.remerge if key in p]:
             del self.remerge[pair]
+        self.successors.pop(key, None)
+        for v in self.successors.values():
+            v.discard(key)
 
     def resolve(self, key):
         """The current key of a track that may have been merged into another."""
@@ -290,26 +294,45 @@ class EvCoordinator:
         ready = [k for k, p in self.pending.items() if mono-p['first_mono'] >= confirm]
         if not ready:
             return
-        pairs = []
+        pairs, ambiguous = [], {}
         for k in ready:
-            p, source = self.pending[k], k[0]
+            p, (source, sid) = self.pending[k], k
+            if self.alias.get(('srm' if source == 'bsm' else 'bsm', sid)) in self.stations:
+                continue                 # the same id on the other source: identity, not ambiguous
+            inside = []
             for st in self.stations.values():
-                if st.inputs.sources[source].last_receipt > p['first_mono']:
-                    continue            # its id of this source is still talking
+                if st.inputs.sources[source].station_id == sid:
+                    continue
                 dists = [self._match(st, args[0], args[1], args[2], args[3]) for args in p['buffer']]
                 ok = [d for d in dists if d is not None]
                 if ok and 2*len(ok) >= len(dists):           # a majority of the samples match
-                    pairs.append((sum(ok)/len(ok), k, st.id))
+                    inside.append(st)
+                    if st.inputs.sources[source].last_receipt <= p['first_mono']:
+                        pairs.append((sum(ok)/len(ok), k, st.id))      # its id of this source fell silent
+            last = p['buffer'][-1]
+            if len(inside) > 1:
+                ambiguous[k] = (inside, f'{len(inside)} tracks inside the gate')
+            elif inside and self._simultaneous(p['first_mono'], last[1], last[2], k):
+                ambiguous[k] = (inside, 'another id change nearby at the same time')
         joined, used = {}, set()
         for cost, k, key in sorted(pairs, key=lambda a: a[0]):
-            if k not in joined and key not in used:
+            if k not in joined and k not in ambiguous and key not in used:
                 joined[k] = (key, cost)
                 used.add(key)
         for k in ready:
             p = self.pending.pop(k)
             source, sid = k
             ros_now = p['buffer'][0][3]
-            if k in joined:
+            same = self.alias.get(('srm' if source == 'bsm' else 'bsm', sid))
+            if same in self.stations:
+                st = self.stations[same]          # the same id on the other source: identity wins
+                self._bind(st, source, sid, 'id', ros_now)
+            elif k in ambiguous:
+                inside, why = ambiguous[k]
+                st = self._ambiguous_new(source, sid, inside, why, ros_now, p['first_mono'], protected)
+                if st is None:
+                    continue
+            elif k in joined:
                 key, cost = joined[k]
                 st = self.stations[key]
                 self._bind(st, source, sid, 'position', ros_now,
@@ -327,6 +350,42 @@ class EvCoordinator:
                 self._bind(st, source, sid, 'id', ros_now)
             for args in p['buffer']:
                 self._ingest_into(st, *args)
+
+    def _simultaneous(self, mono, x, y, key):
+        """Another id change (or another new id still pending) within
+        ``rotation_sync_window_s`` of ``mono`` and ``rotation_sync_radius_m`` of (x, y)."""
+        c = self.input_config
+        for k, p in self.pending.items():
+            if k[1] != key[1] and abs(p['first_mono']-mono) <= c.rotation_sync_window_s:
+                b = p['buffer'][-1]
+                if math.hypot(b[1]-x, b[2]-y) <= c.rotation_sync_radius_m:
+                    return True
+        for ch in self.id_changes:
+            if abs(ch[0]-mono) <= c.rotation_sync_window_s and ch[3] != key[1]:
+                st = self.stations.get(self.resolve(ch[1]))
+                t = st.tracker.estimate(st.tracker.samples[-1][0]) if st is not None and st.tracker.samples else None
+                if t is not None and math.hypot(t.x-x, t.y-y) <= c.rotation_sync_radius_m:
+                    return True
+        return False
+
+    def _ambiguous_new(self, source, sid, inside, why, ros_now, mono, protected=()):
+        """Ambiguous association: a new track instead of joining (prefer a split over a
+        wrong merge). The tracks it could belong to become its re-merge partners (merged
+        back once the ambiguity has cleared) and predecessors for the yield handover."""
+        st = self._new_station(sid, protected)
+        if st is None:
+            return None
+        self._bind(st, source, sid, 'id', ros_now)
+        for other in inside:
+            if other.id != st.id:
+                st.split_partners.add(other.id)
+                other.split_partners.add(st.id)
+                self.successors.setdefault(other.id, set()).add(st.id)
+        self.id_changes.append((mono, st.id, source, sid))
+        self.events.append((ros_now, st.id, f'{source} id {sid}', 'ambiguous',
+                            f'ambiguous association ({why}: {sorted(o.id for o in inside)}); new track '
+                            f'{st.id}, no merge while ambiguous'))
+        return st
 
     def ingest(self, obs, x, y, ros_now, mono_now, host_synced, protected=(), alt_xy=None):
         """Add one observation at map position (x, y) (``alt_xy``: the SRM wrapper
@@ -351,7 +410,20 @@ class EvCoordinator:
             st = self.stations[key]
             self._bind(st, source, sid, 'id', ros_now)
             return self._ingest_into(st, *args)
+        if (other, sid) in self.pending:
+            # The same id is pending on the other source: wait with it; it then resolves
+            # by identity (same id), never as a separate or ambiguous vehicle.
+            p = self.pending[(other, sid)]
+            self.pending[(source, sid)] = dict(key=p['key'], first_mono=p['first_mono'], buffer=[args], d=p['d'])
+            return True, 'association pending'
         cands = self._candidates(obs, x, y, ros_now)
+        if len(cands) > 1 or (cands and self._simultaneous(mono_now, x, y, (source, sid))):
+            why = (f'{len(cands)} tracks inside the gate' if len(cands) > 1
+                   else 'another id change nearby at the same time')
+            st = self._ambiguous_new(source, sid, [c[1] for c in cands], why, ros_now, mono_now, protected)
+            if st is None:
+                return self._reject(source, f'station {sid}: max_tracks reached')
+            return self._ingest_into(st, *args)
         if cands:
             d, st = cands[0]
             slot = st.inputs.sources[source]
@@ -384,6 +456,11 @@ class EvCoordinator:
             return None
         for k in moved:
             self.alias[k] = new.id
+        # The moved source is the new track's own (by id), whichever sample set off the
+        # split (with smoothed positions the onset may come on the other source's sample).
+        slot = new.inputs.sources[source]
+        slot.station_id, slot.link = sid, 'id'
+        slot.ids_seen.add(sid)
         st.split_partners.add(new.id)
         new.split_partners.add(st.id)
         self.events.append((ros_now, st.id, 'inputs', 'split',
@@ -579,6 +656,17 @@ class EvCoordinator:
             st.entry = e
             entries.append(e)
         self.entries = entries
+        if yield_active and yield_station is not None and not any(e.station == yield_station for e in entries):
+            # The yield track went silent after an ambiguous id change: the yield follows
+            # the most threatening track opened in its place (handover, not a merge).
+            succ = [e for e in entries if e.station in self.successors.get(yield_station, ())]
+            if succ:
+                best = min(succ, key=lambda e: (not e.trigger, e.tau, e.facts.distance))
+                self.renamed[yield_station] = best.station
+                self.events.append((now, best.station, f'yield station {yield_station}', 'yield handover',
+                                    f'track {yield_station} silent after an ambiguous id change; the yield '
+                                    f'follows track {best.station} (most threatening successor)'))
+                yield_station = best.station
         prev = self.decision.focus if self.decision is not None else None
         prev = self.resolve(prev) if prev is not None else None
         self.decision = arbitrate(entries, yield_active, yield_station, self.trigger_config, prev)
@@ -658,9 +746,32 @@ class EvCoordinator:
             if older is None or younger is None:
                 continue
             ok, detail = self._consistent(older, younger, now, mono)
+            if ok:
+                blocker = self._merge_blocker(older, younger, now, mono)
+                if blocker:
+                    ok, detail = False, dict(detail, ambiguous=blocker)
             flag = self.remerge.setdefault((older_id, younger_id), PersistentFlag(self.input_config.remerge_persist_s))
             if flag.update(ok, now, detail) == 'onset':
                 self._merge(older, younger, now, mono, detail)
+
+    def _merge_blocker(self, a, b, now, mono):
+        """Why merging ``a`` and ``b`` would still be ambiguous (None: clear): a third
+        live track inside the gate of either, or a recent simultaneous-rotation WARN."""
+        w = self.rotation_warning
+        if w and now-w['time'] <= self.input_config.remerge_persist_s and {a.id, b.id} & set(w['stations']):
+            return 'simultaneous id rotation'
+        for st in (a, b):
+            p = st.tracker.predict(now, self.c.max_extrapolation_s)
+            if p is None:
+                continue
+            gate = st.inputs.gate()[0]
+            for o in self.stations.values():
+                if o.id in (a.id, b.id) or not o.present_sources(mono, self.c.srm_timeout_s):
+                    continue
+                q = o.tracker.predict(now, self.c.max_extrapolation_s)
+                if q is not None and math.hypot(p[0]-q[0], p[1]-q[1]) <= max(gate, o.inputs.gate()[0]):
+                    return f'track {o.id} inside the gate'
+        return None
 
     def _merge(self, older, younger, now, mono, detail):
         moved = []
@@ -822,7 +933,7 @@ class EvCoordinator:
                 late_detection=st.late_detection, time=st.inputs.active_source.clock.status(), settle=st.settle,
                 srm_age_s=r(mono-st.last_receipt) if math.isfinite(st.last_receipt) else None,
                 inputs=self._inputs_status(st, mono, f.velocity_source if f else None),
-                unreliable=st.inputs.unreliable, unconfirmed=st.unconfirmed,
+                unreliable=st.inputs.unreliable, unconfirmed=st.unconfirmed, coasting=st.inputs.coasting(),
                 split_partners=sorted(st.split_partners), flags=e.flags if e else st.inputs.flags(),
                 position_sources=e.sources if e is not None else None,
                 class_changes=st.classifier.transitions, history=st.classifier.state.history[-6:]))
