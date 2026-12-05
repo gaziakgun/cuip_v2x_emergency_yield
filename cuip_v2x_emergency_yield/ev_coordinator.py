@@ -14,7 +14,7 @@ coordinator reports ``available = False``; the node then keeps the distance
 rule for every station (fail-safe: nothing is ignored).
 """
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 from .ev_time import TimeConfig, LatencyMonitor
@@ -78,7 +78,7 @@ def settle_state(c, now, started, count, speeds):
 
 @dataclass(frozen=True)
 class CoordinatorConfig:
-    max_tracks: int = 8
+    max_tracks: int = 16
     srm_timeout_s: float = 1.
     max_extrapolation_s: float = 1.
     lost_forget_s: float = 10.
@@ -126,6 +126,9 @@ class Station:
         self.created = c._created_seq           # creation order: the older identity survives a re-merge
         self.split_partners = set()         # keys of tracks split from / off this one
         self.source_values = {}             # per source: distance, tau, speed, heading (status)
+        # Opened by an ambiguous id change: the predecessor's settle state and velocity
+        # (dict(from, started, count, speed_mps, sigma_mps, basis)), None otherwise.
+        self.inherited = None
 
     def present_sources(self, mono, limit):
         """Sources with an id that sent within ``limit`` s."""
@@ -174,6 +177,11 @@ class EvCoordinator:
         self.rotation_warning = None    # dict(time, stations, text) of the last simultaneous rotation
         self.successors = {}    # key -> keys of tracks opened instead of joining it (ambiguity)
         self.warnings = []      # (time, text) for WARN logging (drained by the node)
+        self.handovers = []     # yield handovers, newest last: dict(time, old, new, reason, tau_s)
+        self.pruned = 0         # silent tracks removed because a successor took over
+        self.cap_drops = 0      # tracks dropped at max_tracks
+        self.clusters = []      # [sorted keys] of tracks within each other's gate (>= 2)
+        self.ego_xy = None
 
     # ------------------------------------------------------------- input
     def set_corridor(self, corridor, reason=''):
@@ -192,10 +200,20 @@ class EvCoordinator:
     # ------------------------------------------------------- association
     def _new_station(self, sid, protected=()):
         if len(self.stations) >= self.c.max_tracks:
+            # Safety cap: WARN and drop the oldest silent track first (silent: nothing
+            # received for coast_max_s), else the track that received least recently.
             evictable = [s for s in self.stations.values() if s.id not in protected]
             if not evictable:
+                self.warnings.append((None, f'max_tracks {self.c.max_tracks} reached: no track may be '
+                                            f'dropped, station {sid} not tracked'))
                 return None
-            oldest = min(evictable, key=lambda s: s.last_receipt)
+            newest = max(s.last_receipt for s in self.stations.values())
+            silent = [s for s in evictable if newest-s.last_receipt > self.input_config.coast_max_s]
+            oldest = min(silent or evictable, key=lambda s: (s.last_receipt, s.created))
+            self.cap_drops += 1
+            self.warnings.append((None, f'max_tracks {self.c.max_tracks} reached: dropped track {oldest.id} '
+                                        + (f'(silent {newest-oldest.last_receipt:.1f} s)' if silent
+                                           else '(no silent track; least recently received)')))
             self._forget(oldest.id)
         key = sid
         while key in self.stations or key in self.renamed:
@@ -329,7 +347,9 @@ class EvCoordinator:
                 self._bind(st, source, sid, 'id', ros_now)
             elif k in ambiguous:
                 inside, why = ambiguous[k]
-                st = self._ambiguous_new(source, sid, inside, why, ros_now, p['first_mono'], protected)
+                last = p['buffer'][-1]
+                st = self._ambiguous_new(source, sid, inside, why, ros_now, p['first_mono'], protected,
+                                         (last[1], last[2]))
                 if st is None:
                     continue
             elif k in joined:
@@ -368,14 +388,17 @@ class EvCoordinator:
                     return True
         return False
 
-    def _ambiguous_new(self, source, sid, inside, why, ros_now, mono, protected=()):
+    def _ambiguous_new(self, source, sid, inside, why, ros_now, mono, protected=(), xy=None):
         """Ambiguous association: a new track instead of joining (prefer a split over a
         wrong merge). The tracks it could belong to become its re-merge partners (merged
-        back once the ambiguity has cleared) and predecessors for the yield handover."""
+        back once the ambiguity has cleared) and predecessors for the yield handover.
+        It inherits a predecessor's velocity (and its uncertainty) and settle state
+        (``_inherit``)."""
         st = self._new_station(sid, protected)
         if st is None:
             return None
         self._bind(st, source, sid, 'id', ros_now)
+        self._inherit(st, source, [o for o in inside if o.id != st.id], xy, ros_now)
         for other in inside:
             if other.id != st.id:
                 st.split_partners.add(other.id)
@@ -386,6 +409,56 @@ class EvCoordinator:
                             f'ambiguous association ({why}: {sorted(o.id for o in inside)}); new track '
                             f'{st.id}, no merge while ambiguous'))
         return st
+
+    def _inherit(self, st, source, preds, xy, ros_now):
+        """Initial state of a track opened by an ambiguous id change: the velocity of the
+        nearest predecessor (with its uncertainty) as the prior of ``source``'s tracker,
+        and that predecessor's settle state (age, sample count, speed history), so the
+        new track does not wait to re-settle. When the candidate predecessors disagree
+        (speed or heading beyond the association tolerances), the one with the higher
+        closing speed towards the ego is used (conservative). The prior never delays a
+        trigger: the track's own samples and the prior alone stay trigger alternatives."""
+        c = self.input_config
+        cands = []
+        for o in preds:
+            state = o.tracker._cur().velocity_state()
+            if state is None:
+                continue
+            p = o.tracker.predict(ros_now, self.c.max_extrapolation_s)
+            d = math.hypot(p[0]-xy[0], p[1]-xy[1]) if p is not None and xy is not None else math.inf
+            cands.append((d, o, state))
+        if not cands:
+            return
+        cands.sort(key=lambda a: a[0])
+        d, pred, state = cands[0]
+
+        def disagree(a, b):
+            va, vb = math.hypot(a[1], a[2]), math.hypot(b[1], b[2])
+            if abs(va-vb) > c.assoc_speed_tol_mps:
+                return True
+            if min(va, vb) >= self.cls_config.min_speed_for_heading_mps:
+                dh = abs(math.degrees(math.remainder(math.atan2(a[2], a[1])-math.atan2(b[2], b[1]), 2*math.pi)))
+                return dh > c.assoc_heading_tol_deg
+            return False
+
+        choice = 'nearest'
+        if any(disagree(state, s2) for _, _, s2 in cands[1:]):
+            def closing(item):
+                _, o, sv = item
+                p = o.tracker.predict(ros_now, self.c.max_extrapolation_s)
+                if self.ego_xy is None or p is None:
+                    return math.hypot(sv[1], sv[2])
+                dx, dy = self.ego_xy[0]-p[0], self.ego_xy[1]-p[1]
+                n = math.hypot(dx, dy) or 1.
+                return (sv[1]*dx+sv[2]*dy)/n
+            d, pred, state = max(cands, key=closing)
+            choice = 'higher closing speed (predecessors disagree)'
+        t, vx, vy, sig, basis = state
+        st.inputs.sources[source].tracker.set_prior(t, vx, vy, sig, f'track {pred.id} ({basis})')
+        st.speeds = deque(pred.speeds)
+        st.inherited = {'from': pred.id, 'started': pred.tracker.started, 'count': pred.tracker.count,
+                        'speed_mps': round(math.hypot(vx, vy), 2), 'sigma_mps': round(sig, 2),
+                        'basis': basis, 'choice': choice}
 
     def ingest(self, obs, x, y, ros_now, mono_now, host_synced, protected=(), alt_xy=None):
         """Add one observation at map position (x, y) (``alt_xy``: the SRM wrapper
@@ -420,7 +493,7 @@ class EvCoordinator:
         if len(cands) > 1 or (cands and self._simultaneous(mono_now, x, y, (source, sid))):
             why = (f'{len(cands)} tracks inside the gate' if len(cands) > 1
                    else 'another id change nearby at the same time')
-            st = self._ambiguous_new(source, sid, [c[1] for c in cands], why, ros_now, mono_now, protected)
+            st = self._ambiguous_new(source, sid, [c[1] for c in cands], why, ros_now, mono_now, protected, (x, y))
             if st is None:
                 return self._reject(source, f'station {sid}: max_tracks reached')
             return self._ingest_into(st, *args)
@@ -528,9 +601,12 @@ class EvCoordinator:
     def step(self, now, mono, ego_xy, ego_speed, yield_active=False, yield_station=None, suppressed=None):
         """Classify all live tracks and arbitrate. ``suppressed``: station whose
         yield trigger is ignored (re-trigger suppression)."""
+        self.ego_xy = ego_xy
+        yield_station = self.resolve(yield_station) if yield_station is not None else None
         for sid in [sid for sid, st in self.stations.items()
                     if mono-st.last_receipt > self.c.lost_forget_s and sid != yield_station]:
             self._forget(sid)
+        self._prune_superseded(mono, yield_station)
         self._resolve_pending(mono, (yield_station,))
         self._remerge_split_tracks(now, mono)
         yield_station = self.resolve(yield_station) if yield_station is not None else None
@@ -554,15 +630,28 @@ class EvCoordinator:
                 st.entry = None
                 continue
             if st.generation != track.generation:
+                first = st.generation is None
                 st.generation = track.generation
                 st.s_hint = None
-                st.speeds.clear()
+                if first and st.inherited is not None:
+                    st.inherited['generation'] = track.generation      # keeps the inherited speeds
+                else:
+                    st.speeds.clear()
             if track.reliable:
                 st.speeds.append((now, track.speed))
             while st.speeds and now-st.speeds[0][0] > self.settle_config.speed_spread_window_s:
                 st.speeds.popleft()
-            settled, st.settle = settle_state(self.settle_config, now, st.tracker.started,
-                                              st.tracker.count, st.speeds)
+            started, count = st.tracker.started, st.tracker.count
+            inh = st.inherited
+            if inh is not None and inh.get('generation') == track.generation:
+                # Opened by an ambiguous id change: the predecessor's age and samples count
+                # (no re-settling of the same vehicle's motion).
+                if inh['started'] is not None:
+                    started = inh['started'] if started is None else min(started, inh['started'])
+                count += inh['count']
+            settled, st.settle = settle_state(self.settle_config, now, started, count, st.speeds)
+            if inh is not None and inh.get('generation') == track.generation:
+                st.settle['inherited_from'] = inh['from']
             event = st.inputs.check_kinematics(track, now, self.cls_config.min_speed_for_heading_mps)
             if event:
                 self.events.append((now, sid, 'kinematics', 'inconsistent' if event == 'onset' else 'consistent',
@@ -656,16 +745,26 @@ class EvCoordinator:
             st.entry = e
             entries.append(e)
         self.entries = entries
-        if yield_active and yield_station is not None and not any(e.station == yield_station for e in entries):
-            # The yield track went silent after an ambiguous id change: the yield follows
-            # the most threatening track opened in its place (handover, not a merge).
+        self._update_clusters(now, mono)
+        if yield_active and yield_station is not None:
+            # The yield track went silent (nothing received for coast_max_s, or no
+            # estimate) after an ambiguous id change: the yield follows the most
+            # threatening track opened in its place (handover, not a merge; no re-trigger).
+            yst = self.stations.get(yield_station)
+            quiet = math.inf if yst is None else mono-yst.last_receipt
+            silent = quiet > self.input_config.coast_max_s or not any(e.station == yield_station for e in entries)
             succ = [e for e in entries if e.station in self.successors.get(yield_station, ())]
-            if succ:
+            if silent and succ:
                 best = min(succ, key=lambda e: (not e.trigger, e.tau, e.facts.distance))
+                tau = self._handover_tau(best)
+                reason = (f'track {yield_station} silent' + (f' {quiet:.1f} s' if math.isfinite(quiet) else '')
+                          + ' after an ambiguous id change; most threatening successor')
                 self.renamed[yield_station] = best.station
+                self.handovers = (self.handovers + [dict(time=round(now, 2), old=yield_station, new=best.station,
+                                                         reason=reason, tau_s=tau)])[-8:]
                 self.events.append((now, best.station, f'yield station {yield_station}', 'yield handover',
-                                    f'track {yield_station} silent after an ambiguous id change; the yield '
-                                    f'follows track {best.station} (most threatening successor)'))
+                                    f'handover {yield_station} -> {best.station}: {reason}, tau '
+                                    + (f'{tau:.1f} s' if tau is not None else 'n/a')))
                 yield_station = best.station
         prev = self.decision.focus if self.decision is not None else None
         prev = self.resolve(prev) if prev is not None else None
@@ -801,6 +900,71 @@ class EvCoordinator:
                             f'track {younger.id} ({", ".join(moved)}) merged back: consistent for '
                             f'>= {self.input_config.remerge_persist_s:g} s ({detail}); identity and state kept'))
 
+    # ------------------------------------------------ duplicates
+    def _prune_superseded(self, mono, yield_station):
+        """Remove a silent track (nothing received for coast_max_s) whose id has a live
+        successor (opened by an ambiguous id change). The track an active yield is bound
+        to stays until its handover (``step``) has moved the yield."""
+        limit = self.input_config.coast_max_s
+        for key in list(self.stations):
+            st = self.stations.get(key)
+            if st is None or key == yield_station or mono-st.last_receipt <= limit:
+                continue
+            if any(k in self.stations for k in self.successors.get(key, ())):
+                self._forget(key)
+                self.pruned += 1
+
+    def _update_clusters(self, now, mono):
+        """Groups (>= 2) of live tracks within each other's association gate (status):
+        an ambiguous cluster may be one vehicle seen as several tracks."""
+        live = []
+        for st in self.stations.values():
+            p = st.tracker.predict(now, self.c.max_extrapolation_s)
+            if p is None:
+                e = st.tracker.estimate(now, self.c.max_extrapolation_s)
+                p = (e.x, e.y) if e is not None else None
+            if p is not None:
+                live.append((st, p, st.inputs.gate()[0]))
+        parent = {st.id: st.id for st, _, _ in live}
+
+        def root(k):
+            while parent[k] != k:
+                parent[k] = parent[parent[k]]
+                k = parent[k]
+            return k
+        for i, (a, pa, ga) in enumerate(live):
+            for b, pb, gb in live[i+1:]:
+                if math.hypot(pa[0]-pb[0], pa[1]-pb[1]) <= max(ga, gb):
+                    parent[root(a.id)] = root(b.id)
+        groups = {}
+        for k in parent:
+            groups.setdefault(root(k), []).append(k)
+        self.clusters = sorted(sorted(g) for g in groups.values() if len(g) > 1)
+
+    @staticmethod
+    def _handover_tau(e):
+        """tau of the handover target: its trigger tau, else (still classifying) the
+        trigger's definition from its facts: behind, the gap over its speed along the route;
+        ahead and coming towards the ego, the gap over the closing speed. None otherwise."""
+        if math.isfinite(e.tau):
+            return round(e.tau, 2)
+        f = e.facts
+        if f.valid and f.reliable and math.isfinite(f.s_rel) and math.isfinite(f.v_along):
+            if f.s_rel < 0 and f.v_along > .1:
+                return round(-f.s_rel/f.v_along, 2)
+            closing = -f.v_along+max(0., f.ego_speed)
+            if f.s_rel > 0 and f.v_along < 0 and closing > .1:
+                return round(f.s_rel/closing, 2)
+        return None
+
+    def cluster_of(self, key):
+        """The keys of ``key``'s ambiguous cluster ({key} when it is alone)."""
+        return next((set(g) for g in self.clusters if key in g), {key})
+
+    def last_handover(self, key):
+        """The latest handover that moved a yield to ``key`` (dict) or None."""
+        return next((h for h in reversed(self.handovers) if h['new'] == key), None)
+
     # --------------------------------------------------- rotation sync
     def _check_rotation_sync(self, now, mono):
         """WARN when two tracks within ``rotation_sync_radius_m`` change ids within
@@ -841,6 +1005,15 @@ class EvCoordinator:
             # The primary facts use the position-derived motion; the reported one is the
             # alternative (the higher closing speed wins).
             alt_tracks.append(('measured kinematics', track))
+        if track is not None and (track.measured_speed is None or track.measured_yaw is None):
+            # Inherited prior (ambiguous id change): it never delays a trigger, so the
+            # prior alone and the track's own samples alone stay alternatives.
+            if track.prior_vx is not None and track.velocity_basis != 'prior':
+                alt_tracks.append(('inherited prior', replace(
+                    track, vx=track.prior_vx, vy=track.prior_vy, speed=math.hypot(track.prior_vx, track.prior_vy))))
+            if track.own_vx is not None and track.velocity_basis == 'regression+prior':
+                alt_tracks.append(('own samples', replace(
+                    track, vx=track.own_vx, vy=track.own_vy, speed=math.hypot(track.own_vx, track.own_vy))))
         if inputs.unreliable:
             if inputs.conflict.active:
                 other = 'srm' if inputs.active == 'bsm' else 'bsm'
@@ -934,9 +1107,27 @@ class EvCoordinator:
                 srm_age_s=r(mono-st.last_receipt) if math.isfinite(st.last_receipt) else None,
                 inputs=self._inputs_status(st, mono, f.velocity_source if f else None),
                 unreliable=st.inputs.unreliable, unconfirmed=st.unconfirmed, coasting=st.inputs.coasting(),
+                inherited=({k: v for k, v in st.inherited.items() if k not in ('started', 'generation')}
+                           if st.inherited else None),
+                velocity_basis=st.tracker.estimate(st.tracker.samples[-1][0]).velocity_basis
+                if st.tracker.samples else None,
                 split_partners=sorted(st.split_partners), flags=e.flags if e else st.inputs.flags(),
                 position_sources=e.sources if e is not None else None,
                 class_changes=st.classifier.transitions, history=st.classifier.state.history[-6:]))
+        # Tracks within each other's gate are grouped under one "ambiguous cluster" entry.
+        grouped, seen = [], set()
+        by_key = {t['station']: t for t in tracks}
+        for t in tracks:
+            key = t['station']
+            if key in seen:
+                continue
+            group = [k for k in sorted(self.cluster_of(key)) if k in by_key]
+            seen.update(group)
+            if len(group) > 1:
+                grouped.append(dict(cluster=f'ambiguous cluster ({len(group)} tracks)', stations=group,
+                                    tracks=[by_key[k] for k in group]))
+            else:
+                grouped.append(t)
         d = self.decision
         return dict(available=self.corridor is not None, corridor_reason=self.corridor_reason,
                     latency_monitor=self.latency_all.stats(),
@@ -955,4 +1146,9 @@ class EvCoordinator:
                                srm_enabled=self.input_config.srm_enabled,
                                fallback_after_s=self.input_config.fallback_after_s,
                                position_conflict_m=self.input_config.position_conflict_m),
-                    tracks=tracks[:limit])
+                    track_count=len(self.stations), max_tracks=self.c.max_tracks,
+                    pruned_tracks=self.pruned, dropped_at_max_tracks=self.cap_drops,
+                    ambiguous_clusters=self.clusters,
+                    yield_handover=self.handovers[-1] if self.handovers else None,
+                    handovers=self.handovers[-5:],
+                    tracks=grouped[:limit])

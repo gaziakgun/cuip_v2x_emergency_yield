@@ -62,7 +62,8 @@
     # applies: a BSM counts only with vehicleAlerts.responseType = emergency AND the
     # lightbar OR the siren in use ("ignored: not active" otherwise).
     monitored_station_ids: [19, 20, 21]
-    max_tracks: 8
+    # Safety cap on simultaneous tracks: above it WARN and drop the oldest silent track first.
+    max_tracks: 16
     # Inputs (EV_CLASSIFIER.md section 13): BSM primary, SRM fallback + intent.
     bsm_topic: /v2x/bsm
     input:

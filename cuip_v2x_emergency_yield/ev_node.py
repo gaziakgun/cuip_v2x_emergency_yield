@@ -71,7 +71,7 @@ HOST_CLOCK_CHECKS = ('auto', 'assume_synced', 'unsynced')
 
 
 def ev_defaults():
-    d = {'ev_classifier.enabled': False, 'max_tracks': 8, 'srm_time_source': 'auto',
+    d = {'ev_classifier.enabled': False, 'max_tracks': 16, 'srm_time_source': 'auto',
          'host_clock_check': 'auto', 'host_max_clock_offset_s': .05, 'host_clock_period_s': 10.,
          'max_extrapolation_s': 1., 'lost_forget_s': 10.,
          'relevance.lookback_m': 1500., 'relevance.lookahead_m': 1500.,

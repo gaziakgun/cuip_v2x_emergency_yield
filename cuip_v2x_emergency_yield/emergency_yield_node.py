@@ -1164,8 +1164,14 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         limit = self.velocity_limit if self.own_velocity_limit else None
         distance = observation.distance if observation is not None else None
         positions = self.factor_positions(now)
+        handover, same_yield = None, ()
+        if available and stop_station is not None:
+            h = self.ev.last_handover(stop_station)
+            handover = (h['old'], h['new']) if h else None
+            same_yield = self.ev.cluster_of(stop_station)
         specs = pf.build_specs(self.own_stop_active(), stop_station, limit, self.velocity_limit_station,
-                               entries, positions, mode, distance, note, self.velocity_limit_note)
+                               entries, positions, mode, distance, note, self.velocity_limit_note,
+                               handover, same_yield)
         # Steering factors for this node's lateral requests (Phase 2): the right-biased
         # stop (lateral offset) and the move to the rightmost lane before a yield.
         ego_v = abs(self.ego.twist.twist.linear.x) if self.ego is not None else 0.

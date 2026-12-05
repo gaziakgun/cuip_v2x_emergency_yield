@@ -8,6 +8,15 @@ from dataclasses import dataclass
 import itertools
 import math
 
+# Inherited velocity prior (a track opened by an ambiguous id change starts from its
+# predecessor's velocity): its 1-sigma uncertainty grows by PRIOR_ACCEL_SIGMA_MPS2 per
+# second of age and it expires after PRIOR_MAX_AGE_S. A measured (message) speed is
+# taken as MEASURED_SPEED_SIGMA_MPS.
+PRIOR_ACCEL_SIGMA_MPS2 = 1.
+PRIOR_MAX_AGE_S = 3.
+MEASURED_SPEED_SIGMA_MPS = .5
+PRIOR_CONSISTENT_K = 3.
+
 # Generations are unique across all trackers of the process, so a change of the
 # focus station is always seen as a new acquisition.
 _GENERATIONS = itertools.count(1)
@@ -32,6 +41,14 @@ class Track:
     # latest sample, each None when the message did not carry it.
     measured_yaw: object = None
     measured_speed: object = None
+    # Inherited prior (map-frame velocity) while it is valid, the velocity of the track's
+    # own samples alone (regression, None with too few samples), and what (vx, vy) is:
+    # regression | prior | regression+prior | regression (prior inconsistent).
+    prior_vx: object = None
+    prior_vy: object = None
+    own_vx: object = None
+    own_vy: object = None
+    velocity_basis: str = 'regression'
 
 
 class EmergencyTracker:
@@ -55,6 +72,8 @@ class EmergencyTracker:
         self.started = None            # first sample time of this generation
         self.count = 0                 # samples accepted in this generation
         self.before_jump = None        # (time, predict) at the last sample before a GNSS-jump reset
+        self.prior = None              # (time, vx, vy, sigma_mps, source) inherited velocity
+        self.velocity_sigma = None     # 1-sigma of the latest estimate's velocity (m/s)
 
     def reset(self, reason):
         self.samples.clear()
@@ -68,6 +87,40 @@ class EmergencyTracker:
         self.count = 0
         self.before_jump = None
         self.coast_since = None
+        self.velocity_sigma = None
+
+    def set_prior(self, t, vx, vy, sigma, source=''):
+        """Initial velocity inherited from a predecessor track (ambiguous id change):
+        used until PRIOR_MAX_AGE_S, its uncertainty growing with age; the track's own
+        samples take over as they accumulate (inverse-variance fusion)."""
+        if all(math.isfinite(v) for v in (t, vx, vy, sigma)):
+            self.prior = (float(t), float(vx), float(vy), max(float(sigma), 1e-3), source)
+
+    def prior_velocity(self, now):
+        """(vx, vy, sigma) of the inherited prior at ``now``; None when absent or expired."""
+        if self.prior is None:
+            return None
+        t, vx, vy, sig, _ = self.prior
+        age = now-t
+        if age < -1e-6 or age > PRIOR_MAX_AGE_S:
+            return None
+        return vx, vy, math.hypot(sig, PRIOR_ACCEL_SIGMA_MPS2*max(age, 0.))
+
+    def velocity_state(self):
+        """(time, vx, vy, sigma_mps, basis) of the best velocity at the latest sample
+        (for a successor's prior): the measured speed and heading, else the regression
+        (or its prior fusion); None without a usable velocity."""
+        if not self.samples:
+            return None
+        t = self.samples[-1][0]
+        if self.measured is not None and self.measured[0] == t and None not in self.measured[1:]:
+            _, yaw, spd = self.measured
+            return t, spd*math.cos(yaw), spd*math.sin(yaw), MEASURED_SPEED_SIGMA_MPS, 'measured'
+        tr = self.estimate(t)
+        if tr is None or not tr.reliable:
+            return None
+        sig = self.velocity_sigma if self.velocity_sigma is not None else 2.
+        return t, tr.vx, tr.vy, sig, tr.velocity_basis
 
     @property
     def coasting(self):
@@ -149,13 +202,18 @@ class EmergencyTracker:
                 self.coast_since += dt
             if self.last_seen is not None:
                 self.last_seen += dt
+            if self.prior is not None:
+                self.prior = (self.prior[0]+dt,)+self.prior[1:]
 
     def diagnostics(self):
         return dict(sample_count=len(self.samples),
                     span_s=self.samples[-1][0]-self.samples[0][0] if self.samples else 0.,
                     residual_m=self.residual, duplicate_timestamps=self.duplicate_timestamps,
                     reason=self.reason, last_reset_reason=self.last_reset_reason,
-                    coasting=self.coasting, coasts=self.coasts, coast_resumed=self.coast_resumed)
+                    coasting=self.coasting, coasts=self.coasts, coast_resumed=self.coast_resumed,
+                    prior=None if self.prior is None else dict(
+                        time=round(self.prior[0], 3), speed_mps=round(math.hypot(self.prior[1], self.prior[2]), 2),
+                        sigma_mps=round(self.prior[3], 2), source=self.prior[4]))
 
     def predict(self, now, max_ahead_s=1.):
         """Smoothed (x, y, vx, vy) at ``now`` for association: the mean of the sample
@@ -202,10 +260,22 @@ class EmergencyTracker:
         myaw = mspd = None
         if self.measured is not None and self.measured[0] == t:
             myaw, mspd = self.measured[1], self.measured[2]
+        prior = self.prior_velocity(t)
         if len(self.samples) < 4 or span < .5:
-            self.reason = 'insufficient distinct-time GNSS samples'
             self.residual = None
-            return Track(x, y, 0., 0., t, 0., False, self.generation, rvx, rvy, 0., myaw, mspd)
+            if prior is None:
+                self.reason = 'insufficient distinct-time GNSS samples'
+                self.velocity_sigma = None
+                return Track(x, y, 0., 0., t, 0., False, self.generation, rvx, rvy, 0., myaw, mspd)
+            # Too few own samples: the inherited prior is the velocity (no waiting).
+            pvx, pvy, psig = prior
+            self.reason = 'tracking (inherited prior)'
+            self.velocity_sigma = psig
+            dt = min(max(0., now-t+latency_s), max_extrapolation_s) if max_extrapolation_s > 0 else 0.
+            ex, ey = ((mspd*math.cos(myaw), mspd*math.sin(myaw)) if dt > 0 and myaw is not None and mspd is not None
+                      else (pvx, pvy))
+            return Track(x+ex*dt, y+ey*dt, pvx, pvy, t, math.hypot(pvx, pvy), math.hypot(pvx, pvy) <= self.max_speed,
+                         self.generation, rvx, rvy, dt, myaw, mspd, pvx, pvy, None, None, 'prior')
         mt = sum(s[0]-t for s in self.samples)/len(self.samples)
         mx = sum(s[1] for s in self.samples)/len(self.samples)
         my = sum(s[2] for s in self.samples)/len(self.samples)
@@ -215,6 +285,20 @@ class EmergencyTracker:
         residual = math.sqrt(sum((s[1]-mx-vx*(s[0]-t-mt))**2
                                  +(s[2]-my-vy*(s[0]-t-mt))**2
                                  for s in self.samples)/len(self.samples))
+        # 1-sigma of the regression slope per axis (position noise from the residual).
+        sv = math.sqrt(max(residual, 1e-3)**2/2./denominator)
+        own_vx, own_vy, basis, pvx, pvy = vx, vy, 'regression', None, None
+        self.velocity_sigma = sv*math.sqrt(2.)
+        if prior is not None:
+            pvx, pvy, psig = prior
+            sp = psig/math.sqrt(2.)
+            if math.hypot(vx-pvx, vy-pvy) <= PRIOR_CONSISTENT_K*math.sqrt(2.*(sv*sv+sp*sp)):
+                w = sv*sv/(sv*sv+sp*sp)          # weight of the prior
+                vx, vy = vx+w*(pvx-vx), vy+w*(pvy-vy)
+                basis = 'regression+prior'
+                self.velocity_sigma = math.sqrt(2.)/math.sqrt(1./(sv*sv)+1./(sp*sp))
+            else:
+                basis = 'regression (prior inconsistent)'
         speed = math.hypot(vx, vy)
         self.residual = residual
         reliable = speed <= self.max_speed and residual <= self.noise
@@ -227,4 +311,5 @@ class EmergencyTracker:
             ex, ey = mspd*math.cos(myaw), mspd*math.sin(myaw)
         else:
             ex, ey = vx, vy
-        return Track(x+ex*dt, y+ey*dt, vx, vy, t, speed, reliable, self.generation, rvx, rvy, dt, myaw, mspd)
+        return Track(x+ex*dt, y+ey*dt, vx, vy, t, speed, reliable, self.generation, rvx, rvy, dt, myaw, mspd,
+                     pvx, pvy, own_vx, own_vy, basis)

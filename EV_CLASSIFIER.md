@@ -106,8 +106,11 @@ alone decides.
   the gate is `clamp(assoc_gate_k * sigma, assoc_gate_min_m, assoc_gate_max_m)` (4, 2 m,
   10 m), using the larger of the track's and the new observation's accuracy. The GNSS
   noise tolerance (jump check and velocity residual) of the track's BSM tracker, and of its
-  SRM tracker (no accuracy field; the same vehicle's GNSS), is `max(1 m, tracker_noise_k *
-  sigma)` (2). After a GNSS-jump reset the association still predicts from the last state
+  SRM tracker (no accuracy field; the same vehicle's GNSS, the track's latest BSM
+  accuracy is borrowed), is `max(1 m, tracker_noise_k * sigma)` (2). A track without a BSM
+  (SRM only, or no valid accuracy yet) keeps the fixed default 1 m for its SRM tracker:
+  at SRM noise above about 1 m such a track has no reliable derived velocity (UNKNOWN
+  class, conservative) until a BSM with an accuracy joins it. After a GNSS-jump reset the association still predicts from the last state
   before the jump (one outlier must not lose a rotation). Accuracy missing or
   "unavailable": the fixed defaults (5 m gate, 1 m tracker noise). **Conflict threshold**
   per track (round 3): `max(position_conflict_m, gate + conflict_margin_m)` (10 m; 3 m):
@@ -126,12 +129,42 @@ alone decides.
   is never ambiguous. The candidates become the new track's re-merge partners; a merge is
   blocked while a third live track is inside the gate of either or a simultaneous-rotation
   WARN involving them is younger than `remerge_persist_s`, then the normal re-merge rule
-  applies. If the active yield's track falls silent this way, the yield is handed to its
-  most threatening successor ("yield handover"; not a merge). Sim-free check (sigma 2 m,
-  3 m lateral, simultaneous rotations every 6 s, BSM only, rotation phase swept): no wrong
-  merge, both vehicles trigger, worst re-settling delay 0.9 s (rotation 0.9 s before the
-  ideal trigger); with SRMs the SRM-only old tracks trigger 0.3-3.3 s EARLY (noisy derived
-  speed, conservative);
+  applies. If the active yield's track falls silent this way (nothing received for
+  `coast_max_s`), the yield is handed to its most threatening successor (smallest tau;
+  "yield handover", not a merge, no re-trigger). Every handover is logged at INFO ("EV
+  station 1023: yield station 19 -> yield handover (handover 19 -> 1023: track 19 silent
+  0.6 s after an ambiguous id change; most threatening successor, tau 14.2 s)"), kept in
+  the status (`yield_handover`, `handovers`: old, new, reason, tau) and shown in the stop
+  factor detail ("...; handover 19 -> 1023");
+- **inherited prior** (round 4): a track opened by an ambiguous id change starts from its
+  predecessor's velocity (measured BSM speed/heading with 0.5 m/s 1-sigma, else the
+  regression with its slope uncertainty) as a prior of its own tracker, and from the
+  predecessor's settle state (age, samples, speed history): no waiting for its own
+  measured speed or re-settling. Predecessor: the nearest candidate in the gate; when the
+  candidates disagree (speed > `assoc_speed_tol_mps` or heading > `assoc_heading_tol_deg`)
+  the one with the higher closing speed towards the ego. The prior's uncertainty grows
+  1 m/s per second of age and it expires after 3 s; with too few own samples it is the
+  velocity, then it is fused by inverse variance with the track's own regression, and
+  ignored when the two differ by more than 3 sigma. It never delays a trigger: the prior
+  alone and the own samples alone stay trigger alternatives (the most threatening wins).
+  Sim-free check (sigma 2 m, 3 m lateral, simultaneous rotations every 6 s, BSM only,
+  phase swept, 5 seeds): trigger offsets vs stable ids -0.2...+0.6 s (round 3 without the
+  prior: up to +0.9 s). With SRMs the first triggers stay 0.3-3.3 s EARLY: they come from
+  the OLD tracks, which keep only their SRM after the BSM id rotated away and derive their
+  speed from the sigma 2 m SRM positions (conservative; not affected by the prior);
+- **duplicate tracks** (round 4; clean-up and display only, no change to the yield or
+  trigger logic): a silent track (nothing received for `coast_max_s`) whose id has a live
+  successor is removed (the track an active yield is bound to stays until its handover).
+  Tracks within each other's gate are grouped in the status under "ambiguous cluster (N
+  tracks)" with the per-track details nested (`ambiguous_clusters`, `track_count`,
+  `pruned_tracks`). The planning factor has one entry per active yield, showing the
+  deciding (yield) track; a velocity limit from another track of its cluster is noted in
+  that entry ("; limit 3.0 m/s") instead of a second entry. Safety cap `max_tracks` (16):
+  above it a WARN, and the oldest silent track is dropped first (else the least recently
+  received). Two vehicles side by side with rotating BSM ids: 2 tracks between rotations
+  (4 for at most `coast_max_s` after one); with stable SRM ids each vehicle's SRM track and
+  its current BSM track cannot be paired while the other vehicle is in the gate: 4 tracks
+  between rotations (6 just after one);
 - **coasting** (round 3): a position outlier (jump beyond the one-step tolerance) does not
   reset a source track: it coasts on the prediction for up to `coast_max_s` (0.5 s) (status
   `coasting`, flag "coasting (src)"); a sample within the one-step tolerance of the
@@ -144,7 +177,9 @@ alone decides.
   log a WARN and add "simultaneous ID rotation nearby: stations A and B ..." to the
   decision flags for 10 s (`rotation_warning` in the status).
 
-**Separation sweep with the adaptive gate (2026-12-05, offline, `ev/sep_sweep2.py`):** two
+**Separation sweep with the adaptive gate (2026-12-05, offline, `ev/sep_sweep2.py`) --
+SUPERSEDED (assumed join-on-rotation); re-measure with the stage-3b measured sigma
+(VEHICLE_TEST_PLAN stage 3b).** Two
 vehicles at 15 m/s, BSM ids rotating every 8 s, white noise sigma per axis on every
 position, the reported accuracy = sigma (adaptive) or absent (fixed 5 m gate); 5 seeds per
 cell; "single" = one rotating vehicle (every 4 s) kept as one track, 10 seeds. Smallest

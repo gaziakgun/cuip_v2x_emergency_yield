@@ -185,8 +185,9 @@ flag: `measured`, `derived` or `missing`. Observations are fused per vehicle
 - **Adaptive gate:** with a valid BSM `coreData.accuracy` (1 sigma semi-major axis) the gate
   is `clamp(input.assoc_gate_k * sigma, input.assoc_gate_min_m, input.assoc_gate_max_m)`
   (4 x sigma in [2, 10] m), and the tracker noise tolerance of the track's BSM and SRM to
-  `input.tracker_noise_k * sigma` (never below 1 m). Without an accuracy (absent or
-  "unavailable"): the fixed 5 m gate. The conflict threshold per track is
+  `input.tracker_noise_k * sigma` (never below 1 m; the SRM borrows the track's BSM
+  accuracy). Without an accuracy (absent or "unavailable", or no BSM on the track): the
+  fixed 5 m gate and the fixed 1 m tracker tolerance. The conflict threshold per track is
   `max(input.position_conflict_m, gate + input.conflict_margin_m)` (10 m; 3 m), so the gate is
   always below it and a real conflict is never hidden. Status per track:
   `inputs.assoc_gate_m`, `gate_basis`, `bsm_accuracy`, `position_conflict_m`.
@@ -195,8 +196,21 @@ flag: `measured`, `derived` or `missing`. Observations are fused per vehicle
   the same time (simultaneous rotation) opens a new track instead of joining one (event
   "ambiguous"). The tracks it could belong to become re-merge partners; no merge while a
   third live track is inside the gate or a simultaneous-rotation WARN is younger than
-  `remerge_persist_s`. If an active yield's track falls silent this way, the yield follows
-  the most threatening new track ("yield handover").
+  `remerge_persist_s`. If an active yield's track falls silent this way (nothing for
+  `input.coast_max_s`), the yield follows the most threatening new track ("yield
+  handover", no re-trigger): logged at INFO with both track ids, the reason and tau,
+  `yield_handover` in the status, "; handover 19 -> 1023" in the factor detail.
+- **Inherited prior:** a track opened by an ambiguous id change starts from the nearest
+  predecessor's velocity (and uncertainty) and settle state; if the candidates disagree,
+  the one with the higher closing speed. Its own samples take over (inverse-variance
+  fusion, prior expires after 3 s); the prior never delays a trigger (prior alone and own
+  samples alone stay trigger alternatives).
+- **Duplicate tracks** (display / clean-up only): a silent track (nothing for
+  `input.coast_max_s`) whose id has a live successor is removed (never the yield's track
+  before its handover); tracks within each other's gate are grouped in the status as
+  "ambiguous cluster (N tracks)"; the planning factor has one entry per active yield (the
+  deciding track; a limit from another track of its cluster is noted in it). Safety cap
+  `max_tracks` (16): WARN and drop the oldest silent track first.
 - **Coasting:** a position outlier (e.g. a 15 m jump) does not reset a source track: it
   coasts on its prediction for up to `input.coast_max_s` (0.5 s) (status `coasting`, flag
   "coasting (srm)"); consistent samples resume it, otherwise it resets and the sample

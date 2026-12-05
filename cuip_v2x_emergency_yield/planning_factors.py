@@ -145,20 +145,32 @@ def _describe(entry, station, mode=CLASSIFIER, distance_m=None, limit=None):
 
 
 def build_specs(stop_active, stop_station, limit, limit_station, entries, positions,
-                mode=CLASSIFIER, fallback_distance_m=None, stop_note='', limit_note=''):
+                mode=CLASSIFIER, fallback_distance_m=None, stop_note='', limit_note='',
+                handover=None, same_yield=()):
     """Factor specs for the current tick.
 
     ``stop_active``: this node's moderate stop is requested or held.
     ``limit``: the velocity limit this node currently publishes (None: none);
     ``limit_station``: the station that caused it (None: not a classifier limit,
     then ``limit_note`` is the reason). ``entries``: station -> arbiter Entry.
-    ``positions``: station -> (x, y)."""
+    ``positions``: station -> (x, y). ``handover``: (old, new) when the yield was handed
+    over to ``stop_station`` ("; handover 19 -> 1023"). ``same_yield``: the stations of
+    the yield track's ambiguous cluster (possibly the same vehicle; given: one entry per
+    active yield, showing only the deciding track): a limit from the yield track or another
+    track of its cluster is noted in that entry ("; limit 3.0 m/s") instead of a second
+    entry."""
     specs = []
+    folded = (stop_active and _finite(limit) and limit_station is not None
+              and limit_station in set(same_yield) | ({stop_station} if same_yield else set()))
     if stop_active:
         detail = describe(entries.get(stop_station), stop_station, mode, fallback_distance_m)
+        if handover:
+            detail += f'; handover {handover[0]} -> {handover[1]}'
+        if folded and limit >= ZERO_VELOCITY_MPS:
+            detail += f'; limit {limit:.1f} m/s'
         specs.append(FactorSpec(STOP, stop_station, detail + (f'; {stop_note}' if stop_note else ''),
                                 0., positions.get(stop_station)))
-    if _finite(limit):
+    if _finite(limit) and not folded:
         behavior = STOP if limit < ZERO_VELOCITY_MPS else SLOW_DOWN
         if not (stop_active and behavior == STOP and limit_station == stop_station):
             if limit_station is None:
