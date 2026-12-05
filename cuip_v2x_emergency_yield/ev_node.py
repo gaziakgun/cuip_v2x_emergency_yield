@@ -63,6 +63,7 @@ def lane_change_plan(state, cls, tau, has_right_lane, now, min_tau, timeout, ser
     return 'wait'
 
 
+EV_INPUT_QUEUE_DEPTH = 20     # BSM/SRM subscription depth in classifier mode (several vehicles)
 INPUT_KEYS = {'bsm_enabled': 'input.bsm.enabled', 'srm_enabled': 'input.srm.enabled'}
 RELEVANCE_KEYS = ('corridor_half_width_m', 'corridor_hysteresis_m', 'max_time_to_conflict_s',
                   'conflict_window_s', 'conflict_radius_m', 'max_conflict_horizon_m')
@@ -211,7 +212,8 @@ class EvNodeMixin:
             from rclpy.qos import QoSProfile, ReliabilityPolicy
             from std_msgs.msg import String
             self.subs.append(self.create_subscription(
-                String, self.p['bsm_topic'], self.on_bsm, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)))
+                String, self.p['bsm_topic'], self.on_bsm,
+                QoSProfile(depth=EV_INPUT_QUEUE_DEPTH, reliability=ReliabilityPolicy.BEST_EFFORT)))
         if self.p['oncoming.right_bias_enabled']:
             from tier4_planning_msgs.msg import LateralOffset
             self.lateral_msg = LateralOffset

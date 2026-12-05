@@ -182,29 +182,46 @@ class EvCoordinator:
         for k in [k for k, v in self.alias.items() if v == key]:
             del self.alias[k]
 
+    def _match(self, st, obs, x, y, ros_now):
+        """Distance of (x, y) from ``st``'s predicted position when within
+        ``assoc_gate_m`` with a consistent heading / speed, else None. The prediction is
+        the smoothed one (``predict``) of the same source when it has samples (an id
+        rotation is that source's continuity: a BSM keeps its measured kinematics even
+        after the fused track fell back to the SRM), else of the fused track."""
+        c, min_speed = self.input_config, self.cls_config.min_speed_for_heading_mps
+        pred = st.inputs.sources[obs.source].tracker.predict(ros_now, self.c.max_extrapolation_s)
+        if pred is None:
+            pred = st.tracker.predict(ros_now, self.c.max_extrapolation_s)
+        if pred is None:
+            est = st.tracker.estimate(ros_now, 1., 0.)      # a single sample: its position
+            if est is None:
+                return None
+            pred = (est.x, est.y, None, None)
+        px, py, vx, vy = pred
+        d = math.hypot(px-x, py-y)
+        if d > c.assoc_gate_m:
+            return None
+        if vx is None:
+            return d
+        spd = math.hypot(vx, vy)
+        if obs.speed_mps is not None and abs(obs.speed_mps-spd) > c.assoc_speed_tol_mps:
+            return None
+        if obs.heading_deg is not None and spd >= min_speed:
+            dh = math.degrees(abs(math.remainder(math.radians(90.-obs.heading_deg)-math.atan2(vy, vx), 2*math.pi)))
+            if dh > c.assoc_heading_tol_deg:
+                return None
+        return d
+
     def _candidates(self, obs, x, y, ros_now):
         """Tracks whose predicted position is within ``assoc_gate_m`` of (x, y) with a
         consistent heading / speed, nearest first."""
-        c, min_speed = self.input_config, self.cls_config.min_speed_for_heading_mps
         out = []
         for st in self.stations.values():
             if st.inputs.sources[obs.source].station_id == obs.station_id:
                 continue
-            est = st.tracker.estimate(ros_now, 1., 0.)
-            if est is None:
-                continue
-            d = math.hypot(est.x-x, est.y-y)
-            if d > c.assoc_gate_m:
-                continue
-            yaw, vel, _ = _heading_from(est, min_speed)
-            spd = math.hypot(*vel) if vel is not None else None
-            if obs.speed_mps is not None and spd is not None and abs(obs.speed_mps-spd) > c.assoc_speed_tol_mps:
-                continue
-            if obs.heading_deg is not None and yaw is not None and spd is not None and spd >= min_speed:
-                dh = math.degrees(abs(math.remainder(math.radians(90.-obs.heading_deg)-yaw, 2*math.pi)))
-                if dh > c.assoc_heading_tol_deg:
-                    continue
-            out.append((d, st))
+            d = self._match(st, obs, x, y, ros_now)
+            if d is not None:
+                out.append((d, st))
         return sorted(out, key=lambda a: a[0])
 
     def _bind(self, st, source, sid, link, ros_now, why=''):
@@ -222,26 +239,49 @@ class EvCoordinator:
         slot.ids_seen.add(sid)
 
     def _resolve_pending(self, mono, protected=()):
-        for k, p in list(self.pending.items()):
+        """Decide the pending (unknown) ids once ``assoc_confirm_s`` has passed, jointly:
+        each is scored against every track whose id of that source has been silent since
+        the unknown id appeared, by the mean distance of ALL its buffered samples from the
+        track's prediction (one noisy sample does not decide); pairs are assigned cheapest
+        first, one id per track. An unassigned id is a new vehicle (or joins the track
+        that has its id on the other source)."""
+        confirm = self.input_config.assoc_confirm_s
+        ready = [k for k, p in self.pending.items() if mono-p['first_mono'] >= confirm]
+        if not ready:
+            return
+        pairs = []
+        for k in ready:
+            p, source = self.pending[k], k[0]
+            for st in self.stations.values():
+                if st.inputs.sources[source].last_receipt > p['first_mono']:
+                    continue            # its id of this source is still talking
+                dists = [self._match(st, args[0], args[1], args[2], args[3]) for args in p['buffer']]
+                ok = [d for d in dists if d is not None]
+                if ok and 2*len(ok) >= len(dists):           # a majority of the samples match
+                    pairs.append((sum(ok)/len(ok), k, st.id))
+        joined, used = {}, set()
+        for cost, k, key in sorted(pairs, key=lambda a: a[0]):
+            if k not in joined and key not in used:
+                joined[k] = (key, cost)
+                used.add(key)
+        for k in ready:
+            p = self.pending.pop(k)
             source, sid = k
-            cst = self.stations.get(p['key'])
-            slot = cst.inputs.sources[source] if cst is not None else None
-            if cst is None or slot.last_receipt > p['first_mono']:
-                decide = 'new'          # its old id is still talking: a second vehicle
-            elif mono-p['first_mono'] >= self.input_config.assoc_confirm_s:
-                decide = 'join'
-            else:
-                continue
-            del self.pending[k]
             ros_now = p['buffer'][0][3]
-            if decide == 'join':
-                self._bind(cst, source, sid, 'position', ros_now,
-                           f' (old id silent {self.input_config.assoc_confirm_s:g} s, {p["d"]:.1f} m)')
-                st = cst
+            if k in joined:
+                key, cost = joined[k]
+                st = self.stations[key]
+                self._bind(st, source, sid, 'position', ros_now,
+                           f' (old id silent {confirm:g} s, mean {cost:.1f} m over {len(p["buffer"])} samples)')
             else:
-                st = self._new_station(sid, protected)
+                # Not a rotation: the same id on the other source (resolved meanwhile)
+                # identifies the vehicle; otherwise a new track.
+                other = self.alias.get(('srm' if source == 'bsm' else 'bsm', sid))
+                st = self.stations.get(other) if other is not None else None
                 if st is None:
-                    continue
+                    st = self._new_station(sid, protected)
+                    if st is None:
+                        continue
                 self._bind(st, source, sid, 'id', ros_now)
             for args in p['buffer']:
                 self._ingest_into(st, *args)
@@ -317,7 +357,11 @@ class EvCoordinator:
         src.alt_tracker.shift(verdict.rebase_s)
         t = ros_now-verdict.correction_s
         event = st.inputs.check_conflict(obs.source, t, x, y, mono_now, obs.arrival_time)
-        if event == 'onset':
+        # A conflict that started with identical ids (unreliable) splits as soon as the
+        # ids are no longer guaranteed identical (e.g. the BSM id rotated and rejoined by
+        # position while the positions still disagree).
+        late_split = event is None and st.inputs.conflict.active and not st.inputs.ids_identical()
+        if event == 'onset' or late_split:
             d = st.inputs.conflict.value
             if st.inputs.ids_identical():
                 self.events.append((ros_now, sid, 'inputs', 'unreliable',
@@ -400,6 +444,12 @@ class EvCoordinator:
                                     + ('; triggering on the higher closing speed' if event == 'onset' else '')))
             if corridor is None or self.ego_proj is None:
                 continue
+            # Measured and position-derived kinematics disagree: classify on the motion
+            # the positions show (a wrong reported heading must not make an approaching
+            # vehicle IRRELEVANT); the measured values stay a trigger alternative.
+            reported = track
+            if st.inputs.kinematics.active:
+                track = derived_only(track)
             f = track_facts(corridor, track, ego_xy, ego_speed, self.cls_config,
                             ego_proj=self.ego_proj, track_hint=st.s_hint)
             if f.valid:
@@ -425,9 +475,9 @@ class EvCoordinator:
                 st.last_class = cls
             trigger, tau, why = yield_trigger(cls, f, self.trigger_config, st.triggered, settled)
             # Conservative alternatives: the other position (source conflict, decision 3/6)
-            # and the position-derived velocity (kinematics inconsistent, decision 4). The
+            # and the measured kinematics (kinematics inconsistent, decision 4). The
             # trigger fires on the most threatening one (smallest tau / distance).
-            alts = self._alternatives(st, track, now, ego_xy, ego_speed)
+            alts = self._alternatives(st, reported, now, ego_xy, ego_speed)
             for label, fa in alts:
                 ta, taua, whya = yield_trigger(cls, fa, self.trigger_config, st.triggered, settled)
                 if ta and (not trigger or taua < tau):
@@ -463,7 +513,8 @@ class EvCoordinator:
             st.entry = e
             entries.append(e)
         self.entries = entries
-        self.decision = arbitrate(entries, yield_active, yield_station, self.trigger_config)
+        prev = self.decision.focus if self.decision is not None else None
+        self.decision = arbitrate(entries, yield_active, yield_station, self.trigger_config, prev)
         return self.decision
 
     def _alternatives(self, st, track, now, ego_xy, ego_speed):
@@ -472,7 +523,9 @@ class EvCoordinator:
         inputs = st.inputs
         alt_tracks = []
         if inputs.kinematics.active:
-            alt_tracks.append(('position-derived velocity', derived_only(track)))
+            # The primary facts use the position-derived motion; the reported one is the
+            # alternative (the higher closing speed wins).
+            alt_tracks.append(('measured kinematics', track))
         if inputs.unreliable:
             if inputs.conflict.active:
                 other = 'srm' if inputs.active == 'bsm' else 'bsm'

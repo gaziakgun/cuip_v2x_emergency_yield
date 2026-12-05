@@ -142,6 +142,79 @@ def test_two_vehicles_close_together_do_not_merge(corridor):
     assert not coord.pending
 
 
+def two_vehicle_feed(lateral, longitudinal, sigma=0., seed=1, phase=0., rotation=8.):
+    """Vehicles 19 and 20 (BSM ids rotating every ``rotation`` s, the second ``phase`` s
+    ahead; SRM ids stable), 15 m/s east, the second ``longitudinal`` m behind and
+    ``lateral`` m left; white GNSS noise ``sigma`` per axis."""
+    import random
+    rnd = random.Random(seed)
+
+    def feed(t):
+        def n():
+            return rnd.gauss(0., sigma) if sigma else 0.
+        k1, k2 = int(t//rotation), int((t+phase)//rotation)
+        x = -500.+15.*t
+        return [(19+1000*k1, 'bsm', x+n(), n(), 90., 15., None),
+                (20+1000*k2, 'bsm', x-longitudinal+n(), lateral+n(), 90., 15., None),
+                (19, 'srm', x+n(), n(), None, None, None),
+                (20, 'srm', x-longitudinal+n(), lateral+n(), None, None, None)]
+    return feed
+
+
+def assert_two_lineages(coord, log):
+    assert all(e.keys == [19, 20] for e in log[5:])
+    for key, st in coord.stations.items():
+        assert {i % 1000 for i in st.inputs.sources['bsm'].ids_seen} == {key}      # no swap
+        assert st.inputs.sources['srm'].ids_seen == {key}
+
+
+@pytest.mark.parametrize('lateral, longitudinal', [(3., 0.), (0., 8.)])
+@pytest.mark.parametrize('sigma, seed', [(0., 1), (.5, 1), (.5, 4), (1., 2)])
+@pytest.mark.parametrize('phase', [0., 4.])
+def test_two_rotating_vehicles_stay_separate(corridor, lateral, longitudinal, sigma, seed, phase):
+    """Simultaneous (phase 0) and staggered rotations, with GNSS noise: one noisy sample
+    must not swap the ids (the decision uses every buffered sample, jointly)."""
+    coord = coordinator(corridor)
+    log = simulate(coord, 34., two_vehicle_feed(lateral, longitudinal, sigma, seed, phase))
+    assert_two_lineages(coord, log)
+
+
+def test_focus_does_not_alternate_between_two_vehicles_with_equal_tau(corridor):
+    """Two ambulances side by side (3 m) ask for a yield with nearly equal tau: the
+    focus (which the yield confirmation follows) must stay on one of them."""
+    import random
+    rnd = random.Random(3)
+
+    def feed(t):
+        x = -400.+15.*t
+        return [(19, 'bsm', x+rnd.gauss(0., .3), 0., 90., 15., None),
+                (20, 'bsm', x+rnd.gauss(0., .3), 3., 90., 15., None)]
+    coord = coordinator(corridor)
+    log = simulate(coord, 16., feed)
+    focus = [e.d.focus for e in log if e.d.trigger]
+    assert len(focus) > 30 and len(set(focus)) == 1
+
+
+def test_a_clearly_more_urgent_vehicle_takes_the_focus(corridor):
+    def feed(t):
+        return [(19, 'bsm', -400.+15.*t, 0., 90., 15., None),
+                (20, 'bsm', -400.+15.*t+60.*min(1., max(0., t-12.)), 3., 90., 15., None)]  # 20 jumps 60 m closer
+    coord = coordinator(corridor)
+    log = simulate(coord, 16., feed)
+    focus = [e.d.focus for e in log if e.d.trigger]
+    assert focus[-1] == 20
+
+
+def test_first_contact_of_two_close_vehicles_gives_two_tracks(corridor):
+    """BSM 20 and SRM 20 both appear next to track 19 (pending): they must end in one
+    track 20, not two."""
+    coord = coordinator(corridor)
+    log = simulate(coord, 3., two_vehicle_feed(3., 0.))
+    assert log[-1].keys == [19, 20]
+    assert coord.stations[20].inputs.ids() == {'bsm': 20, 'srm': 20}
+    assert coord.stations[20].inputs.ids_identical()
+
+
 def test_srm_with_another_id_associates_with_the_bsm_track(corridor):
     coord = coordinator(corridor)
 
@@ -194,6 +267,28 @@ def test_persistent_conflict_with_identical_ids_is_unreliable_conservative_and_n
     assert st.inputs.unreliable is None
     events = [ev[3] for ev in coord.events]
     assert 'unreliable' in events and any(ev[4] == 'source conflict resolved' for ev in coord.events)
+
+
+def test_unreliable_conflict_splits_once_the_ids_are_no_longer_identical(corridor):
+    """Same id on both sources with the SRM 15 m ahead: unreliable. The BSM id then
+    rotates (rejoins by position): the ids are no longer guaranteed identical, so the
+    persistent conflict splits the tracks and neither is unreliable any more."""
+    def feed(t):
+        sid = 19 if t < 8. else 1019
+        return [(sid, 'bsm', -400.+15.*t, 0., 90., 15., None), (19, 'srm', -400.+15.*t+15., 0., None, None, None)]
+    coord = coordinator(corridor)
+    log = simulate(coord, 12., feed)
+    unrel = [ev for ev in coord.events if ev[3] == 'unreliable']
+    split = [ev for ev in coord.events if ev[3] == 'split']
+    assert len(unrel) == 1 and unrel[0][0] < 2.5
+    assert len(split) == 1 and 8. <= split[0][0] < 9.    # stamped with the buffered sample
+    assert 'bsm id 1019 split' in split[0][4]
+    assert len(log[-1].keys) == 2
+    by_source = {tuple(sorted(st.inputs.ids())): st for st in coord.stations.values()}
+    assert set(by_source) == {('bsm',), ('srm',)}
+    assert all(st.inputs.unreliable is None for st in coord.stations.values())
+    assert by_source[('srm',)].id == 19          # the yield-holding track keeps its key
+    assert by_source[('bsm',)].inputs.ids() == {'bsm': 1019}
 
 
 def test_source_conflict_in_factor_detail_and_arbitration():
@@ -254,8 +349,35 @@ def test_inconsistent_measured_speed_triggers_on_the_higher_closing_speed(corrid
     assert log[on].t == pytest.approx(11.7, abs=.4)
     status = coord.status(14.)['tracks'][0]
     assert status['inputs']['kinematics_check']['active'] and 'kinematics inconsistent' in status['flags']
-    assert status['velocity_source'] == 'measured'
-    assert 'position-derived velocity' in coord.entries[0].trigger_reason
+    # While inconsistent the class/primary facts follow the positions; the measured
+    # value stays an alternative (it would trigger later here, so it does not win).
+    assert status['velocity_source'] != 'measured'
+    assert '(measured kinematics)' not in log[on].d.reason
+
+
+def test_inconsistent_higher_measured_speed_triggers_earlier(corridor):
+    def feed(t):          # moves at 15 m/s, reports 20 m/s (bias +5)
+        return [(19, 'bsm', -400.+15.*t, 0., 90., 20., None)]
+    coord = coordinator(corridor)
+    log = simulate(coord, 14., feed)
+    on = [e.d.trigger for e in log].index(True)
+    # measured 20 m/s: tau 15 s at gap 300 m -> t = 6.7 s (derived alone: 11.7 s)
+    assert log[on].t == pytest.approx(6.7, abs=.4)
+    assert '(measured kinematics)' in log[on].d.reason
+    assert 'kinematics inconsistent' in coord.status(14.)['tracks'][0]['flags']
+
+
+def test_wrong_measured_heading_does_not_hide_an_approaching_vehicle(corridor):
+    """A reported heading 45 deg off the true motion would classify the ambulance as
+    IRRELEVANT; once the check flags it, the class follows the positions."""
+    def feed(t):
+        return [(19, 'bsm', -400.+15.*t, 0., 135., 15., None)]
+    coord = coordinator(corridor)
+    log = simulate(coord, 14., feed)
+    on = [e.d.trigger for e in log].index(True)
+    assert log[on].t == pytest.approx(11.7, abs=.4)            # the ideal trigger time
+    assert all(e.cls[19] == 'BEHIND_APPROACHING' for e in log if e.t >= 3.)
+    assert any(ev[3] == 'inconsistent' for ev in coord.events)
 
 
 # ------------------------------------------------------------ decision 6

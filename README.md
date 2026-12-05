@@ -192,8 +192,9 @@ flag: `measured`, `derived` or `missing`. Observations are fused per vehicle
   the operator). Status and planning factor: "source conflict".
 - **Measured kinematics first:** the BSM speed/heading (8191 / 28800 = missing) are used;
   the values derived from positions are a consistency check (> 3 m/s or 30 deg for > 1 s:
-  `kinematics_inconsistent`, the trigger also evaluates the derived velocity and the
-  higher closing speed wins). No heading is derived below 1 m/s.
+  `kinematics_inconsistent`: the class then follows the position-derived motion, and the
+  trigger also evaluates the measured kinematics; the higher closing speed wins). No
+  heading is derived below 1 m/s.
 - **SRM position:** classifier mode uses J2735 `requestor.position` when present, else the
   wrapper `lat`/`lon`; the two are cross-checked (> 5 m: unreliable). Legacy: the wrapper.
 - **Intent:** SRM intent (inBound/outBound lanes) is kept as data only.

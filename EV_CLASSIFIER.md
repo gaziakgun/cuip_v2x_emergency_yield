@@ -88,8 +88,19 @@ alone decides.
   been silent `assoc_confirm_s` (0.3 s); if the old id keeps talking the new id becomes its
   own track. The joined track keeps its identity, generation and settle state: no reset,
   re-settle or re-trigger;
+- the decision is taken jointly for all unknown ids once `assoc_confirm_s` has passed:
+  each is scored against every track whose id of that source has gone silent, by the
+  mean distance of all its buffered samples from that track's smoothed prediction (the
+  window mean moved along the same source's velocity, the measured one for a BSM), and
+  pairs are assigned cheapest first, one id per track. One noisy sample cannot swap two
+  vehicles, and a track that fell back to the SRM is still matched on its BSM motion;
 - two distinct vehicles close together do not merge (an id still talking is never taken
-  over; heading/speed must match).
+  over; heading/speed must match). Offline sweep (two vehicles at 15 m/s, rotations every
+  8 s, white GNSS noise per axis, 5 seeds): no noise: correct down to 0.5 m lateral / 1 m
+  longitudinal; sigma 0.5 m: >= 1.5 m lateral, >= 1 m longitudinal (simultaneous
+  rotations; staggered: all tested down to 0.5 m / 1 m); sigma 1 m: >= 3 m lateral, >= 2 m
+  longitudinal (simultaneous; staggered: all). Closer than that, simultaneous rotations
+  of two vehicles can swap their ids: the stable-id feed requirement stays.
 
 **Fusion (`input_fusion.py`):** each source has its own clock and tracker.
 - Kinematics and time come from `input.primary` (default `bsm`) while it is fresh
@@ -97,7 +108,10 @@ alone decides.
 - A switch keeps the track generation and its settle state.
 - **Conflict:** BSM and SRM positions more than `input.position_conflict_m` (10 m) apart set
   `position_conflict`. Persisting `input.conflict_persist_s` (1 s):
-  - ids not guaranteed identical (a source linked by position): split into two tracks;
+  - ids not guaranteed identical (a source linked by position): split into two tracks.
+    This also applies when a conflict that started with identical ids (unreliable)
+    persists after an id change (e.g. the BSM id rotated and rejoined by position): the
+    track splits and the unreliable state ends;
   - ids identical: the BSM stays active but the track is UNRELIABLE. The trigger is
     evaluated on both positions and the more threatening one (smaller τ / distance) wins;
     an active yield is never released (radius release and SRM-hold timeout grant are
@@ -106,9 +120,10 @@ alone decides.
 - **Measured kinematics:** a measured speed/heading has priority (J2735 8191 / 28800 =
   missing). The derived values (position regression) are a consistency check: a
   disagreement > `input.kin_speed_tol_mps` (3) or `input.kin_heading_tol_deg` (30) for
-  `input.kin_persist_s` (1 s) flags `kinematics_inconsistent`; the trigger then also
-  evaluates the derived velocity and uses the more conservative result (higher closing
-  speed). No heading is derived below `classify.min_speed_for_heading_mps` (1.0): the
+  `input.kin_persist_s` (1 s) flags `kinematics_inconsistent`. While flagged, the class
+  follows the position-derived motion (a wrong reported heading must not make an
+  approaching vehicle IRRELEVANT) and the trigger also evaluates the measured kinematics:
+  the more conservative result (higher closing speed) wins. No heading is derived below `classify.min_speed_for_heading_mps` (1.0): the
   measured or last valid heading is used. An SRM without kinematics keeps the derived
   values.
 - **SRM position:** classifier mode uses J2735 `requestor.position` when present, else the

@@ -403,14 +403,24 @@ def test_native_vehicle_profile_fails_closed_at_startup(boundary):
 def test_vehicle_input_modes(boundary, monkeypatch, name, classifier):
     """Classifier off: SRM-only, legacy radius, no BSM subscription. Stage-4 profile:
     classifier on, BSM primary (subscribed), SRM fallback; oncoming/crossing off."""
-    topics = []
-    monkeypatch.setattr(Node, 'create_subscription', lambda self, cls, topic, *a, **kw: topics.append(topic) or NS())
+    topics, depth = [], {}
+
+    def subscription(self, cls, topic, callback, qos, *a, **kw):
+        topics.append(topic)
+        depth[topic] = qos.depth
+        return NS()
+    monkeypatch.setattr(Node, 'create_subscription', subscription)
     params = profile(name)
     assert params['use_sim_time'] is False and params['execute_actions'] is True
     boundary.overrides.update(flat(params))
     node = EmergencyYieldNode()
     assert node.ev_enabled is classifier
     assert ('/v2x/bsm' in topics) is classifier and '/v2x/srm' in topics
+    # Several vehicles may send back-to-back: a deeper queue in classifier mode; the
+    # legacy SRM-only subscription is unchanged (depth 1).
+    assert depth['/v2x/srm'] == (20 if classifier else 1)
+    if classifier:
+        assert depth['/v2x/bsm'] == 20
     if classifier:
         assert params['monitored_station_ids'] == [19]
         assert params['input'] == dict(params['input'], primary='bsm', bsm=dict(enabled=True), srm=dict(enabled=True))

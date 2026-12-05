@@ -413,8 +413,11 @@ def fake_node(**inputs):
 
 
 def test_node_callbacks_go_through_the_adapters_and_report_rejections():
+    # The node stamps arrivals with the wall clock: the valid BSM carries the current
+    # second of the minute (a fixed secMark made this test depend on when it ran).
+    import time
     n = fake_node()
-    n.on_bsm(SimpleNamespace(data=bsm()))
+    n.on_bsm(SimpleNamespace(data=bsm(sec=int(time.time() % 60*1000))))
     n.on_srm(SimpleNamespace(data=srm()))
     n.on_bsm(SimpleNamespace(data=bsm(sec=70000)))
     n.on_bsm(SimpleNamespace(data=bsm(alerts=False)))

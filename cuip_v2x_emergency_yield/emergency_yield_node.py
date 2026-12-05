@@ -32,7 +32,7 @@ from .map_info_projection import MapInfoProjection
 from .yield_decision import Config, Observation
 from .srm_hold import SrmHoldConfig, SrmHoldPolicy, classify as classify_ambulance
 from .retrigger import RetriggerConfig, RetriggerSuppression
-from .ev_node import EvNodeMixin
+from .ev_node import EV_INPUT_QUEUE_DEPTH, EvNodeMixin
 from . import planning_factors as pf
 from .autoware_adapter import AutowareAdapter
 from types import SimpleNamespace
@@ -230,7 +230,12 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         sensor = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         def sub(cls, topic, callback, qos=latched):
             self.subs.append(self.create_subscription(cls, topic, callback, qos))
-        sub(String, self.p['srm_topic'], self.on_srm, sensor)
+        # Classifier mode: several emergency vehicles may send back-to-back; a depth-1
+        # queue would keep only the last one (stale messages are rejected by age).
+        # Legacy (classifier off): unchanged.
+        sub(String, self.p['srm_topic'], self.on_srm,
+            QoSProfile(depth=EV_INPUT_QUEUE_DEPTH, reliability=ReliabilityPolicy.BEST_EFFORT)
+            if self.ev_enabled else sensor)
         sub(Odometry, self.p['ego_topic'], self.on_ego, sensor)
         sub(Trajectory, self.p['trajectory_topic'], self.on_trajectory, sensor)
         sub(LaneletRoute, self.p['route_topic'], self.on_route)
@@ -1152,6 +1157,10 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         entries = {e.station: e for e in self.ev.entries} if available else {}
         hold = self.srm_hold.as_dict()
         note = stop_note or (hold['reason'] if hold['active'] and hold['reason'] else '')
+        blocked = getattr(self, 'release_blocked', None)
+        if blocked and not stop_note:
+            # The timeout grant is withheld (EV source conflict): say so instead of "releasing".
+            note = (f'{note}; ' if note else '') + f'release withheld: {blocked}; operator release required'
         limit = self.velocity_limit if self.own_velocity_limit else None
         distance = observation.distance if observation is not None else None
         positions = self.factor_positions(now)

@@ -193,8 +193,14 @@ class Decision:
     flags: list = field(default_factory=list)
 
 
-def arbitrate(entries, yield_active, yield_station, config):
-    """Decision over all entries (one per tracked station)."""
+FOCUS_HYSTERESIS_S = 1.     # keep the previous asking focus unless another is this much more urgent
+
+
+def arbitrate(entries, yield_active, yield_station, config, prev_focus=None):
+    """Decision over all entries (one per tracked station). ``prev_focus``: the
+    previous decision's focus; while it still asks for a yield it stays the focus unless
+    another station's tau is more than ``FOCUS_HYSTERESIS_S`` smaller (two vehicles
+    with nearly equal tau must not alternate: the yield confirmation follows the focus)."""
     d = Decision()
     by_station = {e.station: e for e in entries}
     asking = [e for e in entries if e.trigger and not e.suppressed]
@@ -233,6 +239,9 @@ def arbitrate(entries, yield_active, yield_station, config):
         return d
     if asking:
         best = min(asking, key=lambda e: (e.tau, e.facts.distance))
+        prev = next((e for e in asking if e.station == prev_focus), None)
+        if prev is not None and not prev.tau-best.tau > FOCUS_HYSTERESIS_S:
+            best = prev
         d.focus, d.trigger = best.station, True
         d.reason = f'{best.cls} station {best.station}: {best.trigger_reason}'
         return d

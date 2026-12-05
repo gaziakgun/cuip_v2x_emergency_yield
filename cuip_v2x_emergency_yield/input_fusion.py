@@ -27,8 +27,9 @@ vehicles, or provide a mapping). Fallback, always active: an unknown id (a BSM i
 rotation, or an SRM whose stationID differs from the BSM id) joins an existing
 track when it is within ``assoc_gate_m`` of that track's predicted position with a
 consistent heading (``assoc_heading_tol_deg``) and speed (``assoc_speed_tol_mps``);
-a rotation is confirmed once the old id has been silent ``assoc_confirm_s``. The
-track keeps its identity and settle state (no reset, re-settle or re-trigger). Each
+a rotation is confirmed once the old id has been silent ``assoc_confirm_s``, jointly
+for all unknown ids, on the mean distance of all buffered samples from each track's
+smoothed same-source prediction (``EmergencyTracker.predict``). The track keeps its identity and settle state (no reset, re-settle or re-trigger). Each
 source records how it is linked (``link`` 'id' or 'position') and the ids seen.
 
 Conflict: when both sources are fresh their positions are compared at the same
@@ -36,7 +37,7 @@ sample time (the other source's last position, moved along its velocity); more t
 ``position_conflict_m`` apart for ``conflict_persist_s`` is a source conflict:
 
 - ids not guaranteed identical (a position-linked source): the coordinator splits it
-  into its own track;
+  into its own track (also when the ids stop being identical while the conflict lasts);
 - ids identical: the track stays on the active source but is UNRELIABLE: the
   trigger uses whichever position is more threatening, and an active yield is never
   released while it lasts ("source conflict" in the status and the planning factor).
@@ -47,8 +48,9 @@ An SRM whose J2735 ``requestor.position`` and wrapper ``lat``/``lon`` are more t
 Kinematics: measured BSM speed/heading take priority (J2735 unavailable codes are
 missing). The derived values (from positions) are a consistency check: more than
 ``kin_speed_tol_mps`` / ``kin_heading_tol_deg`` apart for ``kin_persist_s`` flags
-``kinematics_inconsistent`` and the trigger also evaluates the derived velocity (the
-more conservative, i.e. higher closing speed, wins). No heading is derived below
+``kinematics_inconsistent``: the class then follows the position-derived motion and the
+trigger also evaluates the measured kinematics (the more conservative, i.e. higher
+closing speed, wins). No heading is derived below
 ``classify.min_speed_for_heading_mps``. An SRM without kinematics keeps the derived
 values.
 
@@ -160,6 +162,9 @@ class FusedTracker:
         self.generation = next(_GENERATIONS)
         self._inner = (self.active, self._cur().generation)
         self._started, self._count_floor = None, 0
+
+    def predict(self, now, max_ahead_s=1.):
+        return self._cur().predict(now, max_ahead_s)
 
     def estimate(self, now, max_extrapolation_s=0., latency_s=0.):
         self._sync()

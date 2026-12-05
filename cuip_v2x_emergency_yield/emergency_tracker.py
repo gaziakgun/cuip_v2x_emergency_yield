@@ -111,6 +111,30 @@ class EmergencyTracker:
                     residual_m=self.residual, duplicate_timestamps=self.duplicate_timestamps,
                     reason=self.reason, last_reset_reason=self.last_reset_reason)
 
+    def predict(self, now, max_ahead_s=1.):
+        """Smoothed (x, y, vx, vy) at ``now`` for association: the mean of the sample
+        window moved along the velocity (the measured one when the last sample carries
+        it, else the regression). Averages per-sample GNSS noise, unlike ``estimate``
+        (anchored on the last sample). None with < 2 samples or a last sample older than
+        ``max_ahead_s``."""
+        if len(self.samples) < 2 or not -1e-6 <= now-self.samples[-1][0] <= max_ahead_s:
+            return None
+        n = len(self.samples)
+        t = self.samples[-1][0]
+        mt = sum(s[0] for s in self.samples)/n
+        mx = sum(s[1] for s in self.samples)/n
+        my = sum(s[2] for s in self.samples)/n
+        vx = vy = None
+        if self.measured is not None and self.measured[0] == t and None not in self.measured[1:]:
+            vx, vy = self.measured[2]*math.cos(self.measured[1]), self.measured[2]*math.sin(self.measured[1])
+        else:
+            den = sum((s[0]-mt)**2 for s in self.samples)
+            if den <= 0:
+                return None
+            vx = sum((s[0]-mt)*(s[1]-mx) for s in self.samples)/den
+            vy = sum((s[0]-mt)*(s[2]-my) for s in self.samples)/den
+        return mx+vx*(now-mt), my+vy*(now-mt), vx, vy
+
     def estimate(self, now, max_extrapolation_s=0., latency_s=0.):
         """Track at ``now``. With ``max_extrapolation_s`` > 0 a reliable track's
         position is extrapolated by its velocity over (now - sample time +
