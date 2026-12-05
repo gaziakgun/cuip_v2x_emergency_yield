@@ -185,9 +185,15 @@ def test_stationary_side_road_radius_entry_timeout_exit_release_and_route_guard(
         assert not stop_status.data
         assert coordinator.saved_route_id == coordinator.route_id
         assert states[-1]['radius_clearance_confirmed']
+        # The completed yield suppresses the same station: re-entry starts nothing.
+        assert coordinator.retrigger.active and coordinator.retrigger.cause == 'completed'
+        ambulance_y[0] = inside_y
+        until(lambda: states and 're-trigger suppressed' in states[-1]['reason'], 3.)
+        assert not coordinator.policy.active
+        # A new encounter (stands in for retrigger.srm_silence_s without SRM).
+        coordinator.retrigger.clear('new fixture encounter')
         # Reenter, then change the external route: radius exit cannot override it.
         coordinator.tracker.reset('new fixture encounter')
-        ambulance_y[0] = inside_y
         until(lambda: coordinator.policy.state == 'WAITING_FOR_AMBULANCE', 7.)
         route.uuid.uuid[0] = 2
         route_pub.publish(route)

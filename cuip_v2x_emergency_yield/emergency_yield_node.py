@@ -7,7 +7,9 @@ import time
 from shapely.errors import ShapelyError
 
 import rclpy
+from rclpy.signals import SignalHandlerOptions
 from rclpy.clock import Clock, ClockType
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from rosidl_runtime_py.convert import message_to_ordereddict
@@ -27,6 +29,8 @@ from .srm_subscriber import parse_srm
 from .emergency_tracker import EmergencyTracker
 from .map_info_projection import MapInfoProjection
 from .yield_decision import Config, Observation
+from .srm_hold import SrmHoldConfig, SrmHoldPolicy, classify as classify_ambulance
+from .retrigger import RetriggerConfig, RetriggerSuppression
 from .autoware_adapter import AutowareAdapter
 from types import SimpleNamespace
 from .road_geometry import project
@@ -47,6 +51,11 @@ def fingerprint(value):
 
 
 VELOCITY_LIMIT_SENDER = 'cuip_v2x_emergency_yield'
+# Native states in which an SRM loss is covered by the SRM-timeout hold policy
+# instead of failing to ERROR (the yield is in progress or being released).
+NATIVE_HOLD_STATES = ('REQUESTING_PULL_OVER', 'PULLING_OVER', 'WAITING_FOR_AMBULANCE', 'FALLBACK_STOP',
+                      'REQUESTING_RETURN', 'AWAITING_RESUME_CONFIRMATION', 'RETURNING',
+                      'RESTORING_MISSION', 'ENGAGING')
 
 
 class EmergencyYieldNode(Node):
@@ -61,6 +70,12 @@ class EmergencyYieldNode(Node):
                         request_source='cuip_v2x_emergency_yield',
                         input_timeout_s=1., future_stamp_tolerance_s=FUTURE_STAMP_TOLERANCE_S,
                         execute_actions=False)
+        # SRM-timeout hold policy (srm_hold.py).
+        defaults.update({'srm_hold.'+k: v for k, v in SrmHoldConfig().__dict__.items()})
+        # Re-trigger suppression (retrigger.py): after a completed yield or an
+        # operator release, the same station is ignored until seen ahead beyond
+        # the release radius or silent for this long.
+        defaults['retrigger.srm_silence_s'] = RetriggerConfig().srm_silence_s
         defaults.update({'pull_over.enabled': False, 'pull_over.detection_distance_m': 150.,
                          'pull_over.preferred_shoulder_side': 'right',
                          'pull_over.ambulance_confirmation_sec': .5,
@@ -153,6 +168,17 @@ class EmergencyYieldNode(Node):
             except (OSError, KeyError, TypeError, ValueError) as exc:
                 self.shoulder_error = 'vehicle/planner limits unavailable: '+str(exc)
         self.tracker = EmergencyTracker(timeout=self.p['srm_timeout_s'])
+        self.srm_hold = SrmHoldPolicy(SrmHoldConfig(**{key: float(self.p['srm_hold.'+key])
+                                                        for key in SrmHoldConfig.__dataclass_fields__}))
+        self.release_grant = ''
+        self.manual_release = None        # dict while an operator release is in progress
+        self.suppressed_generation = None # SRM acquisition at the last suppression arm (status only)
+        self.retrigger = RetriggerSuppression(RetriggerConfig(
+            srm_silence_s=float(self.p['retrigger.srm_silence_s']),
+            release_radius_m=float(self.p['yield_release_distance_m'])))
+        self.yield_was_completed = False
+        self.native_srm_hold = self.native_yield_cleared = False
+        self.release_checks_ready = False   # set by observe() every tick
         self.adapter = AutowareAdapter(self, self.p['stop_service'], self.p['request_source'])
         self.projection = self.info = self.route = self.mode = self.route_state = None
         self.ego = self.trajectory = None
@@ -182,6 +208,8 @@ class EmergencyYieldNode(Node):
             Trigger, '/v2x/emergency_yield/prepare_reset', self.prepare_reset)
         self.clear_failure_service = self.create_service(
             Trigger, '/v2x/emergency_yield/clear_failure', self.clear_failure)
+        # Operator release of an active yield (resolves to /emergency_yield/release_yield).
+        self.release_yield_service = self.create_service(Trigger, '~/release_yield', self.release_yield)
         self.subs = []
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              reliability=ReliabilityPolicy.RELIABLE)
@@ -213,7 +241,15 @@ class EmergencyYieldNode(Node):
         self.velocity_clear_pub = self.create_publisher(
             VelocityLimitClearCommand, '/planning/scenario_planning/clear_velocity_limit', latched)
         self.velocity_limit = None
-        self.publish_velocity_limit(None, startup=True)
+        # Autoware's external_velocity_limit_selector answers a clear command on an
+        # EMPTY sender table by publishing its never-initialised hardest limit,
+        # max_velocity 0.0, and the velocity smoother then stops the ego (seen in
+        # the planning simulator 2026-12-02). A clear is therefore sent only for a
+        # limit this process itself published and has not yet cleared: then this
+        # sender's entry is in the table and the clear removes exactly it. No
+        # clear at startup; a limit left by a crashed earlier process must be
+        # removed by the operator (README, "Velocity limit ownership").
+        self.own_velocity_limit = False
         self.steady = Clock(clock_type=ClockType.STEADY_TIME)
         self.timer = self.create_timer(1/self.p['control_update_rate_hz'], self.tick, clock=self.steady)
         if native_execution_requested(self.p):
@@ -462,18 +498,60 @@ class EmergencyYieldNode(Node):
                 ready = False
         return ready
 
-    def publish_velocity_limit(self, value, startup=False):
-        """Publish (value) or clear (None) this coordinator's velocity limit."""
+    def publish_velocity_limit(self, value):
+        """Publish (value) or clear (None) this coordinator's velocity limit.
+
+        A clear is sent only while this process owns a published limit (see
+        own_velocity_limit in __init__); otherwise it is skipped."""
         stamp = self.get_clock().now().to_msg()
         if value is None:
+            if not self.own_velocity_limit:
+                self.velocity_limit = None
+                return False
             self.velocity_clear_pub.publish(VelocityLimitClearCommand(
                 stamp=stamp, command=True, sender=VELOCITY_LIMIT_SENDER))
+            self.own_velocity_limit = False
+            self.drop_latched_velocity_history()
         else:
             self.velocity_limit_pub.publish(VelocityLimit(
                 stamp=stamp, max_velocity=float(value), use_constraints=False, sender=VELOCITY_LIMIT_SENDER))
-        if not startup:
-            self.get_logger().info('approach velocity limit '+('cleared' if value is None else f'{value:.2f} m/s'))
+            self.own_velocity_limit = True
+        self.get_logger().info('approach velocity limit '+('cleared' if value is None else f'{value:.2f} m/s'))
         self.velocity_limit = value
+        return True
+
+    def drop_latched_velocity_history(self, timeout_s=1.):
+        """After a delivered clear, recreate both latched publishers so a selector
+        that restarts later does not replay an old limit and clear in arbitrary
+        order (a replayed clear on its empty table is the 0 m/s case above)."""
+        wait = getattr(self.velocity_clear_pub, 'wait_for_all_acked', None)
+        if wait is None:
+            return  # no DDS publisher (offline tests): nothing is latched
+        try:
+            acked = wait(Duration(seconds=timeout_s))
+        except Exception:  # noqa: BLE001 - diagnostics only; keep the publishers then
+            acked = False
+        if not acked:
+            self.get_logger().warn('velocity limit clear not acknowledged within %.1f s; '
+                                   'keeping latched publishers' % timeout_s)
+            return
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+        self.destroy_publisher(self.velocity_limit_pub)
+        self.destroy_publisher(self.velocity_clear_pub)
+        self.velocity_limit_pub = self.create_publisher(
+            VelocityLimit, '/planning/scenario_planning/max_velocity_candidates', latched)
+        self.velocity_clear_pub = self.create_publisher(
+            VelocityLimitClearCommand, '/planning/scenario_planning/clear_velocity_limit', latched)
+
+    def release_own_velocity_limit_on_shutdown(self):
+        """Same ownership rule at shutdown: clear only a limit this process set."""
+        if not self.own_velocity_limit:
+            return
+        try:
+            self.publish_velocity_limit(None)
+        except Exception as exc:  # noqa: BLE001 - shutdown path must not raise
+            self.get_logger().error('could not clear own velocity limit at shutdown: '+str(exc))
 
     def update_velocity_limit(self, allowed):
         """Limit to Goal Planner's pull_over_velocity while an issued pull-over
@@ -537,6 +615,152 @@ class EmergencyYieldNode(Node):
         response.message = ('resume confirmed for this encounter; continuous gates still apply'
             if response.success else 'resume refused: require confirmed clearance, own stop and ready unchanged context')
         return response
+
+    def yield_in_progress(self):
+        """A yield this node holds or is releasing (in-lane policy or native maneuver)."""
+        if self.policy.active:
+            return True
+        return bool(self.native and self.native.policy.state in NATIVE_HOLD_STATES)
+
+    def release_yield(self, request, response):
+        """Operator release (~/release_yield, std_srvs/Trigger) from any yield state.
+
+        The release replaces only the clearance evidence (radius or passage). The
+        normal release path runs: the own stop must be accepted, route, mode and
+        trajectory unchanged and valid; a native pull-over completes into the
+        refuge first and then returns on the original mission. ERROR, and a
+        native FALLBACK_STOP without automatic resume, use the operator recovery
+        sequence (clear_failure). The ambulance of this SRM acquisition is then
+        ignored until it is seen ahead of the ego beyond the release radius or no
+        SRM arrives from it for retrigger.srm_silence_s (retrigger.py).
+        std_srvs/Trigger carries no caller identity; time and context are logged."""
+        now = self.get_clock().now().nanoseconds/1e9
+        state = self.native.policy.state if self.native else self.policy.state
+        distance = getattr(self, 'last_distance', None)
+        srm_age = time.monotonic()-self.srm_receipt if math.isfinite(self.srm_receipt) else None
+        context = (f'state={state} distance_m={distance} srm_age_s='
+                   f'{None if srm_age is None else round(srm_age, 2)} ros_time={now:.3f} '
+                   f'wall_time={time.strftime("%Y-%m-%dT%H:%M:%S%z")} caller=unknown (std_srvs/Trigger)')
+        response.success = False
+        if not self.p['execute_actions'] or self.actions_inhibited:
+            response.message = 'release refused: actions disabled or inhibited; nothing is held by this node'
+        elif self.native and (self.native.policy.state == 'ERROR' or (
+                self.native.policy.state == 'FALLBACK_STOP' and self.native.policy.route_attempted
+                and not self.native.policy.auto_resume)):
+            self.clear_failure(request, response)
+            response.message = 'operator recovery (clear_failure): '+response.message
+        elif self.yield_in_progress() and (self.context_changed or self.policy.context_changed):
+            # Restart-adopted stop or changed route/projection/control context:
+            # the release checks cannot pass, so do not report an accepted release.
+            response.message = ('release refused: route/projection/control context changed or the stop was '
+                                'adopted after a restart (' + ', '.join(self.context_change_reasons or
+                                                                        ['unknown prior context']) +
+                                '); check the scene, then use: ros2 run cuip_v2x_emergency_yield reset_stop '
+                                '--confirm-scene-clear')
+        elif self.yield_in_progress():
+            self.manual_release = dict(requested_ros_time=round(now, 3),
+                                       requested_wall_time=time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+                                       state=state, generation=self.last_generation)
+            self.arm_retrigger('manual_release')
+            response.success = True
+            response.message = ('release accepted; the normal release path runs (own stop accepted, unchanged '
+                                'route, mode and trajectory)'
+                                + ('; a pull-over in progress completes into the refuge first'
+                                   if self.native and self.native.policy.state in
+                                   ('REQUESTING_PULL_OVER', 'PULLING_OVER') else ''))
+        elif math.isfinite(self.srm_receipt) and time.monotonic()-self.srm_receipt <= self.p['srm_timeout_s']:
+            self.arm_retrigger('manual_release')
+            response.success = True
+            response.message = ('no yield in progress; this station is ignored until it is seen ahead beyond the '
+                                'release radius or sends no SRM for retrigger.srm_silence_s')
+        else:
+            response.message = 'nothing to release: no yield in progress and no tracked ambulance'
+        self.get_logger().warn(f'~/release_yield called: {context} -> success={response.success}: '
+                               f'{response.message}')
+        return response
+
+    def note_completion(self):
+        """Arm re-trigger suppression once per completed yield (in-lane resume
+        to IDLE, or native COMPLETED including the legacy fallback completion)."""
+        completed = bool(self.native.policy.state == 'COMPLETED' if self.native else
+                         (self.policy.resumed and not self.policy.active))
+        if completed and not self.yield_was_completed:
+            self.arm_retrigger('completed')
+        self.yield_was_completed = completed
+
+    def arm_retrigger(self, cause):
+        """Suppress a new yield for the configured station (retrigger.py)."""
+        self.retrigger.arm(self.p['station_id'], cause, time.monotonic())
+        self.suppressed_generation = self.last_generation
+        self.get_logger().info(f're-trigger suppression armed for station {self.p["station_id"]} ({cause})')
+
+    def apply_srm_hold(self, now, observation):
+        """SRM-timeout hold policy, operator release and suppression for this tick.
+
+        Runs after observe() and before the decision policies; it only adds the
+        release grant / suppression to the observation and the native input."""
+        mono = time.monotonic()
+        track = self.tracker.estimate(now)
+        srm_fresh = bool(math.isfinite(self.srm_receipt) and mono-self.srm_receipt <= self.p['srm_timeout_s']
+                         and track is not None)
+        ego_ok = bool(self.ego is not None and self.fresh(self.ego, self.ego_receipt, now))
+        if srm_fresh and ego_ok:
+            p, q = self.ego.pose.pose.position, self.ego.pose.pose.orientation
+            yaw = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
+            self.srm_hold.observe(*classify_ambulance(track, p.x, p.y, yaw, self.ego.twist.twist.linear.x,
+                                                      self.srm_hold.c.min_opening_mps))
+        was_holding = self.srm_hold.status.active
+        status = self.srm_hold.step(mono, self.yield_in_progress(), srm_fresh)
+        log = self.get_logger()
+        if status.event == 'started':
+            log.warn('SRM timeout during an active yield: '+status.reason)
+        elif status.event == 'released':
+            log.warn('SRM timeout policy RELEASES the yield ('+status.case+'): '+status.reason
+                     +'; the normal release path follows')
+        elif status.event == 'cancelled':
+            log.info(status.reason)
+        if status.warn and status.event != 'started':
+            log.warn('SRM timeout hold: '+('%.1f s until release' % status.remaining_s
+                                            if status.remaining_s is not None else 'holding indefinitely')
+                     +'; '+status.reason)
+        if (was_holding or status.event == 'cancelled') and self.native and self.native.policy.active:
+            # The same station re-acquired after an SRM gap during the hold: the
+            # tracker starts a new generation; keep the maneuver bound to it.
+            f = self.native.policy
+            if (srm_fresh and f.generation is not None and f.generation != self.last_generation
+                    and self.tracker.last_reset_reason == 'track time discontinuity/SRM gap'):
+                log.info(f'native maneuver re-bound to SRM acquisition {self.last_generation} after the gap')
+                f.generation = self.last_generation
+                if self.native.scope and self.native.scope.get('session') == f.session:
+                    self.native.scope['track_generation'] = self.last_generation
+        grant = ''
+        if self.manual_release is not None:
+            grant = 'manual'
+        elif status.release:
+            grant = 'srm_timeout_grace' if status.case == 'passed_grace' else 'srm_timeout_max_hold'
+        self.release_grant = grant
+        observation.release_grant = grant
+        if grant:
+            # The grant replaces the clearance evidence; every release check
+            # (route, mode, trajectory, own stop, single coordinator) still holds.
+            observation.resume_ready = bool(self.release_checks_ready)
+        longitudinal = None
+        if srm_fresh and ego_ok and observation.valid:
+            longitudinal = (track.x-p.x)*math.cos(yaw)+(track.y-p.y)*math.sin(yaw)
+        suppressed = self.retrigger.step(mono, self.p['station_id'], self.srm_receipt, longitudinal,
+                                         observation.distance if longitudinal is not None else None)
+        if not suppressed and self.retrigger.cleared_reason and self.suppressed_generation is not None:
+            self.get_logger().info('re-trigger suppression cleared: '+self.retrigger.cleared_reason)
+            self.suppressed_generation = None
+        if suppressed and not self.yield_in_progress():
+            observation.suppressed = True
+            observation.valid = False
+            observation.distance = math.inf
+            observation.reason = ('ambulance released by the operator' if self.retrigger.cause == 'manual_release'
+                                  else 'yield for this station already completed')+'; re-trigger suppressed'
+        self.native_srm_hold = bool(status.active and not srm_fresh and ego_ok)
+        self.native_yield_cleared = bool(grant)
+        return observation
 
     def clear_failure(self, request, response):
         """Operator recovery from ERROR / FALLBACK_STOP (RViz panel button).
@@ -811,6 +1035,8 @@ class EmergencyYieldNode(Node):
                 self.mark_context_changed(f'ROS clock discontinuity ({now-self.last_ros_time:+.2f} s between ticks)')
         self.last_ros_time = now
         observation = self.observe(now)
+        self.last_distance = round(observation.distance, 2) if math.isfinite(observation.distance) else None
+        self.apply_srm_hold(now, observation)
         was_active = self.policy.active
         action = 'none' if self.native else self.policy.step(now, observation)
         if not was_active and self.policy.active:
@@ -875,7 +1101,8 @@ class EmergencyYieldNode(Node):
                 # Operator recovery: the policy verified route, standstill and plan.
                 arrived_release |= self.native.policy.state == 'RECOVERING'
                 if action == 'release_stop' and not arrived_release and not (
-                        (self.resume_confirmed or self.auto_legacy_resume()) and observation.resume_ready):
+                        (self.resume_confirmed or self.auto_legacy_resume() or observation.release_grant)
+                        and observation.resume_ready):
                     self.clear_resume_confirmation()
                     action = 'request_stop'
                 if allowed and action in ('request_stop', 'release_stop'):
@@ -885,7 +1112,18 @@ class EmergencyYieldNode(Node):
                 action = 'request_stop'
                 if allowed:self.adapter.request(True)
         self.update_velocity_limit(allowed if self.native else False)
-        status = dict(state=self.policy.state, station_id=self.p['station_id'],
+        self.note_completion()
+        if self.manual_release is not None and not self.yield_in_progress():
+            self.get_logger().warn('operator release completed: '+json.dumps(self.manual_release))
+            self.manual_release = None
+        hold = self.srm_hold.as_dict()
+        status = dict(srm_hold=hold, release_grant=self.release_grant or None,
+                      hold_reason=hold['reason'] if hold['active'] else None,
+                      hold_remaining_s=hold['remaining_s'] if hold['active'] else None,
+                      manual_release=self.manual_release,
+                      operator_suppressed_generation=self.suppressed_generation,
+                      retrigger_suppression=self.retrigger.status(time.monotonic()),
+                      own_velocity_limit_active=self.own_velocity_limit,state=self.policy.state, station_id=self.p['station_id'],
                       decision_policy='distance_only',
                       yield_radius_m=self.policy.c.yield_trigger_distance_m,
                       yield_release_radius_m=self.policy.c.yield_release_distance_m,
@@ -973,14 +1211,27 @@ class EmergencyYieldNode(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    import signal
+    # Own signal handling keeps the context valid in the shutdown path, so the
+    # own velocity limit (if any) can still be cleared.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+
+    def terminate(signum, frame):
+        raise KeyboardInterrupt
+    # Install both explicitly: a process started in the background (or by a
+    # supervisor) may inherit SIGINT as ignored, and then Python raises no
+    # KeyboardInterrupt by itself; ros2 launch stops its children with SIGINT.
+    signal.signal(signal.SIGINT, terminate)
+    signal.signal(signal.SIGTERM, terminate)
     node = EmergencyYieldNode()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        # Never release a yield merely because this process exits.
+        # Never release a yield (own stop) merely because this process exits.
+        # The approach velocity limit is cleared only if this process set it.
+        node.release_own_velocity_limit_on_shutdown()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

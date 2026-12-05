@@ -27,6 +27,25 @@
     request_source: cuip_v2x_emergency_yield
     # Real effect: requests and releases this package's own stop source only.
     execute_actions: true
+    # SRM-timeout hold (srm_hold.py). While a yield is active and SRMs stop:
+    #  - last known ambulance ahead of the ego and moving away (opening faster than
+    #    min_opening_mps): release after passed_release_grace_s;
+    #  - otherwise (behind, approaching, unknown): hold max_hold_s, WARN every
+    #    warn_period_s, then release; max_hold_s <= 0 holds indefinitely.
+    # A release only replaces the clearance evidence: the own stop, route, mode and
+    # trajectory checks of the normal release path still apply. A fresh SRM cancels
+    # the hold. Operator release: ros2 service call /emergency_yield/release_yield
+    # std_srvs/srv/Trigger.
+    srm_hold:
+      passed_release_grace_s: 2.0
+      max_hold_s: 30.0
+      min_opening_mps: 0.5
+      warn_period_s: 1.0
+    # Re-trigger suppression: after a completed yield or ~/release_yield, the
+    # same station_id starts no new yield until it is seen ahead of the ego
+    # beyond yield_release_distance_m, or no SRM arrives from it for this long.
+    retrigger:
+      srm_silence_s: 10.0
     native_pull_over:
       enabled: false
       dry_run: true

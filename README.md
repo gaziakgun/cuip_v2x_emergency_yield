@@ -160,8 +160,8 @@ a valid unchanged route, active autonomous control, fresh nearby moving trajecto
 no other stop requester and a functioning stop service. Mode is never forced back
 to autonomous after a user changes it. A successful release and observed removal
 of the own source are required before reporting normal driving resumed. Missing
-SRM or localization holds the yield; disappearance of the SRM stream never counts
-as radius exit. Map geometry and observer heartbeats are not required. This
+localization holds the yield. Missing SRMs never count as a radius exit; they start
+the SRM-timeout hold below, which releases only through the same release checks. Map geometry and observer heartbeats are not required. This
 fallback may obstruct the ambulance's lane.
 
 Status exposes `decision_policy=distance_only`, `yield_radius_m`,
@@ -177,6 +177,97 @@ External context changes, restart recovery and unresolved service outcomes requi
 operator investigation; there is intentionally no automatic bypass of these guards.
 Run a single coordinator. `execute_actions:=false` observes/decides without service
 calls. Read status before enabling actions if the scene is not yet ready.
+
+## SRM timeout during a yield (`srm_hold.*`)
+
+When SRMs stop arriving (`srm_timeout_s`, 1 s) while a yield is active (in-lane
+stop or native pull-over), the node can no longer measure the ambulance. It
+decides from the **last known ambulance state** (`srm_hold.py`): position and
+velocity from the SRM track, classified against the ego heading and odometry.
+
+| Last known state | Behaviour |
+|---|---|
+| Ahead of the ego along its heading **and** range opening by more than `min_opening_mps` ("passed and moving away") | Release after `passed_release_grace_s` (2.0 s) through the normal `RESUMING → IDLE` path. |
+| Anything else: behind, beside, approaching, stationary, head-on (already passed but behind), unreliable track, never seen | Hold for `max_hold_s` (30.0 s), WARN every `warn_period_s` (1 s) with the remaining time, then release through `RESUMING` with a clear WARN. `max_hold_s <= 0` holds indefinitely. |
+
+- The case is fixed when the hold starts.
+- A new valid SRM during the hold cancels the timeout (INFO log) and normal
+  distance handling resumes; a later gap starts a full new hold.
+- A grant replaces only the clearance evidence. Own stop accepted, standstill (for a
+  timeout grant), unchanged route, AUTONOMOUS, valid trajectory and no context
+  change are all still required; otherwise the stop stays.
+- Native pull-over: a maneuver in progress continues under the hold (it no longer
+  goes to ERROR on a stale SRM while localization is fresh), completes into the
+  refuge, and then returns on the original mission (automatic resume) or requests
+  the return (operator confirmation), exactly as after a measured pass. An in-lane
+  `FALLBACK_STOP` resumes with the grant when `auto_resume_after_pass` is true.
+- Status `/v2x/emergency_yield/status`: `srm_hold` (`active`, `case`,
+  `release_granted`, `remaining_s`, `elapsed_s`, `reason`, `last_known_ambulance`),
+  `release_grant`, `hold_reason`, `hold_remaining_s`.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `srm_hold.passed_release_grace_s` | 2.0 | Case 1 grace. |
+| `srm_hold.max_hold_s` | 30.0 | Case 2 maximum hold; `<= 0` = indefinite. |
+| `srm_hold.min_opening_mps` | 0.5 | Opening rate needed for "moving away". |
+| `srm_hold.warn_period_s` | 1.0 | WARN period during the hold. |
+
+## Operator release (`~/release_yield`)
+
+```bash
+ros2 service call /emergency_yield/release_yield std_srvs/srv/Trigger
+```
+
+- Releases from any yield state (MONITORING to WAITING, native maneuver states)
+  through the normal release path; a pull-over in progress completes into the
+  refuge first. A manual release may also end a stop that is still decelerating.
+- ERROR, and a native FALLBACK_STOP without automatic resume, are handed to the
+  operator recovery sequence (`clear_failure`).
+- The station is then ignored (re-trigger suppression, below). Called with no
+  yield, it only suppresses that station.
+- Refused when `execute_actions` is false or actions are inhibited.
+- Refused for a stop adopted after a restart, or after a route/projection/control
+  context change: the release checks cannot pass there. Check the scene, stop the
+  coordinator, then `ros2 run cuip_v2x_emergency_yield reset_stop --confirm-scene-clear`.
+  (A coordinator that keeps running re-requests its adopted stop.)
+- Every call is logged at WARN with state, distance, SRM age, ROS and wall time.
+  `std_srvs/Trigger` carries no caller identity (`caller=unknown`); record the
+  operator in the test log.
+
+## Re-trigger suppression
+
+After a completed yield (in-lane resume, native `COMPLETED`) or an accepted
+`~/release_yield`, the same `station_id` starts no new yield until either:
+
+- it has been seen **ahead** of the ego (positive offset along the ego heading)
+  and beyond `yield_release_distance_m`, or
+- no SRM has arrived from it for `retrigger.srm_silence_s` (default 10 s).
+
+A new SRM acquisition after a short gap does not end the suppression. Without
+this rule, a slow ambulance that the ego catches up with after resuming caused
+a second, unnecessary yield. The suppression only hides the ambulance while no
+yield is in progress. The status topic reports `retrigger_suppression`.
+
+## Velocity limit ownership
+
+Autoware's `external_velocity_limit_selector` keeps a table of limits per sender.
+A `clear_velocity_limit` on an **empty** table makes it publish its uninitialised
+limit, `max_velocity 0.0`, and the velocity smoother stops the ego with no planning
+factor (seen in the planning simulator, universe 95a63318c).
+
+- The node sends a clear **only** for a limit it published itself in this process
+  (`own_velocity_limit`, status `own_velocity_limit_active`). No clear at startup.
+- Shutdown (SIGINT/SIGTERM) clears the own limit only if one is active. Both
+  signals have explicit handlers, because a node started in the background can
+  inherit SIGINT as ignored.
+- After an acknowledged clear both latched publishers are recreated, so a
+  restarted selector cannot replay an old limit/clear pair.
+- Residual risk: a limit left by a crashed (SIGKILL) process, sender
+  `cuip_v2x_emergency_yield`, stays in the selector until removed. Check
+  `/planning/scenario_planning/max_velocity`; if that limit is the effective one,
+  publish one clear with that sender (transient_local). The entry exists, so the
+  selector falls back to the next limit or its default. Never send a clear for a
+  sender that has no entry.
 
 ## Build and run
 
