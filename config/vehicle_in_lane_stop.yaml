@@ -52,3 +52,15 @@
       route_actions_enabled: false
     pull_over:
       enabled: false
+    # Watchdog (yield_supervisor.py; README "Yield node watchdog"): the supervisor stops the
+    # ego (moderate stop, own source) when the yield node's heartbeat is missing for more than
+    # timeout_s while it was protecting (any mode except idle / monitoring / inhibited), raises
+    # the operator alarm and reports on /diagnostics; the yield node is respawned. With
+    # execute_actions false: alarm and diagnostics only.
+    watchdog:
+      enabled: true
+      timeout_s: 0.5
+      adopt_hold_s: 1.0               # the respawned node holds its own stop this long before the watchdog releases
+      respawn_delay_s: 12.0             # > the DDS participant lease (Cyclone 10 s; Fast DDS 20 s -> use 22): see README "Yield node watchdog"
+      source: cuip_v2x_emergency_yield_watchdog
+      heartbeat_topic: /v2x/emergency_yield/heartbeat

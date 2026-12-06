@@ -1,5 +1,6 @@
 """V2X coordinator: Autoware retains all control and trajectory generation."""
 import copy
+import os
 import hashlib
 import json
 import math
@@ -32,6 +33,7 @@ from .yield_decision import Config, Observation
 from .srm_hold import SrmHoldConfig, SrmHoldPolicy, classify as classify_ambulance
 from .retrigger import RetriggerConfig, RetriggerSuppression
 from .autoware_adapter import AutowareAdapter
+from . import heartbeat as hb
 from types import SimpleNamespace
 from .road_geometry import project
 from .shoulder_search import (
@@ -70,6 +72,9 @@ class EmergencyYieldNode(Node):
                         request_source='cuip_v2x_emergency_yield',
                         input_timeout_s=1., future_stamp_tolerance_s=FUTURE_STAMP_TOLERANCE_S,
                         execute_actions=False)
+        # Watchdog (yield_supervisor.py): heartbeat every tick; a stop the supervisor
+        # left under its own source is adopted at (re)start (heartbeat.py).
+        defaults.update(hb.WATCHDOG_DEFAULTS)
         # SRM-timeout hold policy (srm_hold.py).
         defaults.update({'srm_hold.'+k: v for k, v in SrmHoldConfig().__dict__.items()})
         # Re-trigger suppression (retrigger.py): after a completed yield or an
@@ -232,6 +237,10 @@ class EmergencyYieldNode(Node):
             sub(PredictedObjects, self.p['pull_over.objects_topic'], self.on_objects, sensor)
         self.candidate_pub = self.create_publisher(MarkerArray, '/v2x/emergency_yield/shoulder_candidates', latched)
         self.status_pub = self.create_publisher(String, '/v2x/emergency_yield/status', latched)
+        self.heartbeat_pub = (self.create_publisher(String, self.p['watchdog.heartbeat_topic'], 10)
+                              if self.p['watchdog.enabled'] else None)
+        self.heartbeat_seq = 0
+        self.watchdog_stop_adopted = False
         # Approach speed limit (2026-11-16): an ego faster than Goal Planner's
         # pull_over_velocity makes Goal Planner walk the goal forward and finally
         # choose a lateral candidate half in the lane. Autoware's external velocity
@@ -907,6 +916,51 @@ class EmergencyYieldNode(Node):
             self.policy.adopt_hold()
             # After a coordinator restart, route ownership context is unknown.
             self.mark_context_changed('own stop hold adopted after a coordinator restart')
+        elif (self.adapter.seen_status and self.p['watchdog.enabled'] and not self.policy.active
+              and self.p['watchdog.source'] in self.adapter.other_sources):
+            # The watchdog stopped the ego while this node was down (or stalled): hold an
+            # own stop in its place (the supervisor then releases its source). As for an
+            # adopted own stop, only the operator recovery (reset_stop) ends it.
+            self.policy.adopt_hold()
+            self.policy.reason = 'watchdog stop adopted; operator recovery (reset_stop) required'
+            self.watchdog_stop_adopted = True
+            self.mark_context_changed('watchdog stop adopted after a coordinator restart or stall')
+            self.get_logger().error('watchdog stop found in the command gate: holding an own stop in its place; '
+                                    'check the scene, then: ros2 run cuip_v2x_emergency_yield reset_stop '
+                                    '--confirm-scene-clear')
+
+    def heartbeat_mode(self, observation):
+        """(mode, tracks summary) for the watchdog heartbeat (heartbeat.py)."""
+        tracks = []
+        known = bool(observation.valid)
+        approaching = hb.legacy_approaching(
+            observation.valid, observation.distance, observation.closing_speed,
+            self.policy.c.yield_release_distance_m, self.policy.trigger_since is not None)
+        if observation.valid:
+            tracks.append(dict(station=self.p['station_id'], distance_m=round(observation.distance, 1)
+                               if math.isfinite(observation.distance) else None))
+        native = bool(self.native and self.native.policy.owns_maneuver)
+        mode = hb.node_mode(
+            inhibited=self.actions_inhibited, yield_active=bool(self.policy.active or native),
+            yield_state=None if native else self.policy.state, srm_hold=self.srm_hold.status.active,
+            own_limit=bool(self.own_velocity_limit), approaching=approaching, known=known)
+        return mode, tracks
+
+    def publish_heartbeat(self, observation):
+        """One heartbeat per completed tick. A failure here is logged and the heartbeat
+        is skipped: the watchdog then treats the node as dead (fail-safe)."""
+        if self.heartbeat_pub is None:
+            return
+        try:
+            mode, tracks = self.heartbeat_mode(observation)
+            self.heartbeat_seq += 1
+            self.heartbeat_pub.publish(String(data=hb.encode(
+                self.heartbeat_seq, mode, own_stop=self.adapter.hold_confirmed,
+                watchdog_stop_adopted=self.watchdog_stop_adopted, tracks=tracks,
+                reason=self.policy.reason, pid=os.getpid())))
+            self.heartbeat_last_mode = mode
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+            self.get_logger().error('heartbeat not published: '+str(exc))
 
     def autonomous(self):
         return (self.mode is not None and self.mode.mode == OperationModeState.AUTONOMOUS
@@ -1197,12 +1251,16 @@ class EmergencyYieldNode(Node):
         for key in ('shoulder_search', 'selected_shoulder_candidate', 'native_pull_over'):
             if key in status:
                 status[key] = legacy_payload(status[key])
+        status['watchdog'] = dict(enabled=self.p['watchdog.enabled'], last_mode=getattr(self, 'heartbeat_last_mode', None),
+                                  watchdog_stop_adopted=self.watchdog_stop_adopted,
+                                  watchdog_stop_in_gate=self.p['watchdog.source'] in self.adapter.other_sources)
         status['timing'] = dict(
             ros_now_s=now if math.isfinite(now) else None,
             since_previous_tick_s=None if previous_start is None else round(tick_wall-previous_start, 6),
             previous_tick_duration_s=getattr(self, 'tick_duration_s', None),
             stale_inputs=self.stale_inputs)
         self.status_pub.publish(String(data=json.dumps(status, allow_nan=False)))
+        self.publish_heartbeat(observation)
         self.tick_duration_s = round(time.monotonic()-tick_wall, 6)
         log = (status['state'], status['reason'], status['error'])
         if log != self.last_log:
