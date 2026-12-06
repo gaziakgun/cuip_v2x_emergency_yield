@@ -181,6 +181,9 @@
       comfort_decel_mps2: 1.0
       max_decel_mps2: 2.5
       release_distance_m: 300.0
+      stop_behind_unconfirmed_m: 20.0   # stopped vehicle ahead (red light, traffic): front bumper this far behind its rear edge
+      stopped_default_length_m: 7.0     # without the BSM size field
+      response_time_s: 1.5              # queue-stop profile v*t + v^2/2a <= gap
     # (d) undivided oncoming: yield on the meeting time. Wrong-way overtake yields regardless.
     trigger_time_oncoming_s: 15.0   # meeting time gap / (v_a + v_e) for the oncoming yield (sweep 2026-12-04)
     oncoming:
@@ -195,3 +198,15 @@
       response_time_s: 1.5          # stop profile v*t + v^2/2a <= distance (planner lag)
       clear_m: 8.0                  # hold until the ambulance is this far from the route centreline
       hold_max_s: 10.0
+    # Watchdog (yield_supervisor.py; README "Yield node watchdog"): the supervisor stops the
+    # ego (moderate stop, own source) when the yield node's heartbeat is missing for more than
+    # timeout_s while it was protecting (yield / scene / hold / approaching), raises the
+    # operator alarm and reports on /diagnostics; the yield node is respawned. With
+    # execute_actions false: alarm and diagnostics only.
+    watchdog:
+      enabled: true
+      timeout_s: 0.5
+      adopt_hold_s: 1.0               # the respawned node holds its own stop this long before the watchdog releases
+      respawn_delay_s: 12.0             # > the DDS participant lease (Cyclone 10 s; Fast DDS 20 s -> use 22): see README "Yield node watchdog"
+      source: cuip_v2x_emergency_yield_watchdog
+      heartbeat_topic: /v2x/emergency_yield/heartbeat

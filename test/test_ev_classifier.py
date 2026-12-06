@@ -4,6 +4,7 @@ geometry, classification and hysteresis, time trigger, follow law, arbitration,
 divided-road detection, multi-station coordination. Pure (no ROS graph)."""
 import json
 import math
+from types import SimpleNamespace
 
 import pytest
 
@@ -377,6 +378,35 @@ def test_oncoming_meeting_time_trigger():
     trig, tau, _ = yield_trigger('ONCOMING', f, on)
     assert trig and tau == pytest.approx(500/26.)
     assert not yield_trigger('ONCOMING', facts(s_rel=600., v_along=-15., distance=600.), on)[0]
+
+
+def test_queue_stop_behind_a_stopped_vehicle():
+    """AHEAD_STOPPED (red light, traffic): front bumper stop_behind_unconfirmed_m (20 m)
+    behind the rear edge, not min_follow_distance_m; BSM length moves the stop point."""
+    from cuip_v2x_emergency_yield.follow_policy import stop_limit_behind
+    c = FollowConfig()
+    at = 20.+3.5+4.049                              # default 7 m vehicle, pacifica front
+    assert stop_limit_behind(at, None, 0., c).limit == 0.
+    assert stop_limit_behind(at+.1, None, 0., c).limit == 0.          # below min_speed_mps
+    gap = 50.
+    v = stop_limit_behind(at+gap, None, 5., c).limit
+    assert v == pytest.approx(-1.5+math.sqrt(1.5**2+2*gap))           # v*t_r + v^2/2a = gap
+    assert stop_limit_behind(at+1., 10., 0., c).limit == 0.            # 10 m long: 1.5 m further back
+    near = stop_limit_behind(at+10., None, 11., c)
+    assert near.hard and near.exceeds_max                               # 121/20 m/s^2 needed
+
+
+def test_follow_for_queues_stopped_follows_moving_holds_unknown():
+    from cuip_v2x_emergency_yield.response_arbiter import follow_for
+    c = FollowConfig()
+    f = lambda s, v=0.: SimpleNamespace(s_rel=s, v_along=v)
+    stop = follow_for(Entry(19, 'AHEAD_STOPPED', f(27.6)), c, 0.)
+    assert stop.limit == 0.
+    assert follow_for(Entry(19, 'AHEAD_STOPPED', f(60.)), c, 0.).limit > 0.        # creeps up to the queue point
+    moving = follow_for(Entry(19, 'AHEAD_MOVING', f(27.6, 4.)), c, 0.)
+    assert moving.limit == pytest.approx(4.*27.6/152.4)                              # proportional floor: gap opens
+    assert follow_for(Entry(19, 'UNKNOWN_AHEAD', f(100.)), c, 0.).limit == 0.       # unknown: 152.4 m hold
+    assert follow_for(Entry(19, 'ON_SCENE', f(27.6)), c, 0.).limit == 0.            # Move Over off: queued too
 
 
 def test_follow_law():
@@ -1008,3 +1038,30 @@ def test_crossing_facts_carry_the_stop_targets():
     x = crossing_stop(Facts(ego_speed=2., crossing=dict(conflict_ahead_m=12., entry_ahead_m=2.,
                                                          entry_kind='crosswalk', margin_ahead_m=2.)), c)
     assert x['target'] == 'conflict_margin' and x['stop_distance_m'] == pytest.approx(-2.05, abs=.06)
+
+
+def test_standstill_latch_keeps_a_published_zero_until_one_mps():
+    """Sim red light: BSM noise toggled the queue stop 0 <-> 0.5 m/s at standstill;
+    after a 0.5 -> 0 step Autoware's smoother lost the stop and the ego drove past
+    the stopped ambulance. A published 0 stays 0 until the limit reaches 1 m/s."""
+    from cuip_v2x_emergency_yield.follow_policy import standstill_latch
+    seq = [3., 1., .5, 0., .5, 0., .5, .75, .5, 1., 2., .5, 0., None, .5]
+    out, latched = [], False
+    for v in seq:
+        v, latched = standstill_latch(v, latched)
+        out.append(v)
+    assert out == [3., 1., .5, 0., 0., 0., 0., 0., 0., 1., 2., .5, 0., None, .5]
+
+
+def test_ev_velocity_limit_applies_the_standstill_latch():
+    from cuip_v2x_emergency_yield.ev_node import EvNodeMixin
+    decision = SimpleNamespace(velocity_limit=0., hard=False)
+    node = SimpleNamespace(ev_enabled=True, ev_available=lambda: True, ev_decision=decision)
+    out = []
+    for v in (0., .6, .9, 1.1, .3):
+        decision.velocity_limit = v
+        out.append(EvNodeMixin.ev_velocity_limit(node, True)[0])
+    assert out == [0., 0., 0., 1., .25] and node.zero_limit_latched is False
+    decision.velocity_limit = 0.
+    EvNodeMixin.ev_velocity_limit(node, True)
+    assert EvNodeMixin.ev_velocity_limit(node, False) == (None, False) and node.zero_limit_latched is False

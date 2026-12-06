@@ -1,0 +1,4 @@
+#!/usr/bin/env python3
+from cuip_v2x_emergency_yield.yield_supervisor import main
+if __name__ == "__main__":
+    main()

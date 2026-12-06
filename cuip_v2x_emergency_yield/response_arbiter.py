@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 import math
 
 from .ev_classifier import PRIORITY, RESPONSE, YIELD, HOLD_BEHIND, FOLLOW, response_of
-from .follow_policy import follow_limit
+from .follow_policy import follow_limit, stop_limit_behind
 
 TRIGGER_MODES = ('distance', 'time')
 
@@ -256,8 +256,16 @@ def arbitrate(entries, yield_active, yield_station, config, prev_focus=None):
     return d
 
 
-def follow_for(entry, follow_config, ego_speed):
-    """FollowLimit for a FOLLOW/HOLD_BEHIND entry (unknown/stopped ambulance: v_a 0)."""
+STOPPED_CLASSES = ('AHEAD_STOPPED', 'ON_SCENE')    # ON_SCENE holds here only with Move Over off
+
+
+def follow_for(entry, follow_config, ego_speed, length_m=None):
+    """FollowLimit for a FOLLOW/HOLD_BEHIND entry: a stopped vehicle is queued behind
+    (``stop_limit_behind``, 20 m from its rear edge; ``length_m`` from the BSM size
+    field); a moving one is followed at ``min_follow_distance_m``; an unknown one
+    (UNKNOWN_AHEAD) is held at ``min_follow_distance_m`` (v_a 0)."""
     f = entry.facts
+    if entry.cls in STOPPED_CLASSES:
+        return stop_limit_behind(f.s_rel, length_m, ego_speed, follow_config)
     v_a = f.v_along if entry.cls == 'AHEAD_MOVING' else 0.
     return follow_limit(f.s_rel, v_a, ego_speed, follow_config)

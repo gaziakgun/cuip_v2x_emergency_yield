@@ -507,8 +507,37 @@ def test_e2e_red_light_and_mid_lane_never_on_scene(corridor):
         log = drive(coord, 60., parked(x, y, response='stationary'), ego_x=100.)
         assert all(r.cls.get(19) != 'ON_SCENE' for r in log)
         assert all(r.state == IDLE for r in log)
-        # The existing hold behind (follow.min_follow_distance_m) applies.
-        assert log[-1].v == pytest.approx(0., abs=.1) and x-log[-1].x >= 150.
+        # Queue stop: front bumper follow.stop_behind_unconfirmed_m (20 m) behind the rear edge.
+        gap = (x-3.5)-(log[-1].x+4.049)
+        assert log[-1].v == pytest.approx(0., abs=.1) and 19.5 <= gap <= 22.
+
+
+def test_e2e_red_light_queue_stop_then_restart_follows_with_the_gap_opening(corridor):
+    """Not confirmed on scene (stop line 4 m ahead): queued 20 m behind the rear edge;
+    when it drives off, the follow rule applies (no close following, gap opens)."""
+    x0, go = STOP_LINE_X-4., 50.
+
+    def veh(t, ego_x):
+        if t < go:
+            return [(19, 'bsm', x0, -.9, 0., dict(response='emergency', accuracy=.3))]
+        dt = t-go
+        v = min(8., 2.*dt)
+        x = x0+(dt*dt if dt < 4. else 16.+8.*(dt-4.))
+        return [(19, 'bsm', x, -.9, v, dict(response='emergency', accuracy=.3))]
+    log = drive(coord := coordinator(corridor), 110., veh, ego_x=300.)
+    stopped = [r for r in log if r.t < go]
+    gap = (x0-3.5)-(stopped[-1].x+4.049)
+    assert stopped[-1].v == pytest.approx(0., abs=.1) and 19.5 <= gap <= 22.
+    after = [r for r in log if r.t >= go]
+    first_move = first(after, lambda r: r.v > .5)
+    assert first_move is not None and first_move.t-go < 8.
+    # The ego never closes in after the restart; the gap grows towards 152.4 m.
+    def amb_x(t):
+        dt = t-go
+        return x0+(dt*dt if dt < 4. else 16.+8.*(dt-4.))
+    gaps = [(amb_x(r.t)-3.5)-(r.x+4.049) for r in after]
+    assert min(gaps) >= gap-1. and gaps[-1] > 100.
+    assert coord.stations[19].classifier.cls == 'AHEAD_MOVING'
 
 
 def test_e2e_partly_blocking_holds_15_m_behind(corridor):

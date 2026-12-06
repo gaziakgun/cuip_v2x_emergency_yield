@@ -753,10 +753,12 @@ class EvCoordinator:
                                              distance_m=round(f.distance, 1), reason=why)
             if e.response in ('FOLLOW', 'HOLD_BEHIND') and f.s_rel > 0:
                 if st.follow_band.step(f.s_rel):
-                    e.follow = follow_for(e, self.follow_config, ego_speed)
+                    # Vehicle length (queue stop behind a stopped vehicle): BSM size field.
+                    length = getattr(st.inputs.sources['bsm'].last_obs, 'vehicle_length_m', None)
+                    e.follow = follow_for(e, self.follow_config, ego_speed, length)
                     for label, fa in alts:
                         if fa.valid and fa.s_rel > 0:
-                            alt = follow_for(Entry(sid, cls, fa), self.follow_config, ego_speed)
+                            alt = follow_for(Entry(sid, cls, fa), self.follow_config, ego_speed, length)
                             if alt.limit < e.follow.limit:
                                 e.follow = alt
                                 used = POSITION_ALTS.get(label, used)

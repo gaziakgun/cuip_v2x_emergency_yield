@@ -20,8 +20,8 @@ vehicles that matter get a response.
 | BEHIND_APPROACHING (a) | behind on the route, same direction, closing (`v_a - v_e > 0.5 m/s`) | in-lane yield when `tau = gap / v_a <= trigger_time_in_lane_s` (`trigger_mode: time`), or inside `yield_trigger_distance_m` |
 | BEHIND_NOT_CLOSING | behind, not closing | none; yields only inside `classify.behind_close_yield_m` (50 m) |
 | AHEAD_MOVING (b) | ahead, same direction, moving | follow limit: never overtake, keep 152.4 m |
-| AHEAD_STOPPED (b') | ahead, stationary (red light, traffic) | hold behind: the follow limit reaches 0 at 152.4 m behind it |
-| ON_SCENE (c) | stopped ahead and confirmed on scene: still (< 0.5 m/s) for 10 s, or at once with a BSM `responseType: stationary`; lights or siren on (an SRM counts as active); 30 m or more from a stop line, crosswalk or junction area; at the right edge or on a shoulder; same direction | with `move_over.enabled`: Move Over (slow down, shift or change lanes away, pass at the pass speed, or hold 15 m behind when the clearance is too small); otherwise hold behind as AHEAD_STOPPED |
+| AHEAD_STOPPED (b') | ahead, stationary (red light, traffic), not confirmed on scene | queue stop: the front bumper stops `follow.stop_behind_unconfirmed_m` (20 m) behind its rear edge (length from the BSM size field, else 7 m); when it moves off, the follow limit applies |
+| ON_SCENE (c) | stopped ahead and confirmed on scene: still (< 0.5 m/s) for 10 s, or at once with a BSM `responseType: stationary`; lights or siren on (an SRM counts as active); 30 m or more from a stop line, crosswalk or junction area; at the right edge or on a shoulder; same direction | with `move_over.enabled`: Move Over (slow down, shift or change lanes away, pass at the pass speed, or hold 15 m behind when the clearance is too small); otherwise the AHEAD_STOPPED queue stop (20 m) |
 | ONCOMING (d) | ahead, opposite direction, closing | with `oncoming.enabled`: yield when the meeting time `gap / (v_a + v_e) <= trigger_time_oncoming_s`, stop biased to the right edge; otherwise the distance rule |
 | WRONG_WAY (d) | opposite direction in the ego's own lane | immediate yield (any `oncoming.enabled`, any `trigger_mode`) |
 | CROSSING (e') | its predicted path crosses or merges into the route ahead, arrival windows within 10 s | with `crossing.enabled`: full stop with the front bumper `crossing.entry_gap_m` before the junction entry (else `crossing.stop_margin_m` before the conflict); if even 2.5 m/s^2 cannot stop there, proceed and flag; otherwise the distance rule |
@@ -444,6 +444,34 @@ ambulance speed while the gap is short, so the gap keeps opening, and the limit 
 to `v_a` at `d_min` and above. The ambulance speed estimate is kept across class changes
 (BEHIND -> AHEAD), so the limit does not restart from a fresh, unsettled track.
 
+## Queue stop behind a stopped vehicle (`follow_policy.stop_limit_behind`)
+
+A stopped emergency vehicle ahead that is not confirmed on scene (AHEAD_STOPPED, and
+ON_SCENE while `move_over.enabled` is false) is treated like a queue at a red light: the
+ego's front bumper stops `follow.stop_behind_unconfirmed_m` (20 m) behind the vehicle's
+rear edge. The rear edge is `s_rel - L/2`, where `L` is the BSM `size.length` or else
+`follow.stopped_default_length_m` (7 m). The front bumper offset comes from
+`planning_factors.base_link_to_front_m`. The limit is the junction-stop profile
+`v*t_r + v^2/2a <= gap` (`t_r = follow.response_time_s` 1.5 s, `a` = comfort deceleration),
+0 below `follow.min_speed_mps`. It replaces the earlier hold at 152.4 m
+(`min_follow_distance_m`), which stopped the ego far behind a red light. When the vehicle
+moves (AHEAD_MOVING), the follow law below applies. UNKNOWN_AHEAD (no reliable velocity) is
+still held at 152.4 m.
+
+A published 0 m/s stays 0 until the limit reaches 1 m/s (`standstill_latch`, README
+"Velocity limit ownership"): at standstill BSM noise toggled the limit between 0 and
+0.5 m/s, and after one such step Autoware's velocity smoother lost the stop.
+
+Sim (2026-12-05, edney_fhwa, BSM accuracy 0.3 m, ambulance restarts at 8 m/s):
+
+| scenario | stop: ego front to vehicle rear | at standstill | restart |
+|---|---|---|---|
+| red light (lateral -0.9 m) | 20.5 m | 0 m/s held (latched) | ego moves 2.6 s after the ambulance, follows; the gap opens 28 -> 110 m |
+| mid-lane (lateral 0 m) | 19.2 m | 0 m/s held (latched) | ego moves 2.3 s after the ambulance, follows |
+
+Before the latch (first red-light run on 2026-12-05) the ego drove off 5 s before the
+restart and passed the stopped ambulance at up to 8 m/s.
+
 ## Phase 2 responses (oncoming, wrong way)
 
 ONCOMING (undivided road, `oncoming.enabled`) and WRONG_WAY stop in the lane and publish a
@@ -463,9 +491,9 @@ vehicle profile** (`vehicle_ev_classifier.yaml`, `vehicle_in_lane_stop.yaml`,
 ### On-scene detection (classifier)
 
 A stopped vehicle ahead is ON_SCENE only when **all** of these hold; until then it is
-AHEAD_STOPPED and the existing hold-behind applies (follow limit to 0 at
-`follow.min_follow_distance_m`, status "HOLD BEHIND: stopped ambulance (not confirmed on
-scene)"):
+AHEAD_STOPPED and the queue stop applies (front bumper 20 m behind its rear edge, see
+"Queue stop behind a stopped vehicle"; status "HOLD BEHIND: stopped ambulance (not
+confirmed on scene)"):
 
 | Rule | Parameter | Default |
 |---|---|---|
@@ -526,7 +554,7 @@ and `scene_geometry`.
 Sim (planning simulator, edney_fhwa, 13 runs; design doc 14.4): the curb, shoulder, SRM-only,
 size-present and two-vehicle (passable) scenes slow from 249-250 m, shift 0.35-0.40 m, pass at
 <= 2.02 m/s with 1.14-2.14 m true clearance and resume (limit removed after 10 s); red light and
-mid-lane stay AHEAD_STOPPED (hold at 152.4 m); partly blocking, size absent (default 2.4 m) and a
+mid-lane stay AHEAD_STOPPED (queue stop; 152.4 m in that run, 20 m since 2026-12-05); partly blocking, size absent (default 2.4 m) and a
 borderline 2.5 m fire truck hold 15.5 m behind; the operator release passes at 2.0 m/s; a restart
 during the approach hands over to the follow rule, a restart alongside stops the ego until the
 vehicle has pulled out. Regressions unchanged.
@@ -535,7 +563,15 @@ Move Over limitations: (1) SRM-only (sigma 1.0 m) and default-size scenes in 3 m
 unless the vehicle stands about 2.2 m or more outside the lane or sends its size; (2) pass speed
 2.1 m/s on edney (35 km/h lanes: the 1.5 m/s floor); (3) lane change unit-tested only; (4)
 right-side scenes only; (5) no opposite-lane encroachment; (6) an unconfirmed stopped vehicle
-is held at 152.4 m; (7) the clearance hold has no timeout (operator release only).
+is queued 20 m behind its rear edge (before 2026-12-05: 152.4 m); (7) the clearance hold has no timeout (operator release only).
+
+**Feed requirement for any vehicle Move Over stage (hard requirement).** The BSMs of the
+scene vehicle MUST carry `coreData.accuracy` (semi-major axis) and `coreData.size` (width
+and length). Without them the policy uses sigma 1.0 m and a 2.4 m default width, and in
+3 m lanes (edney) every partly-in-lane scene becomes a clearance hold instead of a pass.
+This is a precondition for enabling `move_over.enabled` on the vehicle, not a tuning item.
+The pass speed formula (2.1 m/s on edney, the 1.5 m/s floor plus the clearance term) is
+tuned only in the sim and needs tuning on real roads (VEHICLE_TEST_PLAN).
 
 Parameters: the `move_over.*` block of `config/sim_ev_classifier.yaml` (all declared node
 parameters, including `hold_still_speed_mps`) and `classify.onscene_*`.

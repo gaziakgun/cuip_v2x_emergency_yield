@@ -415,7 +415,9 @@ factor (seen in the planning simulator, universe 95a63318c).
   (`own_velocity_limit`, status `own_velocity_limit_active`). No clear at startup.
 - Shutdown (SIGINT/SIGTERM) clears the own limit only if one is active. Both
   signals have explicit handlers, because a node started in the background can
-  inherit SIGINT as ignored.
+  inherit SIGINT as ignored. The first signal makes the handler ignore further
+  ones, so a second SIGINT (ros2 launch plus a signal to the process group)
+  cannot interrupt the shutdown. The supervisor uses the same handler.
 - After an acknowledged clear both latched publishers are recreated, so a
   restarted selector cannot replay an old limit/clear pair.
 - Residual risk: a limit left by a crashed (SIGKILL) process, sender
@@ -424,6 +426,121 @@ factor (seen in the planning simulator, universe 95a63318c).
   publish one clear with that sender (transient_local). The entry exists, so the
   selector falls back to the next limit or its default. Never send a clear for a
   sender that has no entry.
+
+- Standstill latch (EV classifier): once the node has published 0 m/s, it keeps 0
+  until the computed limit reaches 1 m/s (`follow_policy.standstill_latch`). Stop
+  limits are 0 below 0.5 m/s, and at standstill BSM position noise toggled them
+  between 0 and 0.5 m/s. In the sim, after such a 0.5 -> 0 step, Autoware's velocity
+  smoother kept its 0 m/s point a stop distance ahead of the ego. It does not
+  re-evaluate an unchanged 0, so the ego drove off at up to 8 m/s past a stopped
+  ambulance with our 0 m/s limit still in the selector. Status: `ev_classifier.zero_limit_latched`.
+
+## Yield node watchdog (`yield_supervisor`)
+
+A separate, minimal node, `emergency_yield_supervisor` (`yield_supervisor.py`), has
+no classifier, map or planning code. It only imports `heartbeat.py`. It stops the
+ego if the yield node dies while it was protecting the ego.
+
+- **Heartbeat.** The yield node publishes `/v2x/emergency_yield/heartbeat` once per
+  tick (10 Hz, std_msgs/String JSON). The payload is `seq`, `mode`, `own_stop`,
+  `watchdog_stop_adopted`, `tracks` (top 3: station, class, response, distance,
+  s_rel, tau), `reason` and `pid`. Modes, most protective first:
+  - `yield_active`: in-lane yield or native pull-over;
+  - `scene`: a Move Over approach or pass;
+  - `hold`: an own velocity limit (follow, queue stop, clearance hold, junction stop);
+  - `approaching`: a yield class within twice the trigger time or the release radius;
+    in distance mode, an SRM inside the release radius or closing;
+  - `monitoring` and `idle`;
+  - `inhibited`: actions inhibited (operator reset in progress). With `execute_actions`
+    false the node reports the mode of its dry-run decisions.
+- **Loss.** A heartbeat older than `watchdog.timeout_s` (0.5 s) counts as missing.
+  So does a malformed heartbeat, and a new pid while the last mode was protective
+  (a restart faster than the timeout). The supervisor's response depends on the
+  last mode:
+  - `yield_active`, `scene`, `hold` or `approaching`: it requests a moderate stop
+    through the same interface as the node (`/control/vehicle_cmd_gate/set_stop`,
+    source `cuip_v2x_emergency_yield_watchdog`). It raises the alarm (ERROR log, and
+    `alarm: true` on `/v2x/emergency_yield/supervisor/status`, latched) and reports
+    ERROR on `/diagnostics`.
+  - `idle`, `monitoring` or `inhibited`: no stop, WARN only.
+  - With `execute_actions: false`: alarm and diagnostics only, never a stop.
+- **Release.** The stop has no timeout. It stays until one of these happens:
+  - the yield node is back (fresh heartbeat) and holds its own stop (`own_stop`, and
+    the gate lists `cuip_v2x_emergency_yield`) for `watchdog.adopt_hold_s` (1 s);
+  - the operator resets it (`reset_stop`, below, or
+    `ros2 service call /emergency_yield_supervisor/reset std_srvs/srv/Trigger`).
+
+  A supervisor restart finds its own source in the gate and keeps holding. Exiting
+  never releases the stop.
+- **Adoption.** A (re)started yield node that finds the watchdog stop in the gate
+  requests its own stop in its place. It marks the context as changed (ERROR log
+  "watchdog stop found in the command gate"), so its automatic release and
+  `~/release_yield` are refused. Recovery is the operator sequence below.
+- **Launch.** The supervisor starts first, and the yield node starts when the
+  supervisor's process has started. Both have `respawn: true` with
+  `watchdog.respawn_delay_s` (12 s). The supervisor is independent of the yield
+  node's restarts. `watchdog.enabled: false` launches the yield node alone, with no
+  respawn. The supervisor is on in every profile, including the legacy distance
+  (SRM) profiles.
+- **Why 12 s.** A SIGKILLed process stays in the other participants' graph until
+  its DDS lease expires (Cyclone DDS 10 s). A node with the same name started inside
+  that window makes Autoware's `duplicated_node_checker` report ERROR, and Autoware
+  answered with an MRM comfortable stop. In the sim with a 2 s delay, the ego braked
+  from 11 m/s to standstill after a kill -9 while idle. A fresh process cannot see
+  the dead participant, so it cannot wait for it. Fast DDS uses a 20 s lease, so
+  set the delay to 22 s there. A clean exit (SIGINT/SIGTERM) leaves no stale entry,
+  but the launch still waits the same delay before restarting.
+- **Diagnostics.** The supervisor publishes a `diagnostic_msgs/DiagnosticArray` on
+  `/diagnostics` (name `cuip_v2x_emergency_yield: yield node watchdog`). The level
+  is OK when the node is alive, WARN when the heartbeat is missing or not yet seen
+  but no stop is needed, and ERROR while a stop is held or a stop request failed.
+  It is not wired into MRM: Autoware's diagnostic graph has no node for it, so the
+  ERROR does not change the operation-mode availability. The sim kill tests
+  confirmed that the MRM state stayed NORMAL. **Later MRM integration** (not done,
+  no Autoware config changed): add a diag unit matching that name to the
+  `autoware_diagnostic_graph_aggregator` graph that feeds
+  `/system/operation_mode/availability` (autonomous mode). An ERROR then makes
+  autonomous mode unavailable and the MRM handler starts its comfortable or
+  emergency stop. Decide first whether the watchdog's moderate stop or the MRM
+  should own the stop: both together give two stop sources to recover from.
+
+### Recovery after a watchdog stop (operator)
+
+1. Check the scene: where the emergency vehicle is, whether it has passed, and
+   whether the lane is clear. The supervisor status and the node's ERROR log name
+   the last mode and the deciding track.
+2. Take the vehicle out of autonomous driving (AD API `change_to_stop`, or manual
+   control). After `reset_stop` the yield node is inhibited, and a restart takes
+   `respawn_delay_s` (about 13 s). Without this step the ego drives unprotected
+   during that time. In the sim kill test without this step, the ego passed a
+   partly blocking scene at 11 m/s with 0.11 m clearance.
+3. `ros2 run cuip_v2x_emergency_yield reset_stop --confirm-scene-clear`. It
+   inhibits the node (`prepare_reset`), resets the supervisor (drops the watchdog
+   stop and the alarm) and removes the node's own stop. Without a running
+   supervisor it removes a leftover watchdog source directly.
+4. Restart the yield node: send SIGINT to its process and the launch respawns it
+   after `respawn_delay_s`, or restart the launch.
+5. Wait until the heartbeat shows the new pid and a mode other than `inhibited`,
+   plus a few seconds for the tracks, then check `/planning/scenario_planning/max_velocity`.
+   A limit with sender `cuip_v2x_emergency_yield` left by the killed process stays
+   in the selector until the new process publishes or clears its own (see
+   "Velocity limit ownership").
+6. Re-engage autonomous mode.
+
+`reset_stop` waits up to 3 s for the coordinator's and the supervisor's services
+before deciding that they are not running. A one-shot graph query right after its
+own start missed a running coordinator in the sim. It then released the stop without
+inhibiting the node, which stopped again at once.
+
+### Watchdog sim results (2026-12-05, `~/ev_classifier_work/ev/kill_*.json`)
+
+| kill -9 while | alarm / stop in gate | ego | respawn / adoption | recovery |
+|---|---|---|---|---|
+| idle, 11.2 m/s | none (WARN only) | kept 11.2 m/s, no MRM | 12.9 s / - | - |
+| Move Over clearance hold, 158 m to scene, 11.1 m/s | 0.51 s / 0.58 s | standstill 9.0 s, 55.9 m (about 102 m short of the scene) | 12.9 s / 14.1 s | STOP mode, reset_stop, restart; re-engaged: held 23 m behind the scene as without a kill |
+| behind approach, tau 22 s | 0.45 s / 0.51 s | standstill 2.8 s, 5.5 m | 12.8 s / 14.0 s | after the pass: same sequence, drove on |
+
+Maximum tick 16 ms, maximum heartbeat interval 113 ms (timeout 0.5 s).
 
 ## Build and run
 

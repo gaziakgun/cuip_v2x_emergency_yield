@@ -13,6 +13,7 @@ ament_python_install_package(${PROJECT_NAME})
 install(PROGRAMS
   scripts/emergency_yield
   scripts/reset_stop
+  scripts/yield_supervisor
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -47,6 +48,7 @@ if(BUILD_TESTING)
   ament_add_pytest_test(planning_factors test/test_planning_factors.py)
   ament_add_pytest_test(ev_duplicates test/test_ev_duplicates.py)
   ament_add_pytest_test(move_over test/test_move_over.py)
+  ament_add_pytest_test(watchdog test/test_watchdog.py)
   ament_add_pytest_test(ros_integration test/test_ros_integration.py TIMEOUT 90)
 endif()
 ament_package()

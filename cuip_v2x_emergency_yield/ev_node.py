@@ -24,7 +24,7 @@ from .ev_coordinator import CoordinatorConfig, EvCoordinator, SettleConfig
 from .ev_input import InputStats, SOURCES
 from .ev_time import TimeConfig, TIME_SOURCES, host_synced
 from .input_fusion import InputConfig
-from .follow_policy import FollowConfig
+from .follow_policy import FollowConfig, standstill_latch
 from .move_over import MoveOverConfig
 from .response_arbiter import TriggerConfig, TRIGGER_MODES
 
@@ -97,7 +97,8 @@ def ev_defaults():
     for key, value in ClassifierConfig().__dict__.items():
         d[('relevance.' if key in RELEVANCE_KEYS else 'classify.')+key] = float(value)
     for key, value in FollowConfig().__dict__.items():
-        d['follow.'+key] = float(value)
+        if key != 'base_link_to_front_m':       # planning_factors.base_link_to_front_m
+            d['follow.'+key] = float(value)
     for key, value in MoveOverConfig().__dict__.items():
         if key in ('comfort_decel_mps2', 'max_decel_mps2', 'base_link_to_front_m'):
             continue        # follow.* and planning_factors.base_link_to_front_m
@@ -191,7 +192,8 @@ class EvNodeMixin:
             ClassifierConfig(**{k: float(p[('relevance.' if k in RELEVANCE_KEYS else 'classify.')+k])
                                 for k in ClassifierConfig.__dataclass_fields__}),
             self.ev_trigger_config,
-            FollowConfig(**{k: float(p['follow.'+k]) for k in FollowConfig.__dataclass_fields__}),
+            FollowConfig(**{k: float(p['planning_factors.base_link_to_front_m'] if k == 'base_link_to_front_m'
+                                     else p['follow.'+k]) for k in FollowConfig.__dataclass_fields__}),
             SettleConfig(min_track_age_s=float(p['min_track_age_s']), min_track_samples=int(p['min_track_samples']),
                          speed_std_max_mps=float(p['speed_std_max_mps']),
                          speed_spread_window_s=float(p['speed_spread_window_s'])),
@@ -557,12 +559,17 @@ class EvNodeMixin:
     def ev_velocity_limit(self, allowed):
         """(limit, hard) from the classifier, or (None, False)."""
         if not (self.ev_enabled and allowed and self.ev_available() and self.ev_decision is not None):
+            self.zero_limit_latched = False
             return None, False
         limit = self.ev_decision.velocity_limit
         if limit is None:
+            self.zero_limit_latched = False
             return None, False
-        # Floor to 0.25 m/s steps (conservative; avoids republishing every tick).
-        return math.floor(limit*4.)/4., bool(self.ev_decision.hard)
+        # Floor to 0.25 m/s steps (conservative; avoids republishing every tick);
+        # a published 0 stays 0 until the limit reaches 1 m/s (standstill_latch).
+        value, self.zero_limit_latched = standstill_latch(
+            math.floor(limit*4.)/4., getattr(self, 'zero_limit_latched', False))
+        return value, bool(self.ev_decision.hard)
 
     def update_odd_guard(self):
         """WARN when the ego (or a yield) is on a segment classified divided/unknown."""
@@ -593,5 +600,6 @@ class EvNodeMixin:
                       srm_time_source=self.p['srm_time_source'], host_clock=self.host_clock,
                       yield_station=self.yield_station, lane_graph_error=self.lane_graph_error or None,
                       bsm_topic=self.p['bsm_topic'], input_stats=self.input_stats.status(),
+                      zero_limit_latched=bool(getattr(self, 'zero_limit_latched', False)),
                       ego_segment=self.divided.get(lane, {}).get('status'), odd_warning=self.odd_warning)
         return status
