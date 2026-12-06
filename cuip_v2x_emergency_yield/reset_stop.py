@@ -45,9 +45,25 @@ class StopReset(Node):
         finally:
             self.destroy_client(client)
 
+    def present(self, service, node_name, timeout=3.):
+        """Whether the node runs. A fresh process discovers the graph only after a
+        while: a one-shot get_node_names_and_namespaces() right after start can miss
+        a running coordinator, and the stop would then be released without
+        inhibiting it. Wait for its service (bounded) before deciding."""
+        client = self.create_client(Trigger, service)
+        try:
+            if client.wait_for_service(timeout_sec=timeout):
+                return True
+        finally:
+            self.destroy_client(client)
+        return any(n == node_name and ns == '/' for n, ns in self.get_node_names_and_namespaces())
+
     def run(self):
         self.wait(lambda:self.state is not None, 5, 'command-gate stop ownership')
+        running = self.present('/v2x/emergency_yield/prepare_reset', 'emergency_yield')
         nodes = [(name, ns) for name,ns in self.get_node_names_and_namespaces() if name=='emergency_yield' and ns=='/']
+        if running and not nodes:
+            nodes = [('emergency_yield', '/')]
         if len(nodes)>1:raise RuntimeError('duplicate emergency_yield nodes; reset refused')
         if nodes:
             deadline=time.monotonic()+10

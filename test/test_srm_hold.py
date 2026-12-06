@@ -427,3 +427,27 @@ def test_release_yield_refuses_an_adopted_or_context_changed_stop(boundary, cloc
     node.policy.context_changed = True
     r = call_release(node)
     assert not r.success and 'reset_stop --confirm-scene-clear' in r.message and node.manual_release is None
+
+
+def test_reset_stop_waits_for_the_coordinator_service_not_a_graph_snapshot():
+    """reset_stop must not miss a running coordinator because its own participant
+    has just started (sim: the stop was released without prepare_reset and the
+    coordinator stopped again at once)."""
+    from types import SimpleNamespace
+    from cuip_v2x_emergency_yield.reset_stop import StopReset
+    waits = []
+
+    class Client:
+        def __init__(self, up):
+            self.up = up
+
+        def wait_for_service(self, timeout_sec):
+            waits.append(timeout_sec)
+            return self.up
+    for up, snapshot, expected in ((True, [], True), (False, [], False),
+                                   (False, [('emergency_yield', '/')], True)):
+        fake = SimpleNamespace(create_client=lambda kind, name, up=up: Client(up),
+                               destroy_client=lambda c: None,
+                               get_node_names_and_namespaces=lambda snapshot=snapshot: snapshot)
+        assert StopReset.present(fake, '/v2x/emergency_yield/prepare_reset', 'emergency_yield') is expected
+    assert waits and all(w >= 3. for w in waits)
