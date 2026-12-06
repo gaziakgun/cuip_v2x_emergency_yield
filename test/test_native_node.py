@@ -40,7 +40,7 @@ def boundary(monkeypatch):
         publications[name]=[]
         return NS(publish=publications[name].append)
     monkeypatch.setattr(Node,'create_publisher',publisher)
-    monkeypatch.setattr(Node,'get_logger',lambda *a:NS(info=lambda *a:None))
+    monkeypatch.setattr(Node,'get_logger',lambda *a:NS(info=lambda *a:None,warn=lambda *a:None,error=lambda *a:None))
     monkeypatch.setattr(Node,'get_clock',lambda *a:NS(now=lambda:NS(
         nanoseconds=int(clock[0]*1e9),to_msg=lambda:Time(sec=int(clock[0]),nanosec=int(clock[0]%1*1e9)))))
     monkeypatch.setattr(Node,'count_publishers',lambda *a:publisher_count[0])
@@ -757,7 +757,9 @@ def test_approach_velocity_limit_follows_the_issued_pull_over_and_is_cleared_aft
     node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
     limits=boundary.pubs['/planning/scenario_planning/max_velocity_candidates']
     clears=boundary.pubs['/planning/scenario_planning/clear_velocity_limit']
-    assert not limits and clears[-1].sender=='cuip_v2x_emergency_yield'   # stale limit cleared at start
+    # 2026-12-02: no clear at start. On an empty selector table a clear makes
+    # Autoware's external_velocity_limit_selector publish max_velocity 0.0.
+    assert not limits and not clears and not node.own_velocity_limit
     f=node.native.policy;f.session=1
     node.native.router.ledger['1:pull_over']=Outcome('1:pull_over','pull_over','accepted',0.)
     node.update_velocity_limit(True)
@@ -765,11 +767,33 @@ def test_approach_velocity_limit_follows_the_issued_pull_over_and_is_cleared_aft
     assert limits[-1].sender=='cuip_v2x_emergency_yield' and node.velocity_limit==node.shoulder_limits['velocity']
     node.update_velocity_limit(True)
     assert len(limits)==1                                                   # published on change only
+    assert node.own_velocity_limit
     for state in ('PULLING_OVER','WAITING_FOR_AMBULANCE'):
         f.state=state;node.update_velocity_limit(True)
-    assert node.velocity_limit is None and len(clears)==2
+    assert node.velocity_limit is None and len(clears)==1 and not node.own_velocity_limit
+    assert clears[-1].sender=='cuip_v2x_emergency_yield'
     f.state='PULLING_OVER';node.update_velocity_limit(False)               # dry-run/inhibited: never
-    assert node.velocity_limit is None and len(limits)==2-1
+    assert node.velocity_limit is None and len(limits)==2-1 and len(clears)==1
+    node.release_own_velocity_limit_on_shutdown()                          # nothing owned: no clear
+    assert len(clears)==1
+
+
+def test_velocity_limit_clear_only_for_an_own_published_limit(boundary):
+    """Fix 2026-12-02: startup, repeated clears and shutdown never send a clear
+    unless this process published a limit that is still in the selector."""
+    node=EmergencyYieldNode()
+    limits=boundary.pubs['/planning/scenario_planning/max_velocity_candidates']
+    clears=boundary.pubs['/planning/scenario_planning/clear_velocity_limit']
+    assert not limits and not clears                                       # startup
+    assert node.publish_velocity_limit(None) is False and not clears       # nothing owned
+    node.release_own_velocity_limit_on_shutdown()
+    assert not clears                                                      # shutdown, nothing owned
+    assert node.publish_velocity_limit(2.5) and node.own_velocity_limit
+    assert node.publish_velocity_limit(None) and len(clears)==1 and not node.own_velocity_limit
+    assert node.publish_velocity_limit(None) is False and len(clears)==1   # second clear suppressed
+    node.publish_velocity_limit(3.)                                         # owned again
+    node.release_own_velocity_limit_on_shutdown()                          # shutdown clears own limit
+    assert len(clears)==2 and clears[-1].command and not node.own_velocity_limit
 
 
 def test_no_velocity_limit_without_an_issued_request(boundary,monkeypatch):

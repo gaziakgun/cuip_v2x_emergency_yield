@@ -154,6 +154,15 @@ class NativeInput:
     rpc_state: str = 'idle'
     ego_fresh: bool = False
     rpc_key: str = ''
+    # SRM-timeout hold (srm_hold.py): SRMs are missing while localization and
+    # every other input stay valid, and the node's hold policy covers the gap.
+    # A maneuver in progress continues under the hold instead of failing.
+    srm_hold: bool = False
+    # Release granted without fresh passage evidence: SRM-timeout policy (grace
+    # after a confirmed pass, or maximum hold) or the operator (~/release_yield).
+    # Replaces only the passage/radius evidence; ownership, standstill, route
+    # and plan checks still apply.
+    yield_cleared: bool = False
 
 
 @dataclass(frozen=True)
@@ -234,8 +243,10 @@ class NativePullOver:
         like the legacy in-lane policy), restore the remaining original mission
         from the ego's current lanelet, then release/engage as after an arrival."""
         hold = Intent('request_stop')
-        clear = bool(o.fresh and o.context_valid and o.track_generation == self.generation
-                     and math.isfinite(o.distance) and o.distance > self.c.yield_radius_m
+        measured = bool(o.fresh and o.track_generation == self.generation
+                        and math.isfinite(o.distance) and o.distance > self.c.yield_radius_m)
+        granted = bool(o.yield_cleared and (o.fresh or o.srm_hold))
+        clear = bool((measured or granted) and o.context_valid
                      and o.route_state == 'SET' and o.stop_observed and o.stop_accepted
                      and math.isfinite(o.ego_speed) and abs(o.ego_speed) < self.c.stopped_speed_mps
                      and not (o.other_stop or o.stop_unknown or o.stop_pending
@@ -244,10 +255,11 @@ class NativePullOver:
         if not clear:
             self.clear_since = None
             return hold
-        if self.clear_since is None or o.sample_time < self.clear_since:
-            self.clear_since = o.sample_time
-        if o.sample_time-self.clear_since < self.c.passed_confirmation_s:
-            return hold
+        if not granted:
+            if self.clear_since is None or o.sample_time < self.clear_since:
+                self.clear_since = o.sample_time
+            if o.sample_time-self.clear_since < self.c.passed_confirmation_s:
+                return hold
         self.inlane_resume = True
         self.return_anchor = o.return_anchor_id
         self.transition('RESTORING_MISSION', 'ambulance clear of the yield radius; restoring the original '
@@ -396,7 +408,7 @@ class NativePullOver:
         Autoware's return plan is verified, and complete on observed departure.
         Any refusal, timeout or returning ambulance keeps or re-takes the hold."""
         hold = Intent('request_stop')
-        if o.distance <= self.c.yield_radius_m:
+        if o.distance <= self.c.yield_radius_m and not o.yield_cleared:
             return self.fail('ambulance back inside the yield radius during automatic resume', now, True)
         if o.other_stop or o.stop_unknown or o.routing_unknown:
             return self.fail('stop or routing outcome unknown/conflicting during automatic resume', now, True)
@@ -534,15 +546,20 @@ class NativePullOver:
         return (self.session, self.generation, self.mission.identity if self.mission else None,
                 self.owned_route_id, o.route_identity, o.route_version)
 
+    def _passage_confirmed(self, o):
+        """Confirmed passage, or a release granted without fresh passage evidence."""
+        return bool(o.yield_cleared or (
+            o.passed_evidence and math.isfinite(o.distance) and o.distance > self.c.yield_radius_m
+            and self.pass_sample is not None and math.isfinite(o.sample_time)
+            and o.sample_time-self.pass_sample >= self.c.passed_confirmation_s))
+
     def return_context_valid(self, o):
-        return bool(self.owns_maneuver and o.fresh and o.autonomous and o.context_valid
+        return bool(self.owns_maneuver and (o.fresh or o.srm_hold) and o.autonomous and o.context_valid
             and o.track_generation == self.generation and o.route_state == 'SET'
             and self.owned_route_id and o.route_identity == self.owned_route_id
             and not o.unexpected_route and o.route_verified and o.path_verified
             and o.trajectory_verified and o.planner_ready and o.continuation_ready
-            and o.passed_evidence and math.isfinite(o.distance) and o.distance > self.c.yield_radius_m
-            and self.pass_sample is not None and math.isfinite(o.sample_time)
-            and o.sample_time-self.pass_sample >= self.c.passed_confirmation_s
+            and self._passage_confirmed(o)
             and not o.other_stop and not o.stop_unknown
             and not o.routing_pending and not o.routing_unknown
             and o.rpc_state == 'accepted' and o.rpc_key == f'{self.session}:return')
@@ -646,7 +663,7 @@ class NativePullOver:
             self.transition('REQUESTING_PULL_OVER', 'requesting native temporary destination', now)
             return self._route_request('pull_over', o, now)
 
-        if (not o.fresh or not o.context_valid or o.track_generation != self.generation):
+        if ((not o.fresh and not o.srm_hold) or not o.context_valid or o.track_generation != self.generation):
             return self.fail('stale SRM/localization or changed projection/map/acquisition', now, True)
         # Arrival in the refuge: Autoware reaches ARRIVED on the owned refuge route
         # and switches to STOP mode. That is the intended end of the pull-over;
@@ -687,7 +704,8 @@ class NativePullOver:
         if o.distance <= self.c.critical_distance_m and self.state not in (
                 'WAITING_FOR_AMBULANCE', 'REQUESTING_RETURN', 'PULLING_OVER'):
             return self.fail('ambulance critically close during maneuver', now)
-        if self.state in ('REQUESTING_RETURN', 'AWAITING_RESUME_CONFIRMATION') and (not o.passed_evidence or o.distance <= self.c.yield_radius_m):
+        if (self.state in ('REQUESTING_RETURN', 'AWAITING_RESUME_CONFIRMATION') and not o.yield_cleared
+                and (not o.passed_evidence or o.distance <= self.c.yield_radius_m)):
             return self.fail('pass evidence lost while return route is pending; retain protective hold', now, True)
         if self.state in ('REQUESTING_PULL_OVER', 'REQUESTING_RETURN'):
             kind = 'pull_over' if self.state == 'REQUESTING_PULL_OVER' else 'return'
@@ -770,9 +788,10 @@ class NativePullOver:
         if self.state == 'WAITING_FOR_AMBULANCE':
             if not o.inside_shoulder or abs(o.ego_speed) >= self.c.stopped_speed_mps or not o.stop_observed:
                 return self.fail('shoulder standstill/hold lost', now, True)
-            if o.passed_evidence and o.distance > self.c.yield_radius_m:
-                if self.pass_sample is None or o.sample_time < self.pass_sample:self.pass_sample = o.sample_time
-                if o.sample_time-self.pass_sample >= self.c.passed_confirmation_s:
+            if o.yield_cleared or (o.passed_evidence and o.distance > self.c.yield_radius_m):
+                if not o.yield_cleared and (self.pass_sample is None or o.sample_time < self.pass_sample):
+                    self.pass_sample = o.sample_time
+                if o.yield_cleared or o.sample_time-self.pass_sample >= self.c.passed_confirmation_s:
                     if self.arrived and self.auto_resume:
                         # ARRIVED rejects change APIs: clear the refuge route, set the
                         # remaining original mission, then release and engage (below).
