@@ -1,4 +1,4 @@
-# Review guide: EV classifier (PR #1, `feature/ev-classifier`, tag `ev-classifier-freeze-1`)
+# Review guide: EV classifier (PR #1, `feature/ev-classifier`, tag `ev-classifier-freeze-2`)
 
 This guide is for a human reviewer of PR #1. PR #1 is based on PR #2 (in-lane fixes,
 `fix/in-lane-velocity-and-srm-hold`, see `REVIEW_GUIDE_IN_LANE.md` on that branch), which is
@@ -56,7 +56,7 @@ Highest first. "Look for" lists what a reviewer should check in each file.
 | 3 | `cuip_v2x_emergency_yield/response_arbiter.py` | The arbiter always takes the **minimum** limit. Yield triggers cannot be suppressed by a lower-priority class. `follow_for`: stopped vehicles are queued, moving ones followed, unknown ones held at 152.4 m. Crossing stop feasibility. |
 | 4 | `cuip_v2x_emergency_yield/move_over.py` | Pass only with clearance >= `min_clearance_m` (from the BSM size and accuracy, else conservative defaults). Clearance hold with no timeout. Restart while alongside stops the ego. `stop_limit` profile. No opposite-lane encroachment. |
 | 5 | `cuip_v2x_emergency_yield/follow_policy.py` | Follow law and its proportional floor (never above the ambulance speed while the gap is short). `stop_limit_behind` (20 m from the rear edge, front-bumper offset). `standstill_latch`. |
-| 6 | `cuip_v2x_emergency_yield/yield_supervisor.py`, `heartbeat.py` | Latch only for protective modes. No timeout. Release only after adoption or an operator reset. Restart keeps the stop. `execute_actions` false gives an alarm only. No classifier imports. Diagnostics levels. |
+| 6 | `cuip_v2x_emergency_yield/yield_supervisor.py`, `heartbeat.py` (both identical on PR #2) | Latch for every mode except idle / monitoring / inhibited (the in-lane phases stopping / waiting / resuming and the SRM-timeout hold report their own modes). No timeout. Release only after adoption or an operator reset. Restart keeps the stop. `execute_actions` false gives an alarm only. No classifier imports. Diagnostics levels. |
 | 7 | `cuip_v2x_emergency_yield/ev_coordinator.py` | Per-station state, focus/yield-station handover, pruning and `max_tracks` (never drop the yield track). Unreliable tracks stay conservative. Settling gate: it may delay speed-based triggers only. |
 | 8 | `cuip_v2x_emergency_yield/ev_classifier.py` | Class table (EV_CLASSIFIER.md) and hysteresis. ON_SCENE needs **all** rules. WRONG_WAY is immediate. |
 | 9 | `cuip_v2x_emergency_yield/input_fusion.py`, `emergency_tracker.py` | Association gates from the BSM accuracy. No merge while ambiguous. Position conflicts make the track unreliable (never released by timeout). Coasting limits. |
@@ -89,6 +89,7 @@ Unit tests are in `test/`. "Sim" names a harness run (section 5).
 | Watchdog: the node dying while idle / monitoring / inhibited never stops the ego | `test_watchdog.py::test_never_stops_when_the_node_dies_while_idle_monitoring_or_inhibited`, `::test_never_seen_node_is_a_warning_without_stop`; sim `kill_idle` |
 | Watchdog: in every protective mode, a stop and alarm 0.5 s after the last heartbeat | `test_watchdog.py::test_stops_and_alarms_after_the_timeout_in_every_protective_mode`, `::test_a_restart_faster_than_the_timeout_still_latches`, `::test_malformed_heartbeats_count_as_missing`; sim `kill_scene`, `kill_behind` |
 | Watchdog: the stop has no timeout; released only after adoption or an operator reset; survives a supervisor restart | `test_watchdog.py::test_the_stop_has_no_timeout_and_stays_without_the_node`, `::test_release_only_after_the_node_is_back_holds_its_own_stop_and_the_gate_shows_it`, `::test_adoption_timer_restarts_when_the_heartbeat_drops_again`, `::test_operator_reset_releases_and_does_not_relatch_in_the_same_loss`, `::test_supervisor_restart_keeps_a_held_watchdog_stop` |
+| Every in-lane yield phase and the SRM-timeout hold are protective heartbeat modes | `test_watchdog.py::test_node_mode_priority`, `::test_node_heartbeat_reports_the_in_lane_yield_phases_and_the_srm_hold`, `::test_node_heartbeat_approaching_then_stopping_legacy`; sim in-lane `il_kill_approach`, `il_kill_stopping`, `il_kill_waiting` (PR #2 build) |
 | Watchdog: `execute_actions` false gives an alarm only | `test_watchdog.py::test_without_execute_actions_alarm_only` |
 | An adopted watchdog stop is never released automatically | `test_watchdog.py::test_node_adopts_a_watchdog_stop_and_requests_its_own`, `::test_adopted_watchdog_stop_needs_the_operator_reset` |
 | A second SIGINT/SIGTERM (launch plus a process-group signal) cannot interrupt the shutdown of the node or the supervisor | `test_watchdog.py::test_supervisor_exits_cleanly_on_a_repeated_sigint` (real process, second signal 3-10 ms later), `::test_supervisor_terminate_ignores_further_signals`, `test_srm_hold.py::test_main_handles_sigint_and_sigterm_and_clears_only_an_own_limit`; sim in-lane run 6 |
@@ -110,20 +111,24 @@ Unit tests are in `test/`. "Sim" names a harness run (section 5).
 3. **Respawn delay 12 s depends on the DDS lease** (Cyclone 10 s; Fast DDS needs 22 s).
    During it no V2X yield runs. After a crash in a protective mode the supervisor holds the
    stop; after a crash while idle nothing runs (WARN only).
-4. **Watchdog not wired into MRM** (by request). Its ERROR is visible on `/diagnostics` and does
+4. **The watchdog uses a moderate stop.** If the node dies close to a hazard, the ego may not
+   stop before it (sim: 9.0 s / 55.9 m from 11 m/s on the Move Over approach; 8.3 s / 51.2 m
+   in-lane). Future item: escalate to a harder stop based on the distance to the last known
+   hazard.
+5. **Watchdog not wired into MRM** (by request). Its ERROR is visible on `/diagnostics` and does
    not change operation-mode availability. Integration path: README.
-5. **A velocity limit left by a killed process** stays in Autoware's selector until the new
+6. **A velocity limit left by a killed process** stays in Autoware's selector until the new
    process publishes or clears its own (README "Velocity limit ownership").
-6. **Standstill latch**: a vehicle ahead creeping below about 1 m/s keeps the ego at 0 until
+7. **Standstill latch**: a vehicle ahead creeping below about 1 m/s keeps the ego at 0 until
    the gap opens by about 2 m. The underlying Autoware velocity smoother behaviour (a 0 m/s point
    kept a stop distance ahead after a 0.5 -> 0 step) is not fixed upstream (no Autoware change).
-7. **EV_CLASSIFIER.md "Known limitations"**: early triggers with SRMs at sigma > 1 m
+8. **EV_CLASSIFIER.md "Known limitations"**: early triggers with SRMs at sigma > 1 m
    (conservative), 4 steady tracks for 2 vehicles with SRMs.
-8. **Move Over**: right-side scenes only, no opposite-lane encroachment, lane change
+9. **Move Over**: right-side scenes only, no opposite-lane encroachment, lane change
    unit-tested only, the clearance hold has no timeout, and the pass speed (2.1 m/s on edney) is
    untuned for real roads. A vehicle Move Over stage **requires** BSM `coreData.accuracy` and
    `coreData.size`.
-9. **Divided roads / multi-lane**: an oncoming yield on a divided road is outside the ODD
+10. **Divided roads / multi-lane**: an oncoming yield on a divided road is outside the ODD
    (WARN only); multilane is disabled.
 
 ## 5. How to run
@@ -160,7 +165,9 @@ bash ev/kill_run.sh kill_behind behind passed initial_gap_m=375 ambulance_speed_
 bash stop_all.sh; ros2 daemon stop
 ```
 
-The results of the freeze runs are in README "Watchdog sim results" and EV_CLASSIFIER.md
+In-lane kill runs (PR #2 build overlaid with `YIELD_OVERLAY=<install>`): `PROFILE=vehicle_in_lane_stop.yaml
+GOAL_DELAY=22 bash ev/kill_run.sh NAME il_approaching|il_stopping|il_waiting passed confirm=1 watch=40`.
+The results of the freeze runs are in README "Watchdog sim results" (both builds) and EV_CLASSIFIER.md
 ("Queue stop", "Move Over"). The design record is `~/v2x_ev_classification_design.md`
 (sections 13-15).
 
