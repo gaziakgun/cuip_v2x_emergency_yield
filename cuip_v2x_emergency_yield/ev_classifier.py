@@ -10,8 +10,11 @@ Classes and the response they ask for (``RESPONSE``):
 - BEHIND_NOT_CLOSING: MONITOR (yields only inside ``behind_close_yield_m``);
 - AHEAD_MOVING (b): FOLLOW (never overtake; keep min_follow_distance_m);
 - AHEAD_STOPPED (b'): HOLD_BEHIND (stopped at a light or in traffic);
-- ON_SCENE (c): stationary ahead for on_scene_dwell_s. Move Over is Phase 3; until
-  then HOLD_BEHIND;
+- ON_SCENE (c): stopped ahead and confirmed on scene (``on_scene``: stationary for
+  ``onscene_min_stationary_s``, 0 s with a BSM responseType stationary; not within
+  ``onscene_min_junction_dist_m`` of a stop line, crosswalk or junction area; at the
+  right lane edge or on a shoulder; same direction): MOVE_OVER with
+  ``move_over.enabled`` (move_over.py), else HOLD_BEHIND;
 - ONCOMING (d): YIELD on the meeting time (Phase 2) or the distance rule;
 - WRONG_WAY (d, in the ego's own lane, heading toward it): YIELD immediately;
 - CROSSING (e'): YIELD (stop before the junction entry; Phase 2) when the arrival
@@ -26,12 +29,18 @@ from dataclasses import dataclass, field
 import math
 
 YIELD, HOLD_BEHIND, FOLLOW, MONITOR, NONE = 'YIELD', 'HOLD_BEHIND', 'FOLLOW', 'MONITOR', 'NONE'
-PRIORITY = {YIELD: 4, HOLD_BEHIND: 3, FOLLOW: 2, MONITOR: 1, NONE: 0}
+MOVE_OVER = 'MOVE_OVER'
+PRIORITY = {YIELD: 5, HOLD_BEHIND: 4, MOVE_OVER: 3, FOLLOW: 2, MONITOR: 1, NONE: 0}
 RESPONSE = dict(ACQUIRING=NONE, IRRELEVANT=NONE, PASSED=NONE, UNKNOWN=NONE,
                 BEHIND_NOT_CLOSING=MONITOR, AHEAD_MOVING=FOLLOW,
                 AHEAD_STOPPED=HOLD_BEHIND, ON_SCENE=HOLD_BEHIND, UNKNOWN_AHEAD=HOLD_BEHIND,
                 BEHIND_APPROACHING=YIELD, ONCOMING=YIELD, WRONG_WAY=YIELD, CROSSING=YIELD,
                 UNKNOWN_BEHIND=YIELD)
+
+
+def response_of(cls, move_over=False):
+    """The response of a class; ON_SCENE is MOVE_OVER with move_over.enabled."""
+    return MOVE_OVER if move_over and cls == 'ON_SCENE' else RESPONSE[cls]
 
 
 @dataclass(frozen=True)
@@ -53,7 +62,13 @@ class ClassifierConfig:
     escalate_confirm_s: float = .5
     relax_confirm_s: float = 2.
     unknown_confirm_s: float = 1.5
-    on_scene_dwell_s: float = 20.
+    # ON_SCENE (Phase 3, Move Over): all of these must hold (see EvClassifier._on_scene).
+    onscene_speed_max_mps: float = .5
+    onscene_min_stationary_s: float = 10.      # 0 s with a BSM responseType stationary
+    onscene_min_junction_dist_m: float = 30.
+    onscene_edge_band_m: float = .75           # centre within this of the right lane bound (or beyond)
+    onscene_edge_hysteresis_m: float = .5      # kept ON_SCENE: band + this
+    onscene_junction_hysteresis_m: float = 5.  # kept ON_SCENE: min distance - this
     min_closing_mps: float = .5
     closing_hysteresis_mps: float = .5
     unknown_hold_distance_m: float = 150.
@@ -87,6 +102,9 @@ class Facts:
     ego_speed: float = 0.
     crossing: object = None         # dict when a junction conflict was evaluated
     ego_s: float = math.nan
+    # On-scene geometry (move_over.scene_facts) of a stationary track ahead, else None:
+    # dict(junction_m, junction_kind, edge_m, shoulder, stationary_response, ...).
+    scene: object = None
 
 
 def _heading_from(track, min_speed):
@@ -210,8 +228,9 @@ class TrackClass:
 class EvClassifier:
     """Hysteresis and confirmation for one track."""
 
-    def __init__(self, config=ClassifierConfig()):
+    def __init__(self, config=ClassifierConfig(), move_over=False):
         self.c = config
+        self.move_over = bool(move_over)
         self.state = TrackClass()
         self.in_corridor = None
         self.heading = None          # 'same' | 'opposite' | 'incompatible' | None
@@ -220,6 +239,8 @@ class EvClassifier:
         self.closing = None
         self.own_lane = None         # wrong-way lateral band
         self.stationary_since = None
+        self.onscene_since = None    # speed below onscene_speed_max_mps since
+        self.onscene = None          # last on-scene evaluation: dict(ok, reasons, ...)
         self.last_time = None
         self.transitions = 0
 
@@ -283,6 +304,39 @@ class EvClassifier:
             self.own_lane = False
         return self.own_lane
 
+    # --------------------------------------------------------- on scene
+    def _on_scene(self, now, f, heading):
+        """(ok, reason) for ON_SCENE (design doc section 14): stationary long enough,
+        away from junctions, at the right edge or on a shoulder, same direction. An
+        ON_SCENE track keeps the class with relaxed bands (hysteresis)."""
+        c, sc = self.c, f.scene
+        held = self.state.cls == 'ON_SCENE'
+        if sc is None:
+            self.onscene = dict(ok=False, reasons=['no scene geometry'])
+            return False, 'stopped ahead; not confirmed on scene (no scene geometry)'
+        fails = []
+        need = 0. if sc.get('stationary_response') else c.onscene_min_stationary_s
+        still = 0. if self.onscene_since is None else now-self.onscene_since
+        if self.onscene_since is None or still < need:
+            fails.append(f'stationary {still:.0f}/{need:g} s')
+        jd = sc.get('junction_m')
+        jmin = c.onscene_min_junction_dist_m-(c.onscene_junction_hysteresis_m if held else 0.)
+        if jd is not None and math.isfinite(jd) and jd < jmin:
+            fails.append(f'{sc.get("junction_kind") or "junction"} {jd:.0f} m away')
+        edge = sc.get('edge_m')
+        band = c.onscene_edge_band_m+(c.onscene_edge_hysteresis_m if held else 0.)
+        if sc.get('shoulder') is None and not (edge is not None and edge <= band):
+            fails.append('mid-lane' if edge is not None else 'lane edge unknown')
+        if heading != 'same':
+            fails.append('direction '+('unknown' if heading is None else heading))
+        self.onscene = dict(ok=not fails, reasons=fails, stationary_s=round(still, 1), required_s=need)
+        if fails:
+            return False, 'stopped ahead; not confirmed on scene: '+', '.join(fails)
+        where = f'shoulder {sc["shoulder"]}' if sc.get('shoulder') is not None else 'right edge'
+        return True, (f'on scene: stationary {still:.0f} s'
+                      + (' (BSM responseType stationary)' if sc.get('stationary_response') else '')
+                      + f', {where}, junction ' + (f'{jd:.0f} m' if jd is not None and math.isfinite(jd) else 'none'))
+
     # -------------------------------------------------------- candidate
     def candidate(self, now, f):
         """Raw class from the banded facts (no confirmation time)."""
@@ -291,7 +345,7 @@ class EvClassifier:
         corridor = self._band_corridor(f.d_lat)
         side = self._band_side(f.s_rel)
         if not f.reliable:
-            self.stationary_since = None
+            self.stationary_since = self.onscene_since = None
             if corridor and abs(f.s_rel) <= self.c.unknown_hold_distance_m:
                 return ('UNKNOWN_AHEAD' if side == 'ahead' else 'UNKNOWN_BEHIND'), 'no reliable velocity; conservative'
             return 'UNKNOWN', 'no reliable velocity'
@@ -301,6 +355,11 @@ class EvClassifier:
             self.stationary_since = None
         elif self.stationary_since is None:
             self.stationary_since = now
+        limit = self.c.onscene_speed_max_mps if self.state.cls != 'ON_SCENE' else self.c.stationary_speed_mps
+        if f.speed >= limit or moving:
+            self.onscene_since = None
+        elif self.onscene_since is None:
+            self.onscene_since = now
         if f.crossing and f.crossing.get('overlap') and not (corridor and heading in ('same', 'opposite')):
             return 'CROSSING', 'arrival windows at a junction conflict overlap'
         if not corridor:
@@ -308,9 +367,8 @@ class EvClassifier:
         if not moving and heading != 'opposite':
             if side == 'behind':
                 return 'BEHIND_NOT_CLOSING', 'stationary behind'
-            if now-self.stationary_since >= self.c.on_scene_dwell_s:
-                return 'ON_SCENE', f'stationary ahead for >= {self.c.on_scene_dwell_s:g} s'
-            return 'AHEAD_STOPPED', 'stationary ahead; may still be responding'
+            ok, why = self._on_scene(now, f, heading)
+            return ('ON_SCENE' if ok else 'AHEAD_STOPPED'), why
         if heading == 'same':
             if side == 'ahead':
                 return 'AHEAD_MOVING', 'ahead, same direction'
@@ -342,7 +400,7 @@ class EvClassifier:
             return s.cls
         if cand != s.candidate:
             s.candidate, s.candidate_since = cand, now
-        old, new = PRIORITY[RESPONSE[s.cls]], PRIORITY[RESPONSE[cand]]
+        old, new = PRIORITY[response_of(s.cls, self.move_over)], PRIORITY[response_of(cand, self.move_over)]
         if s.cls == 'ACQUIRING':
             hold = self.c.escalate_confirm_s if new > 0 else 0.
         elif new > old:
@@ -350,6 +408,10 @@ class EvClassifier:
         elif new < old:
             hold = self.c.relax_confirm_s
         else:
+            hold = self.c.escalate_confirm_s
+        if s.cls == 'AHEAD_STOPPED' and cand == 'ON_SCENE':
+            # The on-scene conditions carry their own dwell and bands: confirm like a
+            # class change, not with the relax time.
             hold = self.c.escalate_confirm_s
         if cand.startswith('UNKNOWN') and new > 0:
             hold = max(hold, self.c.unknown_confirm_s)
@@ -368,4 +430,4 @@ class EvClassifier:
 
     @property
     def response(self):
-        return RESPONSE[self.state.cls]
+        return response_of(self.state.cls, self.move_over)

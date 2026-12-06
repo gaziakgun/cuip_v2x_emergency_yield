@@ -20,6 +20,8 @@ object. ``bsm``:
 - ``speed`` 0..8191 (0.02 m/s; 8191 unavailable);
 - ``heading`` 0..28800 (0.0125 deg clockwise from north; 28800 unavailable);
 - ``msgCnt`` 0..127, optional (replay / reorder check);
+- ``size`` (VehicleSize), optional: ``width`` 0..1023 and ``length`` 0..4095 (cm; 0 =
+  unavailable): the vehicle footprint for the Move Over clearance (else the defaults);
 - ``accuracy`` (PositionalAccuracy), optional: ``semiMajor`` and ``semiMinor`` 0..255
   (0.05 m, one standard deviation; 254 means >= 12.7 m, 255 unavailable) and
   ``orientation`` 0..65535 (0.0054932479 deg from north; 65535 unavailable). A
@@ -38,7 +40,8 @@ Any wrong type or range rejects the whole message. A non-empty ``monitored`` lis
 (station allowlist, used in tests; empty in real use) also rejects other stations.
 
 Emergency activity (``emergency_active``, applied by the node to every BSM that
-decoded): it counts only with ``vehicleAlerts.responseType`` = emergency AND the
+decoded): it counts only with ``vehicleAlerts.responseType`` = emergency or
+stationary (an emergency vehicle working on scene, Phase 3 Move Over) AND the
 lightbar OR the siren in use (either is enough: a vehicle on scene typically has
 the lights on and the siren off). Otherwise the BSM is ignored ("ignored: not
 active"; no track, no yield).
@@ -55,6 +58,7 @@ LIGHTBAR = ('unavailable', 'notInUse', 'inUse', 'yellowCautionLights', 'schooldB
 SIREN = ('unavailable', 'notInUse', 'inUse', 'reserved')
 RESPONSE_TYPE = ('notInUseOrNotEquipped', 'emergency', 'nonEmergency', 'pursuit', 'stationary',
                  'slowMoving', 'stopAndGoMovement')
+ACTIVE_RESPONSE_TYPES = ('emergency', 'stationary')
 CORE_KEYS = ('id', 'secMark', 'lat', 'long', 'elev', 'speed', 'heading')
 HEX_ID = re.compile(r'^[0-9A-Fa-f]{8}$')
 
@@ -74,6 +78,8 @@ class Bsm:
     response_type: object = None     # ResponseType name
     has_alerts: bool = False
     accuracy: object = None          # dict(semi_major_m, semi_minor_m, orientation_deg) or None
+    width_m: object = None           # coreData.size, None: not sent / unavailable
+    length_m: object = None
 
 
 def enum(value, names, name):
@@ -141,6 +147,17 @@ def positional_accuracy(value):
                 orientation_deg=None if orient == 65535 else round(orient*.0054932479, 2))
 
 
+def vehicle_size(value):
+    """J2735 VehicleSize -> (width_m, length_m), each None when 0 (unavailable)."""
+    if not isinstance(value, dict):
+        raise ValueError('invalid coreData size')
+    width = optional_int(value, 'width', 0, 1023)
+    length = optional_int(value, 'length', 0, 4095)
+    if width is None or length is None:
+        raise ValueError('coreData size needs width/length')
+    return (width/100. if width else None), (length/100. if length else None)
+
+
 def parse_bsm(payload, monitored=()):
     """Decode one BSM. ``monitored``: station allowlist; empty: every station."""
     try:
@@ -172,6 +189,7 @@ def parse_bsm(payload, monitored=()):
         heading = optional_int(core, 'heading', 0, 28800, unavailable=28800)
         count = optional_int(core, 'msgCnt', 0, 127)
         accuracy = positional_accuracy(core['accuracy']) if 'accuracy' in core else None
+        width, length = vehicle_size(core['size']) if 'size' in core else (None, None)
         alerts = vehicle_alerts(data['partII']) if 'partII' in data else None
         if monitored and sid not in monitored:
             raise ValueError('unmonitored stationID')
@@ -179,7 +197,7 @@ def parse_bsm(payload, monitored=()):
         return Bsm(sid, lat*1e-7, lon*1e-7, second, count,
                    None if elev in (None, -4096) else elev*.1,
                    None if speed is None else speed*.02, None if heading is None else heading*.0125,
-                   lights, siren, response, alerts is not None, accuracy)
+                   lights, siren, response, alerts is not None, accuracy, width, length)
     except (KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as exc:
         raise ValueError('malformed BSM structure') from exc
 
@@ -200,6 +218,7 @@ def observation(bsm, arrival_utc):
         source_timestamp=src, heading_deg=bsm.heading_deg, speed_mps=bsm.speed_mps,
         elevation_m=bsm.elevation_m, msg_count=bsm.msg_count, lightbar_active=lights, siren_active=siren,
         lightbar_raw=bsm.lightbar, siren_raw=bsm.siren, response_type=response, accuracy=bsm.accuracy,
+        vehicle_width_m=bsm.width_m, vehicle_length_m=bsm.length_m,
         quality=quality_flags(elevation=bsm.elevation_m is not None, heading=bsm.heading_deg is not None,
                               speed=bsm.speed_mps is not None, time=src is not None,
                               lightbar=lights is not None, siren=siren is not None,
@@ -207,10 +226,11 @@ def observation(bsm, arrival_utc):
 
 
 def emergency_active(obs):
-    """(counts, reason): responseType emergency AND (lightbar OR siren in use)."""
+    """(counts, reason): responseType emergency or stationary (on scene) AND (lightbar
+    OR siren in use)."""
     if obs.response_type is None and obs.lightbar_raw is None and obs.siren_raw is None:
         return False, 'not active: no vehicleAlerts'
-    if obs.response_type != 'emergency':
+    if obs.response_type not in ACTIVE_RESPONSE_TYPES:
         return False, f'not active: responseType {obs.response_type or "unavailable"}'
     if not (obs.lightbar_active or obs.siren_active):
         return False, 'not active: lights and siren off'

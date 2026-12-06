@@ -25,6 +25,7 @@ from .ev_input import InputStats, SOURCES
 from .ev_time import TimeConfig, TIME_SOURCES, host_synced
 from .input_fusion import InputConfig
 from .follow_policy import FollowConfig
+from .move_over import MoveOverConfig
 from .response_arbiter import TriggerConfig, TRIGGER_MODES
 
 LATERAL_OFFSET_TOPIC = ('/planning/scenario_planning/lane_driving/behavior_planning/behavior_path_planner/'
@@ -97,7 +98,33 @@ def ev_defaults():
         d[('relevance.' if key in RELEVANCE_KEYS else 'classify.')+key] = float(value)
     for key, value in FollowConfig().__dict__.items():
         d['follow.'+key] = float(value)
+    for key, value in MoveOverConfig().__dict__.items():
+        if key in ('comfort_decel_mps2', 'max_decel_mps2', 'base_link_to_front_m'):
+            continue        # follow.* and planning_factors.base_link_to_front_m
+        d['move_over.'+key] = value if isinstance(value, bool) else float(value)
     return d
+
+
+def log_move_over_event(logger, level, text):
+    """One Move Over event at its level. Separate call sites: an rclpy logger call site
+    keeps the severity of its first call (switching raises ValueError)."""
+    if level == 'warn':
+        logger.warn(f'EV: {text}')
+    else:
+        logger.info(f'EV: {text}')
+
+
+def move_over_config(p):
+    """MoveOverConfig from the node parameters (decelerations from follow.*)."""
+    kw = {}
+    for key, value in MoveOverConfig().__dict__.items():
+        if key in ('comfort_decel_mps2', 'max_decel_mps2'):
+            kw[key] = float(p['follow.'+key])
+        elif key == 'base_link_to_front_m':
+            kw[key] = float(p.get('planning_factors.base_link_to_front_m', value))
+        else:
+            kw[key] = bool(p['move_over.'+key]) if isinstance(value, bool) else float(p['move_over.'+key])
+    return MoveOverConfig(**kw)
 
 
 class EvNodeMixin:
@@ -168,7 +195,9 @@ class EvNodeMixin:
             SettleConfig(min_track_age_s=float(p['min_track_age_s']), min_track_samples=int(p['min_track_samples']),
                          speed_std_max_mps=float(p['speed_std_max_mps']),
                          speed_spread_window_s=float(p['speed_spread_window_s'])),
-            self.input_config)
+            self.input_config, move_over_config(p))
+        self.move_over_enabled = bool(p['move_over.enabled'])
+        self.move_over_lc = dict(state='idle', since=None, result=None, direction=None)
         self.lane_graph = None
         self.lane_graph_error = 'awaiting /map/vector_map'
         self.corridor_route_id = None
@@ -182,6 +211,7 @@ class EvNodeMixin:
         self.yield_class = None
         self.lateral_offset = 0.          # published by this node (0: none / reset)
         self.lateral_offset_owned = False
+        self.lateral_kind = None          # 'right_bias' | 'move_over' while owned
         self.lateral_pub = None
         self.lane_change = dict(state='idle', station=None, since=None, result=None)
         self.lane_change_client = None
@@ -214,11 +244,12 @@ class EvNodeMixin:
             self.subs.append(self.create_subscription(
                 String, self.p['bsm_topic'], self.on_bsm,
                 QoSProfile(depth=EV_INPUT_QUEUE_DEPTH, reliability=ReliabilityPolicy.BEST_EFFORT)))
-        if self.p['oncoming.right_bias_enabled']:
+        mo = bool(self.p['move_over.enabled'] and self.ev_enabled)
+        if self.p['oncoming.right_bias_enabled'] or mo:
             from tier4_planning_msgs.msg import LateralOffset
             self.lateral_msg = LateralOffset
             self.lateral_pub = self.create_publisher(LateralOffset, LATERAL_OFFSET_TOPIC, 1)
-        if self.p['multilane.enabled']:
+        if self.p['multilane.enabled'] or (mo and self.p['move_over.lane_change_enabled']):
             from tier4_external_api_msgs.srv import SetPreferredLane
             self.lane_change_srv = SetPreferredLane
             self.lane_change_client = self.create_client(SetPreferredLane, PREFERRED_LANE_SERVICE)
@@ -340,6 +371,9 @@ class EvNodeMixin:
         for t, text in self.ev.warnings:
             self.get_logger().warn(f'EV: {text}')
         self.ev.warnings.clear()
+        for t, text, level in self.ev.mo_events:
+            log_move_over_event(self.get_logger(), level, text)
+        self.ev.mo_events.clear()
         # A re-merge after a split keeps the older track's key, and a yield handover after
         # an ambiguous id change moves the yield to a successor track: follow either.
         if self.yield_station is not None and self.ev.resolve(self.yield_station) != self.yield_station:
@@ -421,24 +455,70 @@ class EvNodeMixin:
                 return e
         return None
 
+    def move_over_output(self):
+        d = getattr(self, 'ev_decision', None)
+        return getattr(d, 'move_over', None) if d is not None else None
+
     def update_lateral_offset(self, allowed):
-        """Publish a right shift while an oncoming / wrong-way yield is active; reset
-        to 0 afterwards, only if this node published a shift."""
+        """Publish a right shift while an oncoming / wrong-way yield is active, or the
+        Move Over shift away from a scene (+ left); reset to 0 afterwards, only if this
+        node published a shift. The oncoming right bias takes precedence."""
         if self.lateral_pub is None:
             return
-        desired = 0.
+        desired, kind = 0., None
+        mo = self.move_over_output()
         if allowed and self.ev_available() and (
                 (self.policy.active and self.yield_class in ('ONCOMING', 'WRONG_WAY'))
                 or (not self.policy.active and self.shift_lead_entry() is not None)):
-            desired = -self.right_bias_m() if not self.lateral_offset_owned else self.lateral_offset
+            kind = 'right_bias'
+            desired = (self.lateral_offset if self.lateral_offset_owned and self.lateral_kind == kind
+                       else -self.right_bias_m())
+        elif allowed and self.ev_available() and mo is not None and abs(mo.shift_m) >= .05:
+            kind = 'move_over'
+            desired = round(mo.shift_m*20.)/20.
         if desired == self.lateral_offset or (desired == 0. and not self.lateral_offset_owned):
             return
         msg = self.lateral_msg(lateral_offset=float(desired))
         msg.stamp = self.get_clock().now().to_msg()
         self.lateral_pub.publish(msg)
-        self.get_logger().info(f'lateral offset {desired:+.2f} m ' + ('(right-biased yield)' if desired else '(reset)'))
+        why = {'right_bias': '(right-biased yield)', 'move_over': '(move over: shift away from the scene)'}
+        self.get_logger().info(f'lateral offset {desired:+.2f} m ' + (why[kind] if desired else '(reset)'))
         self.lateral_offset = desired
         self.lateral_offset_owned = desired != 0.
+        self.lateral_kind = kind if desired else None
+
+    def move_over_actions(self, allowed):
+        """Option a: request the preferred lane LEFT (and RIGHT back after the pass)
+        once per policy request; the lane change module checks safety."""
+        if not getattr(self, 'move_over_enabled', False) or not self.ev_enabled:
+            return
+        self.ev.lane_change_ready = bool(self.lane_change_client is not None
+                                         and self.lane_change_client.service_is_ready())
+        mo = self.move_over_output()
+        if mo is None or mo.lane_change is None or not allowed or self.lane_change_client is None:
+            return
+        lc = self.move_over_lc
+        req = self.lane_change_srv.Request(lane_change_direction=(
+            self.lane_change_srv.Request.LEFT if mo.lane_change == 'LEFT' else self.lane_change_srv.Request.RIGHT))
+        future = self.lane_change_client.call_async(req)
+        future.add_done_callback(lambda f: lc.update(result=(f.result().status.success, f.result().status.message)
+                                                     if f.result() else (False, 'no response')))
+        lc.update(state='requested', direction=mo.lane_change, since=time.monotonic(), result=None)
+        self.get_logger().warn(f'move over: set_preferred_lane {mo.lane_change} requested')
+
+    def move_over_release(self, now, context):
+        """Operator release while Move Over holds for insufficient clearance:
+        (handled, success, message)."""
+        if not getattr(self, 'move_over_enabled', False) or not self.ev_enabled:
+            return False, False, ''
+        policy = self.ev.move_over
+        if policy.state != 'HOLD_CLEARANCE':
+            return False, False, ''
+        ok, message = policy.operator_release(now, context)
+        if ok:
+            self.get_logger().warn(f'move over: OPERATOR allowed the pass ({context}); scene '
+                                   f'{policy.last.scene}')
+        return True, ok, message
 
     # ----------------------------------------------- multi-lane move right
     def lane_change_gate(self, observation, now):
@@ -502,8 +582,9 @@ class EvNodeMixin:
             return dict(enabled=False)
         status = self.ev.status(time.monotonic())
         lane = self.ev.ego_proj.lane_id if self.ev.ego_proj else None
-        status.update(lateral_offset_m=self.lateral_offset, yield_class=self.yield_class,
-                      lane_change=dict(self.lane_change))
+        status.update(lateral_offset_m=self.lateral_offset, lateral_kind=self.lateral_kind,
+                      yield_class=self.yield_class, lane_change=dict(self.lane_change),
+                      move_over_lane_change=dict(getattr(self, 'move_over_lc', {})))
         status.update(enabled=True, trigger_mode=self.p['trigger_mode'],
                       trigger_time_in_lane_s=self.p['trigger_time_in_lane_s'],
                       trigger_time_pullover_s=self.p['trigger_time_pullover_s'],

@@ -26,7 +26,7 @@ beyond ``yield_release_distance_m``.
 from dataclasses import dataclass, field
 import math
 
-from .ev_classifier import PRIORITY, RESPONSE, YIELD, HOLD_BEHIND, FOLLOW
+from .ev_classifier import PRIORITY, RESPONSE, YIELD, HOLD_BEHIND, FOLLOW, response_of
 from .follow_policy import follow_limit
 
 TRIGGER_MODES = ('distance', 'time')
@@ -76,10 +76,11 @@ class Entry:
     unconfirmed: object = None     # e.g. 'SRM-only after split': still triggers, marked
     sources: object = None         # source conflict: dict(used=label, distances={label: m})
     flags: list = field(default_factory=list)
+    move_over: bool = False        # move_over.enabled: ON_SCENE answers MOVE_OVER
 
     @property
     def response(self):
-        return RESPONSE[self.cls]
+        return response_of(self.cls, self.move_over)
 
 
 def _distance_rule(f, c):
@@ -193,6 +194,7 @@ class Decision:
     limit_station: object = None   # station whose follow/hold/junction limit is the minimum
     reason: str = 'no tracked emergency vehicle'
     flags: list = field(default_factory=list)
+    move_over: object = None       # move_over.MoveOverOutput (Phase 3) or None
 
 
 FOCUS_HYSTERESIS_S = 1.     # keep the previous asking focus unless another is this much more urgent

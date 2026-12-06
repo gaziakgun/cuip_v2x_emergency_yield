@@ -126,9 +126,10 @@ def _describe(entry, station, mode=CLASSIFIER, distance_m=None, limit=None):
     if cls == 'AHEAD_MOVING':
         return f'ambulance {sid} ahead, following at {dist}{lim}'
     if cls == 'AHEAD_STOPPED':
-        return f'ambulance {sid} ahead stopped, holding {dist} behind{lim}'
+        return f'HOLD BEHIND: stopped ambulance {sid} (not confirmed on scene), holding {dist} behind{lim}'
     if cls == 'ON_SCENE':
-        return f'ambulance {sid} on scene ahead, holding {dist} behind{lim}'
+        # Only with move_over.enabled false (else the Move Over text is used).
+        return f'HOLD BEHIND: on-scene ambulance {sid} (move over disabled), holding {dist} behind{lim}'
     if cls == 'UNKNOWN_AHEAD':
         return f'ambulance {sid} ahead (motion unknown), holding {dist} behind{lim}'
     if cls == 'ONCOMING':
@@ -146,7 +147,7 @@ def _describe(entry, station, mode=CLASSIFIER, distance_m=None, limit=None):
 
 def build_specs(stop_active, stop_station, limit, limit_station, entries, positions,
                 mode=CLASSIFIER, fallback_distance_m=None, stop_note='', limit_note='',
-                handover=None, same_yield=()):
+                handover=None, same_yield=(), limit_detail=None):
     """Factor specs for the current tick.
 
     ``stop_active``: this node's moderate stop is requested or held.
@@ -158,7 +159,9 @@ def build_specs(stop_active, stop_station, limit, limit_station, entries, positi
     the yield track's ambiguous cluster (possibly the same vehicle; given: one entry per
     active yield, showing only the deciding track): a limit from the yield track or another
     track of its cluster is noted in that entry ("; limit 3.0 m/s") instead of a second
-    entry."""
+    entry. ``limit_detail``: the limit's detail text when given (Move Over: "MOVE OVER:
+    scene of 2 vehicles, clearance 1.4 m, pass 4.5 m/s", "HOLD BEHIND: insufficient
+    clearance ...")."""
     specs = []
     folded = (stop_active and _finite(limit) and limit_station is not None
               and limit_station in set(same_yield) | ({stop_station} if same_yield else set()))
@@ -173,7 +176,9 @@ def build_specs(stop_active, stop_station, limit, limit_station, entries, positi
     if _finite(limit) and not folded:
         behavior = STOP if limit < ZERO_VELOCITY_MPS else SLOW_DOWN
         if not (stop_active and behavior == STOP and limit_station == stop_station):
-            if limit_station is None:
+            if limit_detail:
+                detail = limit_detail
+            elif limit_station is None:
                 detail = limit_note or f'velocity limit {limit:.1f} m/s'
             else:
                 detail = describe(entries.get(limit_station), limit_station, mode, None, limit)
@@ -182,12 +187,16 @@ def build_specs(stop_active, stop_station, limit, limit_station, entries, positi
     return specs
 
 
-def steering_spec(entry, station, mode, kind, shift_m, end_m, position=None):
+def steering_spec(entry, station, mode, kind, shift_m, end_m, position=None, text=None):
     """Steering factor for this node's lateral request: ``kind`` 'right_bias'
-    (lateral offset ``shift_m``, negative = right) or 'lane_change' (preferred
-    lane RIGHT requested; the lane change module plans the path)."""
+    (lateral offset ``shift_m``, negative = right), 'lane_change' (preferred
+    lane RIGHT requested; the lane change module plans the path) or 'move_over'
+    (shift away from a scene; ``text`` the Move Over reason)."""
     reason = describe(entry, station, mode)
-    if kind == 'right_bias':
+    if kind == 'move_over':
+        behavior = SHIFT_RIGHT if shift_m < 0 else SHIFT_LEFT
+        detail = f'{text or reason}; shift {abs(shift_m):.2f} m {"right" if shift_m < 0 else "left"}'
+    elif kind == 'right_bias':
         behavior = SHIFT_RIGHT if shift_m < 0 else SHIFT_LEFT
         detail = f'{reason}: {"right" if shift_m < 0 else "left"} bias {abs(shift_m):.1f} m'
     elif kind == 'lane_change':

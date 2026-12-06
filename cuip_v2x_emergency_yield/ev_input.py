@@ -63,6 +63,9 @@ class EmergencyVehicleObservation:
     # BSM coreData.accuracy (J2735 PositionalAccuracy, one standard deviation):
     # dict(semi_major_m, semi_minor_m, orientation_deg) or None (absent / unavailable).
     accuracy: object = None
+    # BSM coreData.size (J2735 VehicleSize), metres; None: not sent / unavailable.
+    vehicle_width_m: object = None
+    vehicle_length_m: object = None
 
     def __post_init__(self):
         if self.source not in SOURCES:

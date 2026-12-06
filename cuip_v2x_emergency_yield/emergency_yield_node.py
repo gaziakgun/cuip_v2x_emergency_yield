@@ -693,7 +693,10 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         sequence (clear_failure). The ambulance of this SRM acquisition is then
         ignored until it is seen ahead of the ego beyond the release radius or no
         SRM arrives from it for retrigger.srm_silence_s (retrigger.py).
-        std_srvs/Trigger carries no caller identity; time and context are logged."""
+        std_srvs/Trigger carries no caller identity; time and context are logged.
+        Move Over holding for insufficient clearance (no yield in progress): the release
+        lets the ego pass at the pass speed with the maximum shift (logged with the
+        same context as the operator note)."""
         now = self.get_clock().now().nanoseconds/1e9
         state = self.native.policy.state if self.native else self.policy.state
         distance = getattr(self, 'last_distance', None)
@@ -728,6 +731,10 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                                 + ('; a pull-over in progress completes into the refuge first'
                                    if self.native and self.native.policy.state in
                                    ('REQUESTING_PULL_OVER', 'PULLING_OVER') else ''))
+        elif (self.ev_enabled and getattr(self, 'move_over_enabled', False)
+              and self.ev.move_over.state == 'HOLD_CLEARANCE'):
+            # Move Over holding for insufficient clearance: the operator allows the pass.
+            _, response.success, response.message = self.move_over_release(now, context)
         elif math.isfinite(self.srm_receipt) and time.monotonic()-self.srm_receipt <= self.p['srm_timeout_s']:
             self.arm_retrigger('manual_release')
             response.success = True
@@ -1169,14 +1176,23 @@ class EmergencyYieldNode(EvNodeMixin, Node):
             h = self.ev.last_handover(stop_station)
             handover = (h['old'], h['new']) if h else None
             same_yield = self.ev.cluster_of(stop_station)
+        mo = self.move_over_output() if self.ev_enabled else None
+        limit_detail = None
+        if available and mo is not None and self.ev_decision is not None and \
+                self.ev_decision.limit_source == 'move over' and self.velocity_limit_station == mo.station:
+            limit_detail = mo.text or None
         specs = pf.build_specs(self.own_stop_active(), stop_station, limit, self.velocity_limit_station,
                                entries, positions, mode, distance, note, self.velocity_limit_note,
-                               handover, same_yield)
+                               handover, same_yield, limit_detail)
         # Steering factors for this node's lateral requests (Phase 2): the right-biased
         # stop (lateral offset) and the move to the rightmost lane before a yield.
         ego_v = abs(self.ego.twist.twist.linear.x) if self.ego is not None else 0.
         reach = max(20., ego_v*ego_v/(2.*self.p['planning_factors.braking_decel_mps2']))
-        if getattr(self, 'lateral_offset_owned', False) and self.lateral_offset:
+        if getattr(self, 'lateral_offset_owned', False) and self.lateral_offset and \
+                getattr(self, 'lateral_kind', None) == 'move_over' and mo is not None:
+            specs.append(pf.steering_spec(entries.get(mo.station), mo.station, mode, 'move_over',
+                                          self.lateral_offset, reach, positions.get(mo.station), mo.text))
+        elif getattr(self, 'lateral_offset_owned', False) and self.lateral_offset:
             lead = None if self.policy.active else self.shift_lead_entry()
             sid = lead.station if lead is not None else stop_station
             specs.append(pf.steering_spec(entries.get(sid), sid, mode, 'right_bias',
@@ -1369,6 +1385,8 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         self.update_velocity_limit(allowed if self.native else False)
         if self.ev_enabled:
             self.update_lateral_offset(bool(self.p['execute_actions'] and not self.actions_inhibited))
+            self.move_over_actions(bool(self.p['execute_actions'] and not self.actions_inhibited
+                                        and self.autonomous()))
         if self.p['planning_factors.enabled']:
             # Diagnostics only: must never delay or prevent the stop writer.
             try:

@@ -269,10 +269,9 @@ def test_classification_table(corridor, track, ego_speed, expected):
     assert classify(corridor, track, ego_speed=ego_speed)[0] == expected
 
 
-def test_on_scene_after_dwell(corridor):
-    c = ClassifierConfig(on_scene_dwell_s=5.)
-    assert classify(corridor, mk(300., 0.), seconds=4., c=c)[0] == 'AHEAD_STOPPED'
-    assert classify(corridor, mk(300., 0.), seconds=6., c=c)[0] == 'ON_SCENE'
+def test_stopped_ahead_without_scene_geometry_never_on_scene(corridor):
+    # ON_SCENE needs the on-scene geometry (test_move_over.py); a dwell alone is not enough.
+    assert classify(corridor, mk(300., 0.), seconds=30.)[0] == 'AHEAD_STOPPED'
 
 
 def facts(**kw):

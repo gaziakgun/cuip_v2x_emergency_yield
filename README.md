@@ -166,7 +166,7 @@ No new PlanningBehavior value is proposed.
 | mode | profile | inputs | trigger |
 |---|---|---|---|
 | classifier off (legacy) | `vehicle_in_lane_stop.yaml`, `vehicle_native_pull_over.yaml` | SRM only (wrapper `lat`/`lon`), no BSM subscription | distance radius (100 m trigger / 150 m release) |
-| classifier on | `vehicle_ev_classifier.yaml` (stage 4, `vehicle.launch.py profile:=ev_classifier`), `sim_ev_classifier.yaml` | BSM primary (`bsm_topic`, `/v2x/bsm`) + SRM fallback and intent (`srm_topic`) | classifier (time trigger, follow, oncoming, crossing) with the radius as backstop |
+| classifier on | `vehicle_ev_classifier.yaml` (stage 4, `vehicle.launch.py profile:=ev_classifier`), `sim_ev_classifier.yaml` | BSM primary (`bsm_topic`, `/v2x/bsm`) + SRM fallback and intent (`srm_topic`) | classifier (time trigger, follow, oncoming, crossing; Move Over in the sim profile only) with the radius as backstop |
 
 Each message passes through its adapter (`bsm_adapter.py` / `srm_adapter.py`), which
 produces an `EmergencyVehicleObservation`. Each field of an observation carries a quality
@@ -382,6 +382,10 @@ ros2 service call /emergency_yield/release_yield std_srvs/srv/Trigger
   context change: the release checks cannot pass there. Check the scene, stop the
   coordinator, then `ros2 run cuip_v2x_emergency_yield reset_stop --confirm-scene-clear`.
   (A coordinator that keeps running re-requests its adopted stop.)
+- Move Over (sim profile only, EV_CLASSIFIER.md "Move Over"): in a clearance hold
+  ("HOLD BEHIND: insufficient clearance") the call lets the ego pass the scene at the pass
+  speed with the maximum in-lane shift instead; logged as "move over: OPERATOR allowed the
+  pass" with the call context and the scene geometry.
 - Every call is logged at WARN with state, distance, SRM age, ROS and wall time.
   `std_srvs/Trigger` carries no caller identity (`caller=unknown`); record the
   operator in the test log.

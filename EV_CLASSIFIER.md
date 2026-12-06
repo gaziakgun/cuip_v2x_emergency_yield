@@ -1,6 +1,8 @@
 # Emergency-vehicle classifier (in-lane yield)
 
-Status: Phases 1 and 2 of `v2x_ev_classification_design.md`, simulation-validated only.
+Status: Phases 1 and 2 and the Phase 3 Move Over (section 14) of
+`v2x_ev_classification_design.md`, simulation-validated only. Move Over is enabled only in
+the sim profile (`move_over.enabled: false` in every vehicle profile).
 Off by default (`ev_classifier.enabled: false`): the vehicle profiles are unchanged and
 keep the single-station distance policy. Supported with the in-lane yield only; startup
 is refused together with `native_pull_over.enabled`.
@@ -19,7 +21,7 @@ vehicles that matter get a response.
 | BEHIND_NOT_CLOSING | behind, not closing | none; yields only inside `classify.behind_close_yield_m` (50 m) |
 | AHEAD_MOVING (b) | ahead, same direction, moving | follow limit: never overtake, keep 152.4 m |
 | AHEAD_STOPPED (b') | ahead, stationary (red light, traffic) | hold behind: the follow limit reaches 0 at 152.4 m behind it |
-| ON_SCENE (c) | stationary ahead for 20 s | Move Over is Phase 3; until then hold behind |
+| ON_SCENE (c) | stopped ahead and confirmed on scene: still (< 0.5 m/s) for 10 s, or at once with a BSM `responseType: stationary`; lights or siren on (an SRM counts as active); 30 m or more from a stop line, crosswalk or junction area; at the right edge or on a shoulder; same direction | with `move_over.enabled`: Move Over (slow down, shift or change lanes away, pass at the pass speed, or hold 15 m behind when the clearance is too small); otherwise hold behind as AHEAD_STOPPED |
 | ONCOMING (d) | ahead, opposite direction, closing | with `oncoming.enabled`: yield when the meeting time `gap / (v_a + v_e) <= trigger_time_oncoming_s`, stop biased to the right edge; otherwise the distance rule |
 | WRONG_WAY (d) | opposite direction in the ego's own lane | immediate yield (any `oncoming.enabled`, any `trigger_mode`) |
 | CROSSING (e') | its predicted path crosses or merges into the route ahead, arrival windows within 10 s | with `crossing.enabled`: full stop with the front bumper `crossing.entry_gap_m` before the junction entry (else `crossing.stop_margin_m` before the conflict); if even 2.5 m/s^2 cannot stop there, proceed and flag; otherwise the distance rule |
@@ -28,7 +30,7 @@ vehicles that matter get a response.
 | UNKNOWN_AHEAD / UNKNOWN_BEHIND | no reliable velocity, in the corridor within 150 m | conservative: hold behind / distance-rule yield |
 
 Several vehicles: each is classified on its own. The most protective response wins
-(YIELD > HOLD_BEHIND > FOLLOW > MONITOR > NONE); velocity limits combine by minimum
+(YIELD > HOLD_BEHIND > MOVE_OVER > FOLLOW > MONITOR > NONE); velocity limits combine by minimum
 through the node's single velocity-limit sender. A yield keeps its station as focus and is
 released only when no vehicle asks for a yield and the focus vehicle is no longer a yield
 class and is beyond `yield_release_distance_m` (plus the existing passed confirmation and
@@ -451,6 +453,92 @@ if this node published it. The shift is published `oncoming.shift_lead_s` (8 s) 
 before the stop trigger (settled ONCOMING/WRONG_WAY track only), so the lateral move completes
 while the ego is still slowing down; without the lead the ego stopped before the shift was done. With `multilane.enabled` the node asks for the rightmost lane
 first (`set_preferred_lane` RIGHT). Both appear as SHIFT_RIGHT steering factors.
+
+## Move Over (Phase 3, `move_over.py`; design doc section 14)
+
+Sim only: `move_over.enabled: true` in `config/sim_ev_classifier.yaml`, **false in every
+vehicle profile** (`vehicle_ev_classifier.yaml`, `vehicle_in_lane_stop.yaml`,
+`vehicle_native_pull_over.yaml`). Disabled, ON_SCENE holds behind like AHEAD_STOPPED.
+
+### On-scene detection (classifier)
+
+A stopped vehicle ahead is ON_SCENE only when **all** of these hold; until then it is
+AHEAD_STOPPED and the existing hold-behind applies (follow limit to 0 at
+`follow.min_follow_distance_m`, status "HOLD BEHIND: stopped ambulance (not confirmed on
+scene)"):
+
+| Rule | Parameter | Default |
+|---|---|---|
+| still: speed below the threshold for the minimum time; 0 s when a fresh BSM reports `responseType: stationary` | `classify.onscene_speed_max_mps`, `classify.onscene_min_stationary_s` | 0.5 m/s, 10 s |
+| active: BSM lightbar OR siren in use (`responseType` emergency or stationary); an SRM counts as active | | |
+| at least this far from any stop line, crosswalk or junction area on the route | `classify.onscene_min_junction_dist_m` (+ `onscene_junction_hysteresis_m`) | 30 m (+5) |
+| at the right edge: centre within the band of the right lane bound, beyond it, or on a `road_shoulder` lanelet | `classify.onscene_edge_band_m` (+ `onscene_edge_hysteresis_m`) | 0.75 m (+0.5) |
+| same direction, on or beside the route corridor | | |
+
+AHEAD_STOPPED -> ON_SCENE is confirmed in `escalate_confirm_s` (0.5 s), so an SRM-only scene
+becomes ON_SCENE about 10.5 s after it stops. While a vehicle stands, its scene geometry
+is computed from its **mean position since it stopped** (the average restarts whenever it
+moves at 0.5 m/s or more), so position noise does not make the clearance flicker.
+
+### Approach, pass, hold, resume (policy)
+
+On-scene vehicles within `scene_cluster_gap_m` (30 m) of each other form one **scene**;
+the narrowest clearance of its vehicles decides.
+
+- **Pass speed** = min(`pass_speed_mps` 4.5, lane speed limit - `speed_reduction_mps` 9),
+  floored at `min_pass_speed_mps` 1.5. edney_fhwa (40 km/h): **2.1 m/s**.
+- **Slow-down** starts `max(slowdown_min_m 250, (v^2 - v_pass^2)/(2 * 1.0) + margin 30 +
+  reach_before 10)` before the scene's rear edge; the limit follows
+  `sqrt(v_pass^2 + 2 * 1.0 * (gap - 10))`, latched from the start.
+- **Pass options**, in order:
+  1. lane change LEFT (`set_preferred_lane`) to a same-direction lane not adjacent to the
+     scene, when one exists and the service is available; in-lane shift after
+     `lane_change_timeout_s` (12 s). Unit-tested only: no edney route has such a lane.
+  2. in-lane **shift away** (behavior path planner `input/lateral_offset`, side_shift),
+     published with the slow-down: min(`max_shift_m` 0.5, lane half width - ego half width
+     - `shift_margin_m`) = **0.35-0.40 m** on the 3 m edney lanes (local lane width, 0.05 m steps).
+  3. predicted clearance < `min_clearance_m` (1.0 m; leave at +0.2): **stop
+     `stop_behind_m` (15 m) behind** the scene, status "HOLD BEHIND: insufficient clearance",
+     operator warning (decided only while every scene vehicle is below `hold_still_speed_mps`
+     0.5 m/s). `~/release_yield` in this state lets the ego pass at the pass speed
+     with the maximum shift (logged with the operator note). No automatic timeout.
+- **Clearance** = scene vehicle near edge - shifted ego near edge - `sigma_k` * sigma, where
+  sigma = BSM accuracy (semi-major), else `default_sigma_m` (1.0 m); size from the BSM size
+  field, else `default_width_m` x `default_length_m` (2.4 x 7.0 m).
+- **Resume**: once the ego's rear is `clearance_after_m` (20 m) past the scene's front edge:
+  shift back to 0 (and lane change RIGHT after option 1), the limit ramps up at
+  `resume_accel_mps2` (0.5) to the lane speed limit and is then removed.
+- **Scene vehicle starts moving** (>= `restart_speed_mps` 1.0): during the approach the
+  Move Over ends and the classifier's rules apply (AHEAD_MOVING: follow); **while the ego
+  is alongside it stops at once** (limit 0, hard) until the vehicle's rear is
+  `pull_out_clear_m` (5 m) ahead of the ego's front; after the pass the normal rules apply.
+  A passed scene vehicle gets no close-behind (50 m) yield while it still stands.
+- Opposite-lane encroachment is **not implemented** (`encroach_opposite` must stay false;
+  startup refuses true).
+
+Factor (one entry per scene): e.g. "MOVE OVER: on-scene ambulance, 180 m, clearance 1.1 m,
+pass 2.1 m/s", "MOVE OVER: scene of 2 vehicles, clearance 1.4 m, pass 2.1 m/s", "HOLD
+BEHIND: insufficient clearance (0.6 m < 1 m) ...", plus a SHIFT_LEFT steering factor
+("...; shift 0.40 m left"). Status: `ev_classifier.move_over` (state, text, limit_mps,
+shift_m, scene: gap, clearance, sizes, sigma) and per track `on_scene` (the failing rule)
+and `scene_geometry`.
+
+Sim (planning simulator, edney_fhwa, 13 runs; design doc 14.4): the curb, shoulder, SRM-only,
+size-present and two-vehicle (passable) scenes slow from 249-250 m, shift 0.35-0.40 m, pass at
+<= 2.02 m/s with 1.14-2.14 m true clearance and resume (limit removed after 10 s); red light and
+mid-lane stay AHEAD_STOPPED (hold at 152.4 m); partly blocking, size absent (default 2.4 m) and a
+borderline 2.5 m fire truck hold 15.5 m behind; the operator release passes at 2.0 m/s; a restart
+during the approach hands over to the follow rule, a restart alongside stops the ego until the
+vehicle has pulled out. Regressions unchanged.
+
+Move Over limitations: (1) SRM-only (sigma 1.0 m) and default-size scenes in 3 m lanes hold
+unless the vehicle stands about 2.2 m or more outside the lane or sends its size; (2) pass speed
+2.1 m/s on edney (35 km/h lanes: the 1.5 m/s floor); (3) lane change unit-tested only; (4)
+right-side scenes only; (5) no opposite-lane encroachment; (6) an unconfirmed stopped vehicle
+is held at 152.4 m; (7) the clearance hold has no timeout (operator release only).
+
+Parameters: the `move_over.*` block of `config/sim_ev_classifier.yaml` (all declared node
+parameters, including `hold_still_speed_mps`) and `classify.onscene_*`.
 
 ## Planning factors and RViz walls (`planning_factors.py`)
 

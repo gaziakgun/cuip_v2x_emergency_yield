@@ -137,10 +137,44 @@
       beside_band_m: 5.0
       escalate_confirm_s: 0.5
       relax_confirm_s: 2.0
-      on_scene_dwell_s: 20.0
+      # ON_SCENE (Phase 3): all must hold, else AHEAD_STOPPED (hold behind, never pass).
+      onscene_speed_max_mps: 0.5
+      onscene_min_stationary_s: 10.0       # 0 s when a BSM reports responseType stationary
+      onscene_min_junction_dist_m: 30.0    # from a stop line, crosswalk or junction area
+      onscene_edge_band_m: 0.75            # centre within this of the right lane bound, beyond it, or on a shoulder
+      onscene_edge_hysteresis_m: 0.5
+      onscene_junction_hysteresis_m: 5.0
       min_closing_mps: 0.5
       unknown_hold_distance_m: 150.0
       behind_close_yield_m: 50.0
+    # (c) Move Over (Phase 3, EV_CLASSIFIER.md "Move Over"). Enabled in the sim.
+    move_over:
+      enabled: true
+      slowdown_min_m: 250.0           # slow-down starts at max(this, distance to the pass speed + margin)
+      slowdown_margin_m: 30.0
+      pass_speed_mps: 4.5             # pass speed = min(this, lane speed limit - speed_reduction_mps)
+      speed_reduction_mps: 9.0
+      min_pass_speed_mps: 1.5
+      reach_before_m: 10.0            # pass speed reached this far before the scene
+      stop_behind_m: 15.0             # hold: front bumper at least this far behind the scene
+      min_clearance_m: 1.0            # predicted lateral clearance below this: hold behind
+      clearance_hysteresis_m: 0.2
+      max_shift_m: 0.5                # in-lane shift away from the scene (side_shift), lane-capped
+      shift_margin_m: 0.1
+      ego_half_width_m: 1.01          # pacifica 2.02 m
+      base_link_to_rear_m: 1.13
+      clearance_after_m: 20.0         # resume once the ego rear is this far past the scene front
+      scene_cluster_gap_m: 30.0       # vehicles closer than this form one scene
+      default_width_m: 2.4            # without the BSM size field
+      default_length_m: 7.0
+      default_sigma_m: 1.0            # position uncertainty without a BSM accuracy
+      sigma_k: 1.0
+      resume_accel_mps2: 0.5
+      restart_speed_mps: 1.0          # a scene vehicle this fast has started moving
+      hold_still_speed_mps: 0.5       # clearance hold decided only while every scene vehicle is below this
+      lane_change_enabled: true       # option a: set_preferred_lane LEFT (needs multilane.enabled)
+      lane_change_timeout_s: 12.0
+      encroach_opposite: false        # not implemented; must stay false
     # (b) never overtake a moving ambulance ahead; keep 152.4 m (500 ft).
     follow:
       min_follow_distance_m: 152.4

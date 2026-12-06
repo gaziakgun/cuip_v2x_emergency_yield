@@ -7,7 +7,9 @@ time, latency and skew, and an ``EmergencyTracker`` doing the velocity regressio
 corrected sample times; the station tracker follows the selected source) and an
 ``EvClassifier``. Each tick ``step`` classifies every live track against the
 ``RouteCorridor``, evaluates its yield trigger and follow/hold limit, and
-``response_arbiter.arbitrate`` returns the focus station and the response.
+``response_arbiter.arbitrate`` returns the focus station and the response. With
+``move_over.enabled`` the ``move_over.MoveOverPolicy`` plans the pass of a scene of
+ON_SCENE vehicles ahead; its velocity limit joins the arbitrated one (minimum).
 
 Without a corridor (no map/route yet, or the route left the map) the
 coordinator reports ``available = False``; the node then keeps the distance
@@ -22,6 +24,7 @@ from .input_fusion import InputConfig, PersistentFlag, StationInputs
 from .ev_classifier import (ClassifierConfig, EvClassifier, track_facts, crossing_facts, RESPONSE, _heading_from,
                             derived_only)
 from .follow_policy import FollowBand, FollowConfig
+from .move_over import EgoState, MoveOverConfig, MoveOverPolicy, member_from, scene_facts
 from .response_arbiter import Entry, TriggerConfig, arbitrate, crossing_stop, follow_for, yield_trigger
 
 YIELD_STARTERS = ('BEHIND_APPROACHING', 'ONCOMING', 'WRONG_WAY', 'CROSSING')
@@ -106,7 +109,7 @@ class Station:
         self.id = sid
         self.inputs = StationInputs(c.input_config, c.c.srm_timeout_s, c.time_config, c.latency_all)
         self.tracker = self.inputs.tracker
-        self.classifier = EvClassifier(c.cls_config)
+        self.classifier = EvClassifier(c.cls_config, c.mo_config.enabled)
         self.follow_band = FollowBand(c.follow_config)
         self.last_receipt = -math.inf       # monotonic, any source
         self.last_obs = None                # latest accepted observation, any source
@@ -126,6 +129,8 @@ class Station:
         self.created = c._created_seq           # creation order: the older identity survives a re-merge
         self.split_partners = set()         # keys of tracks split from / off this one
         self.source_values = {}             # per source: distance, tau, speed, heading (status)
+        self.scene = None                   # move_over.scene_facts of a stopped track ahead (latest)
+        self.scene_pos = None               # [sum x, sum y, n] while it stands (mean position)
         # Opened by an ambiguous id change: the predecessor's settle state and velocity
         # (dict(from, started, count, speed_mps, sigma_mps, basis)), None otherwise.
         self.inherited = None
@@ -147,8 +152,10 @@ class Station:
 class EvCoordinator:
     def __init__(self, config=CoordinatorConfig(), time_config=TimeConfig(), cls_config=ClassifierConfig(),
                  trigger_config=TriggerConfig(), follow_config=FollowConfig(), settle_config=SettleConfig(),
-                 input_config=InputConfig()):
+                 input_config=InputConfig(), move_over_config=MoveOverConfig()):
         self.c = config
+        self.mo_config = move_over_config
+        self.move_over = MoveOverPolicy(move_over_config)
         self.input_config = input_config
         self.settle_config = settle_config
         self.latency_all = LatencyMonitor(time_config.latency_window_s)   # survives forgotten stations
@@ -182,6 +189,8 @@ class EvCoordinator:
         self.cap_drops = 0      # tracks dropped at max_tracks
         self.clusters = []      # [sorted keys] of tracks within each other's gate (>= 2)
         self.ego_xy = None
+        self.mo_events = []     # (time, text, 'info'|'warn') Move Over events, in order (drained by the node)
+        self.lane_change_ready = False   # set by the node: preferred-lane service available
 
     # ------------------------------------------------------------- input
     def set_corridor(self, corridor, reason=''):
@@ -684,11 +693,32 @@ class EvCoordinator:
                          if f.crossing.get(k+'_s') is not None}
                 if extra:
                     f.crossing = dict(f.crossing, **extra)
+            if self.mo_config.enabled and f.valid and f.reliable and f.s_rel > -60. and \
+                    f.speed < self.cls_config.moving_speed_mps and abs(f.d_lat) <= self.cls_config.corridor_half_width_m+5.:
+                bsm = st.inputs.sources['bsm']
+                # Scene geometry from the mean position since the vehicle stopped: one noisy
+                # sample would make the clearance (and the hold decision) flicker.
+                if st.scene_pos is None or f.speed >= self.cls_config.onscene_speed_max_mps:
+                    st.scene_pos = [0., 0., 0]
+                st.scene_pos[0] += track.x
+                st.scene_pos[1] += track.y
+                st.scene_pos[2] += 1
+                sx, sy = st.scene_pos[0]/st.scene_pos[2], st.scene_pos[1]/st.scene_pos[2]
+                st.scene = scene_facts(corridor, sx, sy, st.s_hint, bsm.last_obs,
+                                       bsm.station_id is not None and bsm.fresh(mono, self.c.srm_timeout_s))
+                f.scene = st.scene
+            else:
+                st.scene = None
+                st.scene_pos = None
             cls = st.classifier.step(now, f)
             if cls != st.last_class:
                 self.events.append((now, sid, st.last_class, cls, st.classifier.state.reason))
                 st.last_class = cls
             trigger, tau, why = yield_trigger(cls, f, self.trigger_config, st.triggered, settled)
+            if cls == 'BEHIND_NOT_CLOSING' and sid in self.move_over.passed:
+                # A scene vehicle the ego passed while it stood: no close-behind yield
+                # (it is still standing; it gets the normal rules once it moves).
+                trigger, why = False, 'passed scene vehicle (stationary)'
             # Conservative alternatives: the other position (source conflict, decision 3/6)
             # and the measured kinematics (kinematics inconsistent, decision 4). The
             # trigger fires on the most threatening one (smallest tau / distance).
@@ -708,7 +738,10 @@ class EvCoordinator:
             st.triggered = bool(trigger)
             if cls == 'CROSSING' and self.trigger_config.crossing_enabled:
                 trigger = False      # stop before the junction entry instead (velocity limit)
-            e = Entry(sid, cls, f, trigger, tau, why, suppressed=(sid == suppressed))
+            if cls == 'BEHIND_NOT_CLOSING' and sid in self.move_over.passed:
+                trigger = False
+            e = Entry(sid, cls, f, trigger, tau, why, suppressed=(sid == suppressed),
+                      move_over=self.mo_config.enabled)
             e.unreliable = st.inputs.unreliable
             e.unconfirmed = st.unconfirmed
             e.flags = st.inputs.flags() + ([f'unconfirmed: {e.unconfirmed}'] if e.unconfirmed else [])
@@ -718,7 +751,7 @@ class EvCoordinator:
                     st.late_detection = dict(time=round(now, 2), cls=cls,
                                              tau_s=round(tau, 2) if math.isfinite(tau) else None,
                                              distance_m=round(f.distance, 1), reason=why)
-            if RESPONSE[cls] in ('FOLLOW', 'HOLD_BEHIND') and f.s_rel > 0:
+            if e.response in ('FOLLOW', 'HOLD_BEHIND') and f.s_rel > 0:
                 if st.follow_band.step(f.s_rel):
                     e.follow = follow_for(e, self.follow_config, ego_speed)
                     for label, fa in alts:
@@ -745,6 +778,7 @@ class EvCoordinator:
             st.entry = e
             entries.append(e)
         self.entries = entries
+        mo = self._move_over(now, entries, ego_xy, ego_speed) if self.mo_config.enabled else None
         self._update_clusters(now, mono)
         if yield_active and yield_station is not None:
             # The yield track went silent (nothing received for coast_max_s, or no
@@ -769,9 +803,62 @@ class EvCoordinator:
         prev = self.decision.focus if self.decision is not None else None
         prev = self.resolve(prev) if prev is not None else None
         self.decision = arbitrate(entries, yield_active, yield_station, self.trigger_config, prev)
+        if mo is not None:
+            d = self.decision
+            d.move_over = mo
+            if mo.limit is not None and (d.velocity_limit is None or mo.limit < d.velocity_limit):
+                d.velocity_limit, d.hard, d.limit_source, d.limit_station = mo.limit, mo.hard, 'move over', mo.station
         if self.rotation_warning and now-self.rotation_warning['time'] <= ROTATION_WARN_HOLD_S:
             self.decision.flags.append(self.rotation_warning['text'])
         return self.decision
+
+    # --------------------------------------------------------- move over
+    def _move_over(self, now, entries, ego_xy, ego_speed):
+        """Run the Move Over policy over the stopped tracks ahead and the latched scene.
+        Latched scene vehicles answer through the policy (their follow/hold limit is
+        dropped while it is active)."""
+        policy, c = self.move_over, self.mo_config
+        corridor = self.corridor
+        if corridor is None or self.ego_proj is None or ego_xy is None:
+            return policy.step(now, [], None)
+        latched = policy.latched()
+        members, speeds = [], {}
+        for e in entries:
+            st = self.stations.get(e.station)
+            f = e.facts
+            speeds[e.station] = f.speed if f.reliable else 0.
+            if st is None or not f.valid:
+                continue
+            if e.cls in ('ON_SCENE', 'AHEAD_STOPPED') and st.scene is not None:
+                members.append(member_from(e.station, e.cls, f.speed, st.scene, c))
+            elif e.station in latched:
+                old = policy.members.get(e.station)
+                sc = st.scene
+                if sc is None and old is not None:
+                    # Moving now: no scene geometry; keep the size, move the position.
+                    m = replace(old, cls=e.cls, speed=f.speed, s=self.ego_proj.s+f.s_rel, d=f.d_lat)
+                elif sc is not None:
+                    m = member_from(e.station, e.cls, f.speed, sc, c)
+                else:
+                    continue
+                members.append(m)
+        rf = corridor.route_frame(ego_xy[0], ego_xy[1], self.ego_proj.s)
+        lane = corridor.graph.lanes.get(rf['lane_id']) if rf else None
+        lefts = [x for x in (lane.lefts if lane else []) if x in corridor.graph]
+        ego = EgoState(s=rf['s'] if rf else self.ego_proj.s, speed=ego_speed,
+                       lane_id=rf['lane_id'] if rf else None, d=rf['d'] if rf else None,
+                       right_d=rf['right_d'] if rf else None, left_d=rf['left_d'] if rf else None,
+                       speed_limit=rf['speed_limit'] if rf else None, left_lane=lefts[0] if lefts else None,
+                       lane_change_ready=self.lane_change_ready)
+        out = policy.step(now, members, ego, speeds)
+        for level, text in out.events:
+            self.mo_events.append((now, text, level))     # in order (warn and info)
+        if policy.latched():
+            for e in entries:
+                if e.station in policy.latched():
+                    e.follow = None
+                    e.flags.append('move over scene')
+        return out
 
     # ------------------------------------------------------ per source
     def _source_values(self, st, cls, now, ego_xy, ego_speed, settled):
@@ -1091,7 +1178,7 @@ class EvCoordinator:
                 return round(v, n) if isinstance(v, (int, float)) and math.isfinite(v) else None
             tracks.append(dict(
                 station=sid, cls=st.classifier.cls, candidate=st.classifier.state.candidate or None,
-                class_reason=st.classifier.state.reason, response=RESPONSE[st.classifier.cls],
+                class_reason=st.classifier.state.reason, response=st.classifier.response,
                 trigger=e.trigger if e else False, trigger_reason=e.trigger_reason if e else '',
                 tau_s=r(e.tau) if e else None, suppressed=e.suppressed if e else False,
                 distance_m=r(f.distance, 1) if f else None, s_rel_m=r(f.s_rel, 1) if f else None,
@@ -1113,6 +1200,9 @@ class EvCoordinator:
                 if st.tracker.samples else None,
                 split_partners=sorted(st.split_partners), flags=e.flags if e else st.inputs.flags(),
                 position_sources=e.sources if e is not None else None,
+                on_scene=st.classifier.onscene,
+                scene_geometry=({k: (r(v) if isinstance(v, float) else v) for k, v in st.scene.items()}
+                                if st.scene else None),
                 class_changes=st.classifier.transitions, history=st.classifier.state.history[-6:]))
         # Tracks within each other's gate are grouped under one "ambiguous cluster" entry.
         grouped, seen = [], set()
@@ -1151,4 +1241,15 @@ class EvCoordinator:
                     ambiguous_clusters=self.clusters,
                     yield_handover=self.handovers[-1] if self.handovers else None,
                     handovers=self.handovers[-5:],
+                    move_over=self.move_over_status(),
                     tracks=grouped[:limit])
+
+    def move_over_status(self):
+        """Move Over status: enabled, state, text (factor wording), scene, passed."""
+        if not self.mo_config.enabled:
+            return dict(enabled=False)
+        out = self.move_over.last
+        return dict(enabled=True, state=self.move_over.state, text=out.text or out.unconfirmed or None,
+                    limit_mps=out.limit, hard=out.hard, shift_m=out.shift_m, station=out.station,
+                    scene=out.scene, passed=sorted(self.move_over.passed),
+                    operator_pass=self.move_over.operator_pass)

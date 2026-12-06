@@ -52,3 +52,6 @@
       route_actions_enabled: false
     pull_over:
       enabled: false
+    # Move Over (Phase 3, EV classifier): DISABLED on the vehicle until tested.
+    move_over:
+      enabled: false

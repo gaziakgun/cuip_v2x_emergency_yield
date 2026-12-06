@@ -53,6 +53,7 @@ class Lane:
     turn_direction: str = ''
     stop_lines: list = field(default_factory=list)   # polylines: traffic-light / sign / marking stop lines
     conflicts: list = field(default_factory=list)    # lanelet2 conflicting lanelets (crossing / merging)
+    speed_limit: object = None                       # m/s (lanelet2 traffic rules), None: unknown
 
     def __post_init__(self):
         self.center = _dedupe(self.center)
@@ -192,10 +193,20 @@ class LaneGraph:
         # Polygons [(x, y), ...]: crosswalk lanelets and intersection_area polygons.
         self.crosswalks = [list(p) for p in crosswalks if len(p) >= 3]
         self.intersection_areas = [list(p) for p in intersection_areas if len(p) >= 3]
+        # Shoulder lanelets as polygons (left bound + reversed right bound): on-scene check.
+        self.shoulders = [(lane.id, lane.left+list(reversed(lane.right))) for lane in lanes
+                          if lane.subtype == 'road_shoulder' and len(lane.left) >= 2 and len(lane.right) >= 2]
         self.segments = Segments([(lane.id, lane.center) for lane in self.lanes.values()])
 
     def __contains__(self, lid):
         return lid in self.lanes
+
+    def shoulder_at(self, x, y):
+        """Id of the shoulder lanelet containing (x, y), else None."""
+        for lid, poly in self.shoulders:
+            if _point_in_polygon(x, y, poly):
+                return lid
+        return None
 
     def matching_lanes(self, x, y, yaw=None, max_distance=4., heading_tolerance=.6):
         """[(distance, lane_id, station_in_lane)] of lanes whose centerline passes
@@ -244,6 +255,20 @@ def from_lanelet2(lanelet_map, routing_graph, subtypes=('road', 'road_shoulder')
             return [x.id for x in routing_graph.conflicting(ll)]
         except (AttributeError, RuntimeError, TypeError):
             return []
+    rules = None
+    try:
+        import lanelet2
+        rules = lanelet2.traffic_rules.create(lanelet2.traffic_rules.Locations.Germany,
+                                              lanelet2.traffic_rules.Participants.Vehicle)
+    except (ImportError, AttributeError, RuntimeError):
+        pass
+    def speed_limit(ll):
+        try:
+            # speedLimitMPS: m/s (the plain .speedLimit is the tag's km/h number).
+            v = float(rules.speedLimit(ll).speedLimitMPS)
+            return v if math.isfinite(v) and v > 0 else None
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return None
     lanes, crosswalks = [], []
     for ll in lanelet_map.laneletLayer:
         subtype = attr(ll, 'subtype')
@@ -261,7 +286,8 @@ def from_lanelet2(lanelet_map, routing_graph, subtypes=('road', 'road_shoulder')
                 pred=[x.id for x in routing_graph.previous(ll)],
                 lefts=[x.id for x in routing_graph.lefts(ll)],
                 rights=[x.id for x in routing_graph.rights(ll)],
-                subtype=subtype, turn_direction=attr(ll, 'turn_direction'), stop_lines=stop_lines(ll), conflicts=conflicts(ll)))
+                subtype=subtype, turn_direction=attr(ll, 'turn_direction'), stop_lines=stop_lines(ll), conflicts=conflicts(ll),
+                speed_limit=speed_limit(ll)))
         except ValueError:
             continue
     areas = []
@@ -437,6 +463,51 @@ class RouteCorridor:
         if areas:
             return areas[-1], 'junction_area'
         return None, None
+
+    def junction_distance(self, s):
+        """(distance, kind) from station ``s`` to the nearest stop line, crosswalk or
+        junction area of the route (0 inside a crosswalk / junction area), or
+        (inf, None) when none is mapped."""
+        best = (math.inf, None)
+        for x in self.stop_line_s:
+            if abs(s-x) < best[0]:
+                best = (abs(s-x), 'stop_line')
+        for kind, intervals in (('crosswalk', self.crosswalk_intervals), ('junction_area', self.junction_intervals)):
+            for a, b in intervals:
+                d = 0. if a <= s <= b else min(abs(s-a), abs(s-b))
+                if d < best[0]:
+                    best = (d, kind)
+        return best
+
+    def route_frame(self, x, y, s_hint=None):
+        """Lateral geometry of (x, y) against the ROUTE lanelet at its station:
+        dict(s, d (+ left of the route lane centreline), lane_id, right_d, left_d (the
+        lane bounds' lateral offsets, right_d < 0), width, speed_limit) or None. Unlike
+        ``project`` it never uses a neighbour lanelet, so offsets of a vehicle in a right
+        lane or on a shoulder are in the ego's lane frame."""
+        p = self.project(x, y, s_hint, prefer_route=True)
+        if p is None:
+            return None
+        lid = self.lane_at(p.s)
+        if lid is None and self.role.get(p.lane_id) in ('route', 'lookahead', 'lookback'):
+            lid = p.lane_id
+        if lid is None:
+            return None
+        lane = self.graph.lanes[lid]
+        seg = Segments([(lid, lane.center)])
+        dist, st, cross, tt = seg.project_all(x, y)
+        i = int(np.argmin(dist))
+        d = float(cross[i])
+        out = dict(s=self.s0[lid]+float(st[i]), d=d, lane_id=lid, right_d=None, left_d=None, width=None,
+                   speed_limit=lane.speed_limit)
+        if len(lane.left) >= 2 and len(lane.right) >= 2:
+            # Bound offsets at the foot point on the centreline.
+            t = float(tt[i])
+            fx, fy = seg.ax[i]+t*seg.dx[i], seg.ay[i]+t*seg.dy[i]
+            dl = float(np.min(Segments([(0, lane.left)]).project_all(fx, fy)[0]))
+            dr = float(np.min(Segments([(0, lane.right)]).project_all(fx, fy)[0]))
+            out.update(right_d=-dr, left_d=dl, width=dl+dr)
+        return out
 
     def junction_entry_s(self, s, window_m=50.):
         return self.junction_entry(s, window_m)[0]
