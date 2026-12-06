@@ -52,6 +52,12 @@ class Observation:
     # Re-trigger suppression (retrigger.py): this station's yield completed or
     # was released by the operator; do not start a new yield for it.
     suppressed: bool = False
+    # Emergency-vehicle classifier (response_arbiter.py). None: the distance
+    # radius rule above. trigger: a relevant vehicle asks for a yield now
+    # (class + time trigger); clear: no vehicle asks for one and the focus
+    # vehicle is beyond the release distance.
+    trigger: object = None
+    clear: object = None
 
 
 class YieldDecision:
@@ -81,8 +87,10 @@ class YieldDecision:
                 self.context_changed = True
         self.last_time = now
         position_valid = o.valid and math.isfinite(o.distance) and o.distance >= 0
-        inside = position_valid and o.distance <= self.c.yield_trigger_distance_m
-        outside = position_valid and o.distance > self.c.yield_release_distance_m
+        inside = position_valid and (o.distance <= self.c.yield_trigger_distance_m if o.trigger is None
+                                     else bool(o.trigger))
+        outside = position_valid and (o.distance > self.c.yield_release_distance_m if o.clear is None
+                                      else bool(o.clear))
         if not self.active:
             if o.suppressed:
                 self.state = 'IDLE'
@@ -100,9 +108,11 @@ class YieldDecision:
             elif not o.autonomous:
                 self.reason = 'autonomous control not active'
             elif not inside:
-                self.reason = 'ambulance outside yield radius'
+                self.reason = ('ambulance outside yield radius' if o.trigger is None else
+                               'no relevant emergency vehicle asks for a yield')
             else:
-                self.reason = 'ambulance inside yield radius; confirming presence'
+                self.reason = ('ambulance inside yield radius; confirming presence' if o.trigger is None else
+                               'emergency vehicle asks for a yield; confirming')
             if not ready or not inside:
                 self.trigger_since = None
                 return self.action
@@ -116,7 +126,8 @@ class YieldDecision:
             self.context_changed = False
             self.state = 'STOPPING'
             self.action = 'request_stop'
-            self.reason = 'ambulance inside yield radius; requesting controlled stop'
+            self.reason = ('ambulance inside yield radius; requesting controlled stop' if o.trigger is None else
+                           'emergency vehicle requires a yield; requesting controlled stop')
             return self.action
 
         self.context_changed |= o.context_changed
@@ -177,7 +188,8 @@ class YieldDecision:
         if not outside:
             self.passed = False
             self.pass_since = None
-            self.reason = 'ambulance inside yield radius; holding stop'
+            self.reason = ('ambulance inside yield radius; holding stop' if o.clear is None else
+                           'emergency vehicle still requires the yield; holding stop')
             return self.action
         if not math.isfinite(o.sample_time):
             self.passed = False
@@ -194,7 +206,8 @@ class YieldDecision:
         elif self.passed and self.state == 'WAITING_FOR_AMBULANCE' and o.stop_accepted:
             self.state = 'RESUMING'
             self.action = 'release_stop'
-            self.reason = 'ambulance confirmed outside yield radius; releasing own moderate stop'
+            self.reason = ('ambulance confirmed outside yield radius; releasing own moderate stop' if o.clear is None
+                           else 'clearance confirmed (classifier); releasing own moderate stop')
         else:
             self.reason = 'ambulance outside yield radius; confirming clearance'
         return self.action

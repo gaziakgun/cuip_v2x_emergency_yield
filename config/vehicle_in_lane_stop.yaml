@@ -52,6 +52,9 @@
       route_actions_enabled: false
     pull_over:
       enabled: false
+    # Move Over (Phase 3, EV classifier): DISABLED on the vehicle until tested.
+    move_over:
+      enabled: false
     # Watchdog (yield_supervisor.py; README "Yield node watchdog"): the supervisor stops the
     # ego (moderate stop, own source) when the yield node's heartbeat is missing for more than
     # timeout_s while it was protecting (any mode except idle / monitoring / inhibited), raises
