@@ -419,6 +419,8 @@ def test_main_handles_sigint_and_sigterm_and_clears_only_an_own_limit(monkeypatc
     module.main()
     assert signal.SIGINT in handlers and signal.SIGTERM in handlers
     assert calls == ['init', 'release_own', 'destroy']
+    # A second signal (launch + process group) must not interrupt the shutdown path.
+    assert handlers[signal.SIGINT] is signal.SIG_IGN and handlers[signal.SIGTERM] is signal.SIG_IGN
 
 
 def test_release_yield_refuses_an_adopted_or_context_changed_stop(boundary, clock):

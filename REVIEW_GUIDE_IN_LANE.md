@@ -29,7 +29,8 @@ flowchart LR
 3. **Operator release** `~/release_yield`. Refused for adopted or context-changed stops and when
    actions are disabled.
 4. **Explicit SIGINT/SIGTERM handling.** A background-started node may inherit SIGINT as
-   ignored. Exit clears only an own limit and never releases a held stop.
+   ignored. Exit clears only an own limit and never releases a held stop. Further signals
+   are ignored once shutdown starts (launch and a process-group signal can both arrive).
 5. **Re-trigger suppression** (`retrigger.py`) per station after a completed yield or a release.
 6. **`reset_stop`** waits up to 3 s for the coordinator's service instead of a one-shot graph
    query. Added at the freeze: the query missed a running coordinator in the sim, and the stop
@@ -51,7 +52,7 @@ flowchart LR
 | Invariant | Tests |
 |---|---|
 | No clear for a limit the node did not publish; no message at startup | `test_native_node.py::test_velocity_limit_clear_only_for_an_own_published_limit`, `test_srm_hold.py::test_node_starts_without_any_velocity_limit_message` |
-| Exit clears only an own limit and never releases a stop | `test_srm_hold.py::test_main_handles_sigint_and_sigterm_and_clears_only_an_own_limit` |
+| Exit clears only an own limit and never releases a stop; a second signal cannot interrupt the shutdown | `test_srm_hold.py::test_main_handles_sigint_and_sigterm_and_clears_only_an_own_limit` |
 | An SRM timeout alone never releases a yield (grant needed; release checks still apply) | `test_srm_hold.py::test_without_a_grant_an_srm_timeout_keeps_holding`, `::test_grant_never_bypasses_the_release_checks`, `::test_losing_the_grant_while_resuming_reasserts_the_stop` |
 | Unknown or never-seen ambulance: max hold, not the short grace | `test_srm_hold.py::test_unknown_last_state_also_uses_max_hold`, `::test_never_seen_ambulance_uses_max_hold` |
 | Operator release refused for adopted / context-changed stops and with actions disabled | `test_srm_hold.py::test_release_yield_refuses_an_adopted_or_context_changed_stop`, `::test_release_yield_is_refused_when_actions_are_disabled` |

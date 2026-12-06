@@ -1217,6 +1217,11 @@ def main(args=None):
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
 
     def terminate(signum, frame):
+        # Ignore further signals first: ros2 launch sends SIGINT to the child while a
+        # signal to the process group may already have reached it, and a second
+        # KeyboardInterrupt in the shutdown path would skip clearing the own limit.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         raise KeyboardInterrupt
     # Install both explicitly: a process started in the background (or by a
     # supervisor) may inherit SIGINT as ignored, and then Python raises no
