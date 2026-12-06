@@ -5,7 +5,8 @@ std_srvs and diagnostic_msgs.
 - The yield node publishes a heartbeat every control tick (``heartbeat.py``) with its
   mode.
 - Heartbeat missing for more than ``watchdog.timeout_s`` (0.5 s) while the last mode
-  was protective (yield_active / scene / hold / approaching): request a moderate stop
+  was protective (every mode except idle / monitoring / inhibited; heartbeat.py):
+  request a moderate stop
   under the supervisor's own source (``watchdog.source``), raise the operator alarm
   (latched status topic + ERROR log) and report ERROR on /diagnostics. Missing while
   idle / monitoring / inhibited: no stop, WARN on /diagnostics.

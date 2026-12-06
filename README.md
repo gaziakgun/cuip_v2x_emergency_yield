@@ -444,21 +444,29 @@ ego if the yield node dies while it was protecting the ego.
 - **Heartbeat.** The yield node publishes `/v2x/emergency_yield/heartbeat` once per
   tick (10 Hz, std_msgs/String JSON). The payload is `seq`, `mode`, `own_stop`,
   `watchdog_stop_adopted`, `tracks` (top 3: station, class, response, distance,
-  s_rel, tau), `reason` and `pid`. Modes, most protective first:
-  - `yield_active`: in-lane yield or native pull-over;
+  s_rel, tau; in distance mode the station and its distance), `reason` and `pid`.
+  Modes, most protective first:
+  - `hold`: the SRM-timeout hold of a yield (SRMs stopped while the ego yields), or,
+    with no yield running, an own velocity limit (follow, queue stop, clearance hold,
+    junction stop);
+  - `stopping`, `waiting`, `resuming`: the in-lane yield in the policy states
+    STOPPING, WAITING_FOR_AMBULANCE and RESUMING;
+  - `yield_active`: a native pull-over;
   - `scene`: a Move Over approach or pass;
-  - `hold`: an own velocity limit (follow, queue stop, clearance hold, junction stop);
   - `approaching`: a yield class within twice the trigger time or the release radius;
-    in distance mode, an SRM inside the release radius or closing;
+    in distance mode, a trigger confirmation running or an SRM inside the release
+    radius or closing;
   - `monitoring` and `idle`;
   - `inhibited`: actions inhibited (operator reset in progress). With `execute_actions`
     false the node reports the mode of its dry-run decisions.
+
+  `heartbeat.py` and the supervisor are identical on the in-lane branch.
 - **Loss.** A heartbeat older than `watchdog.timeout_s` (0.5 s) counts as missing.
   So does a malformed heartbeat, and a new pid while the last mode was protective
   (a restart faster than the timeout). The supervisor's response depends on the
   last mode:
-  - `yield_active`, `scene`, `hold` or `approaching`: it requests a moderate stop
-    through the same interface as the node (`/control/vehicle_cmd_gate/set_stop`,
+  - any mode except `idle`, `monitoring` and `inhibited`: it requests a moderate
+    stop through the same interface as the node (`/control/vehicle_cmd_gate/set_stop`,
     source `cuip_v2x_emergency_yield_watchdog`). It raises the alarm (ERROR log, and
     `alarm: true` on `/v2x/emergency_yield/supervisor/status`, latched) and reports
     ERROR on `/diagnostics`.
@@ -503,6 +511,11 @@ ego if the yield node dies while it was protecting the ego.
   autonomous mode unavailable and the MRM handler starts its comfortable or
   emergency stop. Decide first whether the watchdog's moderate stop or the MRM
   should own the stop: both together give two stop sources to recover from.
+- **Limitation: moderate stop only.** The watchdog uses the same moderate stop as
+  the node. If the node dies close to a hazard, the ego may not stop before it (a
+  kill at 11 m/s took 9.0 s and 55.9 m to standstill on the Move Over approach,
+  8.3 s and 51.2 m in-lane). Future item: escalate to a harder stop based on the
+  distance to the last known hazard.
 
 ### Recovery after a watchdog stop (operator)
 
@@ -532,7 +545,7 @@ before deciding that they are not running. A one-shot graph query right after it
 own start missed a running coordinator in the sim. It then released the stop without
 inhibiting the node, which stopped again at once.
 
-### Watchdog sim results (2026-12-05, `~/ev_classifier_work/ev/kill_*.json`)
+### Watchdog sim results, EV classifier build (2026-12-05, `~/ev_classifier_work/ev/kill_*.json`)
 
 | kill -9 while | alarm / stop in gate | ego | respawn / adoption | recovery |
 |---|---|---|---|---|
@@ -541,6 +554,25 @@ inhibiting the node, which stopped again at once.
 | behind approach, tau 22 s | 0.45 s / 0.51 s | standstill 2.8 s, 5.5 m | 12.8 s / 14.0 s | after the pass: same sequence, drove on |
 
 Maximum tick 16 ms, maximum heartbeat interval 113 ms (timeout 0.5 s).
+
+### Watchdog sim results, in-lane mode
+
+2026-12-06, in-lane branch build (`fix/in-lane-velocity-and-srm-hold`), `vehicle_in_lane_stop.yaml`, planning simulator (harness
+`~/ev_classifier_work/ev/kill_run.sh`, results `ev/kill_il_kill_*.json`). Ambulance
+from 160 m behind at 15 m/s (waiting: 12 m/s, so the ego waits with it still behind).
+
+| kill -9 while | alarm / stop in gate | ego | respawn / adoption | recovery |
+|---|---|---|---|---|
+| idle, 11.2 m/s | none (WARN only) | kept 11 m/s, no MRM | 12.7 s / - | - |
+| approaching (SRM 150 m behind, closing), 11.1 m/s | 0.46 s / 0.46 s | standstill 8.3 s, 51.2 m | 13.6 s / 13.9 s (watchdog stop adopted) | after the pass: STOP mode, reset_stop, restart, re-engage; drove on |
+| stopping (own stop requested, ambulance 97 m behind), 11.1 m/s | 0.56 s / 0.56 s | standstill 8.8 s, 52.2 m | 12.8 s / 13.9 s (own stop adopted) | same |
+| waiting (stopped, ambulance 24 m behind) | 0.54 s / 0.54 s | stayed stopped | 12.8 s / 14.0 s (own stop adopted) | same |
+
+While stopping or waiting, the killed node's own stop source stays in the command
+gate, so the ego stops (or stays stopped) even without the watchdog; the watchdog
+adds the alarm and its own source. While approaching, only the watchdog stops the
+ego. The MRM state stayed NORMAL in every run; the only ERROR on `/diagnostics` was
+the watchdog's own.
 
 ## Build and run
 

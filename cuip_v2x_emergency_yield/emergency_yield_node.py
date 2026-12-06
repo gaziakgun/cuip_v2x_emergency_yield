@@ -1197,9 +1197,10 @@ class EmergencyYieldNode(EvNodeMixin, Node):
             if observation.valid:
                 tracks.append(dict(station=self.p['station_id'], distance_m=round(observation.distance, 1)
                                    if math.isfinite(observation.distance) else None))
+        native = bool(self.native and self.native.policy.owns_maneuver)
         mode = hb.node_mode(
-            inhibited=self.actions_inhibited,
-            yield_active=bool(self.policy.active or (self.native and self.native.policy.owns_maneuver)),
+            inhibited=self.actions_inhibited, yield_active=bool(self.policy.active or native),
+            yield_state=None if native else self.policy.state, srm_hold=self.srm_hold.status.active,
             move_over_state=mo_state, own_limit=bool(limit or self.own_velocity_limit),
             approaching=approaching, known=known)
         return mode, tracks

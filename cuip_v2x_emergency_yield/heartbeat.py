@@ -6,13 +6,16 @@ The yield node publishes one heartbeat per control tick (10 Hz) on
 its own source ``watchdog.source``, when the heartbeat goes missing while the last
 mode was protective (anything but idle / monitoring / inhibited).
 
-Modes, most protective first (the node reports the highest that applies):
+Modes, most protective first (the node reports the highest that applies). The
+supervisor treats every mode except idle / monitoring / inhibited as protective:
 
-- ``yield_active``: the in-lane yield (own moderate stop) or a native pull-over is in
-  progress;
+- ``hold``: the SRM-timeout hold of a yield is running (srm_hold.py: SRMs stopped
+  while the ego yields), or no yield runs but an own velocity limit is active
+  (follow, hold behind a stopped vehicle, Move Over clearance hold, junction stop);
+- ``stopping`` / ``waiting`` / ``resuming``: the in-lane yield (own moderate stop)
+  in the policy states STOPPING / WAITING_FOR_AMBULANCE / RESUMING;
+- ``yield_active``: any other yield in progress (a native pull-over);
 - ``scene``: Move Over is approaching / passing / resuming around an on-scene vehicle;
-- ``hold``: an own velocity limit is active (follow, hold behind a stopped vehicle,
-  Move Over clearance hold, junction stop);
 - ``approaching``: an emergency vehicle needs a yield soon: a yield class not yet
   triggered (classifier), or a fresh SRM inside the release radius or closing
   (distance policy);
@@ -27,10 +30,14 @@ launched with ``execute_actions`` false, then never requests a stop.
 """
 import json
 
-YIELD_ACTIVE, SCENE, HOLD, APPROACHING, MONITORING, IDLE, INHIBITED = (
-    'yield_active', 'scene', 'hold', 'approaching', 'monitoring', 'idle', 'inhibited')
-MODES = (YIELD_ACTIVE, SCENE, HOLD, APPROACHING, MONITORING, IDLE, INHIBITED)
-PROTECTIVE = (YIELD_ACTIVE, SCENE, HOLD, APPROACHING)
+HOLD, STOPPING, WAITING, RESUMING, YIELD_ACTIVE, SCENE, APPROACHING, MONITORING, IDLE, INHIBITED = (
+    'hold', 'stopping', 'waiting', 'resuming', 'yield_active', 'scene', 'approaching', 'monitoring', 'idle',
+    'inhibited')
+MODES = (HOLD, STOPPING, WAITING, RESUMING, YIELD_ACTIVE, SCENE, APPROACHING, MONITORING, IDLE, INHIBITED)
+NON_PROTECTIVE = (MONITORING, IDLE, INHIBITED)
+PROTECTIVE = tuple(m for m in MODES if m not in NON_PROTECTIVE)
+# In-lane yield policy state (yield_decision.py) -> heartbeat mode.
+YIELD_PHASES = {'STOPPING': STOPPING, 'WAITING_FOR_AMBULANCE': WAITING, 'RESUMING': RESUMING}
 
 WATCHDOG_SOURCE = 'cuip_v2x_emergency_yield_watchdog'
 HEARTBEAT_TOPIC = '/v2x/emergency_yield/heartbeat'
@@ -47,14 +54,18 @@ YIELD_CLASSES = ('BEHIND_APPROACHING', 'ONCOMING', 'WRONG_WAY', 'CROSSING', 'UNK
 SCENE_STATES = ('APPROACH', 'PASSING', 'STOP_ALONGSIDE', 'RESUME')
 
 
-def node_mode(*, inhibited, yield_active, move_over_state=None, own_limit=False, approaching=False,
-              known=False):
-    """The heartbeat mode from the node's state (keyword-only, all booleans except
-    ``move_over_state``)."""
+def node_mode(*, inhibited, yield_active, yield_state=None, srm_hold=False, move_over_state=None,
+              own_limit=False, approaching=False, known=False):
+    """The heartbeat mode from the node's state (keyword-only). ``yield_state``: the
+    in-lane policy state when the in-lane yield runs (None for a native pull-over);
+    ``srm_hold``: the SRM-timeout hold is active; ``move_over_state``: Move Over state
+    or None; the rest are booleans."""
     if inhibited:
         return INHIBITED
     if yield_active:
-        return YIELD_ACTIVE
+        if srm_hold:
+            return HOLD
+        return YIELD_PHASES.get(yield_state, YIELD_ACTIVE)
     if move_over_state in SCENE_STATES:
         return SCENE
     if own_limit or move_over_state == 'HOLD_CLEARANCE':

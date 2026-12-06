@@ -16,6 +16,7 @@ from test_native_node import boundary  # noqa: F401  (mocked ROS boundary fixtur
 
 PACKAGE = Path(__file__).resolve().parents[1]
 T = .5
+PROFILES = sorted(p.name for p in (PACKAGE/'config').glob('*.yaml'))
 
 
 def beat(mode, pid=100, seq=1, own_stop=False):
@@ -57,7 +58,15 @@ def test_node_mode_priority():
         assert m(move_over_state=state, own_limit=True) == hb.SCENE
     assert m(yield_active=True, move_over_state='APPROACH') == hb.YIELD_ACTIVE
     assert m(inhibited=True, yield_active=True) == hb.INHIBITED
-    assert set(hb.PROTECTIVE) == {hb.YIELD_ACTIVE, hb.SCENE, hb.HOLD, hb.APPROACHING}
+    # In-lane yield phases; the SRM-timeout hold; a native pull-over (no in-lane state).
+    for state, mode in (('STOPPING', hb.STOPPING), ('WAITING_FOR_AMBULANCE', hb.WAITING),
+                        ('RESUMING', hb.RESUMING), (None, hb.YIELD_ACTIVE)):
+        assert m(yield_active=True, yield_state=state, known=True) == mode
+    assert m(yield_active=True, yield_state='WAITING_FOR_AMBULANCE', srm_hold=True) == hb.HOLD
+    assert m(srm_hold=True, known=True) == hb.MONITORING          # the hold only exists during a yield
+    assert set(hb.NON_PROTECTIVE) == {hb.IDLE, hb.MONITORING, hb.INHIBITED}
+    assert set(hb.PROTECTIVE) == {hb.STOPPING, hb.WAITING, hb.RESUMING, hb.HOLD, hb.YIELD_ACTIVE, hb.SCENE,
+                                  hb.APPROACHING}
 
 
 def test_legacy_approaching():
@@ -236,14 +245,34 @@ def test_node_publishes_one_heartbeat_per_tick_idle_without_srm(boundary):
     assert out[-1]['pid'] is not None
 
 
-def test_node_heartbeat_approaching_then_yield_active_legacy(boundary):
+def test_node_heartbeat_approaching_then_stopping_legacy(boundary):
     from test_native_node import feed
     node = make_node(boundary, execute_actions=True)
     feed(node, boundary, 10., ego_x=0., ambulance_x=60.)
-    assert beats(boundary)[-1]['mode'] in (hb.APPROACHING, hb.YIELD_ACTIVE)
+    assert beats(boundary)[-1]['mode'] in (hb.APPROACHING, hb.STOPPING)
     for k in range(10):
         feed(node, boundary, 10.1+.1*k, ego_x=0., ambulance_x=60.)
-    assert node.policy.active and beats(boundary)[-1]['mode'] == hb.YIELD_ACTIVE
+    assert node.policy.active and node.policy.state == 'STOPPING' and beats(boundary)[-1]['mode'] == hb.STOPPING
+
+
+def test_node_heartbeat_reports_the_in_lane_yield_phases_and_the_srm_hold(boundary):
+    """Every in-lane yield phase is a protective heartbeat mode (the supervisor stops the
+    ego if the node dies in it); the SRM-timeout hold reports hold."""
+    from test_native_node import feed
+    node = make_node(boundary, execute_actions=True)
+    feed(node, boundary, 10.)
+    obs = node.observe(10.)
+    node.policy.active = True
+    for state, mode in (('STOPPING', hb.STOPPING), ('WAITING_FOR_AMBULANCE', hb.WAITING),
+                        ('RESUMING', hb.RESUMING)):
+        node.policy.state = state
+        assert node.heartbeat_mode(obs)[0] == mode and mode in hb.PROTECTIVE
+    node.policy.state = 'WAITING_FOR_AMBULANCE'
+    import dataclasses
+    node.srm_hold.status = dataclasses.replace(node.srm_hold.status, active=True)
+    assert node.heartbeat_mode(obs)[0] == hb.HOLD
+    node.actions_inhibited = True
+    assert node.heartbeat_mode(obs)[0] == hb.INHIBITED
 
 
 def test_node_adopts_a_watchdog_stop_and_requests_its_own(boundary):
@@ -259,7 +288,7 @@ def test_node_adopts_a_watchdog_stop_and_requests_its_own(boundary):
     assert client.requests and client.requests[-1].stop is True
     assert client.requests[-1].request_source == hb.YIELD_SOURCE
     last = beats(boundary)[-1]
-    assert last['mode'] == hb.YIELD_ACTIVE and last['watchdog_stop_adopted'] and not last['own_stop']
+    assert last['mode'] == hb.STOPPING and last['watchdog_stop_adopted'] and not last['own_stop']
 
 
 def test_adopted_watchdog_stop_needs_the_operator_reset(boundary):
@@ -302,12 +331,11 @@ def launch_actions(params_file):
     return module.nodes(ctx)
 
 
-@pytest.mark.parametrize('profile', ['vehicle_in_lane_stop.yaml', 'vehicle_ev_classifier.yaml',
-                                     'sim_ev_classifier.yaml'])
+@pytest.mark.parametrize('profile', PROFILES)
 def test_launch_starts_the_supervisor_first_and_respawns_the_yield_node(profile):
     from launch.actions import RegisterEventHandler
     actions = launch_actions(PACKAGE/'config'/profile)
-    nodes = [a for a in actions if type(a).__name__ == 'Node']
+    nodes = [a for a in actions if type(a).__name__ == 'Node' and a.node_executable != 'map_observer']
     assert [n.node_executable for n in nodes] == ['yield_supervisor']        # the yield node is not started directly
     handler = next(a for a in actions if isinstance(a, RegisterEventHandler)).event_handler
     assert handler.handle_once
@@ -330,8 +358,11 @@ def test_launch_without_watchdog_starts_only_the_yield_node(tmp_path):
     assert nodes[0]._ExecuteLocal__respawn is False
 
 
-@pytest.mark.parametrize('profile', ['vehicle_in_lane_stop.yaml', 'vehicle_native_pull_over.yaml',
-                                     'vehicle_ev_classifier.yaml', 'sim_ev_classifier.yaml', 'emergency_yield.yaml'])
+def test_profiles_are_found():
+    assert {'emergency_yield.yaml', 'vehicle_in_lane_stop.yaml', 'vehicle_native_pull_over.yaml'} <= set(PROFILES)
+
+
+@pytest.mark.parametrize('profile', PROFILES)
 def test_watchdog_is_on_in_every_profile(profile):
     w = yaml.safe_load((PACKAGE/'config'/profile).read_text())['/**']['ros__parameters']['watchdog']
     assert w['enabled'] is True and w['timeout_s'] == .5 and w['source'] == hb.WATCHDOG_SOURCE
