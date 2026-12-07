@@ -275,7 +275,7 @@ def truncate_by_arc(points, max_arc):
     return kept
 
 
-def trim_goal_connection_tail(points, goal_pose, reach):
+def trim_goal_connection_tail(points, goal_pose, reach, abort_goal_arc=None):
     """Approach-phase lane path: drop a reversed goal-connection tail at the end.
 
     Behavior Path Planner's lane-following path to a refuge goal off the lane
@@ -286,7 +286,13 @@ def trim_goal_connection_tail(points, goal_pose, reach):
     and every later point lie within ``reach`` of the goal; otherwise unchanged
     (a reversal anywhere else is still rejected by safe_path). The approach
     ends before approach_minimum_goal_arc_m, so the tail is never driven
-    under the approach; the Goal Planner refuge path is validated in full."""
+    under the approach; the Goal Planner refuge path is validated in full.
+
+    ``abort_goal_arc`` (safety review 2026-12-03): the approach aborts once the ego
+    is closer than this to the goal along the path (approach_minimum_goal_arc_m).
+    The tail is trimmed only if it starts beyond that abort point, i.e. at least
+    (goal arc - abort_goal_arc) along the path; otherwise the path is validated in
+    full (a reversal the ego could still reach under the approach is never hidden)."""
     try:
         gx, gy, _, _ = pose_tuple(goal_pose)
         poses = [pose_tuple(p['pose']) for p in points]
@@ -298,20 +304,39 @@ def trim_goal_connection_tail(points, goal_pose, reach):
         if not backward and abs(math.remainder(b[3]-a[3], 2*math.pi)) <= math.pi/2:
             continue
         if all(math.hypot(x-gx, y-gy) <= reach for x, y, _, _ in poses[i:]):
+            if abort_goal_arc is not None:
+                start = sum(math.hypot(q[0]-p[0], q[1]-p[1]) for p, q in zip(poses[:i], poses[1:i]))
+                goal_arc = arc_to_goal(points, goal_pose, reach)
+                if not (math.isfinite(goal_arc) and start >= goal_arc-abort_goal_arc):
+                    break
             return list(points[:i]), len(points)-i
         break
     return list(points), 0
 
 
-def truncate_at_stop(points, stopped_speed):
+def truncate_at_stop(points, stopped_speed, min_stop_arc=0.):
     """Approach-phase trajectory: the prefix up to and including the first stopped
     point after the start (the ego stops there; later points are not driven by
     this trajectory). Returns (prefix, trimmed_count); unchanged if no point
     after the first is stopped. Goal Planner inserts such a stop while it
-    decides the refuge path (DECIDING, 1 s on edney_fhwa 2026-12-03)."""
+    decides the refuge path (DECIDING, 1 s on edney_fhwa 2026-12-03).
+
+    ``min_stop_arc`` (safety review 2026-12-03): the cut applies only if that stop is
+    at least this far ahead along the trajectory (the ego's travel in one control
+    cycle plus the planning/communication latency). A nearer stop could be lifted
+    by Autoware before the next check while the ego is already past it, so the
+    trajectory is then validated in full."""
+    arc = 0.
     for i in range(1, len(points)):
+        try:
+            a, b = pose_tuple(points[i-1]['pose']), pose_tuple(points[i]['pose'])
+            arc += math.hypot(b[0]-a[0], b[1]-a[1])
+        except (ValueError, KeyError, TypeError):
+            return list(points), 0
         velocity = points[i].get('longitudinal_velocity_mps')
         if isinstance(velocity, (int, float)) and math.isfinite(velocity) and abs(velocity) < stopped_speed:
+            if arc < min_stop_arc:
+                return list(points), 0
             return list(points[:i+1]), len(points)-i-1
     return list(points), 0
 

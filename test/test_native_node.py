@@ -992,7 +992,9 @@ def test_clear_failure_refused_in_dry_run(boundary):
 def test_live_footprint_uses_the_sweep_margin_only_while_driving_the_maneuver(boundary,state,contained):
     # Ego 0.25 m from the corridor edge (lane 1: |y| <= 1.5, width 2.02): inside the
     # 0.2 m maneuver sweep margin, outside the 0.3 m parked margin (2026-12-03).
+    # Planning-simulator localization budget 0 (see the next test for the vehicle default).
     boundary.overrides['native_pull_over.enabled']=True
+    boundary.overrides['pull_over.localization_uncertainty_m']=0.
     node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
     import copy
     ego=copy.deepcopy(node.ego);ego.pose.pose.position.x=60.;ego.pose.pose.position.y=.24
@@ -1004,6 +1006,27 @@ def test_live_footprint_uses_the_sweep_margin_only_while_driving_the_maneuver(bo
                 if v.get('reason')=='Current ego full-footprint corridor containment')
     assert (record['status']=='OK')==contained
     assert record['evidence']['margin_m']==(.2 if contained else .3)
+
+
+@pytest.mark.parametrize('state',['ENGAGING','WAITING_FOR_AMBULANCE'])
+def test_live_footprint_margin_adds_the_localization_budget(boundary,state):
+    """Safety review 2026-12-03: margin = sweep (or parked) margin + localization
+    uncertainty. The 0.24 m pose inside the bare 0.2 m sweep margin is rejected
+    with the default 0.1 m budget."""
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    assert node.p['pull_over.localization_uncertainty_m']==.1
+    import copy
+    ego=copy.deepcopy(node.ego);ego.pose.pose.position.x=60.;ego.pose.pose.position.y=.24
+    node.on_ego(ego)
+    node.native.policy.state=state
+    node.native.make_input(1.,base)
+    check=node.native.runtime_safety['safety_checks']['full_footprint']
+    record=next(v for v in [check]+check.get('validations',[])
+                if v.get('reason')=='Current ego full-footprint corridor containment')
+    assert record['status']=='REJECT'
+    assert record['evidence']['margin_m']==pytest.approx(.3 if state=='ENGAGING' else .4)
+    assert record['evidence']['localization_uncertainty_m']==.1
 
 
 # ---- in-lane fallback after a pull-over request: restore the mission in place (2026-12-03) ----
@@ -1055,3 +1078,18 @@ def test_fallback_restoration_intents_reach_the_router_only_when_authorized(
     key,kind,data,ok=calls[0]
     assert key=='1:set_return' and kind=='set_return' and ok is submitted
     assert data==f.mission.remaining(1)
+
+
+@pytest.mark.parametrize('horizon,starts',[(100.,True),(80.,False)])
+def test_return_horizon_invariant_is_enforced_at_startup(boundary,monkeypatch,horizon,starts):
+    """Safety review 2026-12-03: return_check_horizon_m >= return shift (Goal Planner
+    approximate_pull_over_distance, 20 m) + stopping distance at return_speed_mps."""
+    from test_shoulder_search import limits
+    import cuip_v2x_emergency_yield.emergency_yield_node as module
+    monkeypatch.setattr(module,'load_limits',lambda *a:limits())
+    boundary.overrides.update({'native_pull_over.enabled':True,'native_pull_over.return_check_horizon_m':horizon})
+    if starts:
+        assert EmergencyYieldNode().native is not None
+    else:
+        with pytest.raises(ValueError,match='return_check_horizon_m'):
+            EmergencyYieldNode()

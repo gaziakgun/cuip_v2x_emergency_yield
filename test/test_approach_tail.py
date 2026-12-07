@@ -1,4 +1,5 @@
 """Approach lane path with a reversed goal-connection tail (edney_fhwa, 2026-12-03)."""
+import pytest
 import math
 
 from cuip_v2x_emergency_yield.native_safety import arc_to_goal, trim_goal_connection_tail
@@ -108,3 +109,47 @@ def test_sample_more_than_a_centimetre_behind_is_still_rejected():
 def test_ego_before_the_path_or_behind_its_end_is_still_rejected():
     traj = [pt(-i*1., 0., math.pi, 3.) for i in range(10)]
     assert path_from_ego(traj, pt(-9.5, 0., math.pi)['pose']) == []       # past the last sample
+
+
+# --- Safety review 2026-12-03: abort-point condition for the tail trim ----------
+def _loop_path():
+    """Straight to x=-23, then a reversed tail (heading 0, stepping -x) past a goal
+    at (-29, 3): the trimmed span starts at arc 25, the goal arc is 29."""
+    prefix = [pt(-2.*i, 0., math.pi) for i in range(12)]            # x 0 .. -22
+    tail = [pt(-25.-2.*i, 0., 0.) for i in range(5)]                # x -25 .. -33, reversed
+    return prefix+tail, goal(-29., 3.)
+
+
+def test_tail_beyond_the_abort_point_is_trimmed():
+    path, g = _loop_path()
+    assert trim_goal_connection_tail(path, g, 6., abort_goal_arc=10.) == (path[:12], 5)
+
+
+def test_tail_before_the_abort_point_is_validated_in_full():
+    # Abort point 2 m before the goal (arc 27): the reversal at arc 25 is reachable.
+    path, g = _loop_path()
+    assert trim_goal_connection_tail(path, g, 6., abort_goal_arc=2.) == (path, 0)
+
+
+def test_recorded_tail_is_still_trimmed_with_the_default_abort_point():
+    prefix, trimmed = trim_goal_connection_tail(RECORDED, GOAL, 6., abort_goal_arc=10.)
+    assert trimmed == 3 and prefix == RECORDED[:4]
+
+
+# --- Safety review 2026-12-03: stop cut only one cycle + latency ahead ----------
+def test_stop_closer_than_cycle_plus_latency_is_not_cut():
+    traj = [pt(-117.7-i, 40., math.pi, v) for i, v in enumerate([11., 9., 6., 0., 0., 0.])]
+    # Stop 3 m ahead; at 11 m/s one 0.1 s cycle + 0.5 s latency is 6.6 m of travel.
+    assert truncate_at_stop(traj, .1, min_stop_arc=6.6) == (traj, 0)
+    assert truncate_at_stop(traj, .1, min_stop_arc=3.) == (traj[:4], 2)
+
+
+# --- Safety review 2026-12-03: return horizon invariant -------------------------
+from cuip_v2x_emergency_yield.native_pull_over import NativeConfig
+
+
+def test_return_horizon_invariant_value():
+    c = NativeConfig()
+    # 20 m shift + 11.1 m/s x 1 s + 11.1^2 / (2 x 1.0) = 92.7 m <= the 100 m default.
+    assert c.return_horizon_required(20.) == pytest.approx(20.+11.1+11.1**2/2)
+    assert c.return_check_horizon_m >= c.return_horizon_required(20.)

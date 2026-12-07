@@ -114,6 +114,13 @@ class NativeBridge:
         p=node.p
         self.policy=NativePullOver(NativeConfig(**{k:p['native_pull_over.'+k] for k in NativeConfig.__dataclass_fields__}),
                                    auto_resume=p['native_pull_over.auto_resume_after_pass'])
+        limits=node.shoulder_limits
+        if limits:
+            required=self.policy.c.return_horizon_required(limits['maneuver_length'])
+            if self.policy.c.return_check_horizon_m<required:
+                raise ValueError(f'native_pull_over.return_check_horizon_m ({self.policy.c.return_check_horizon_m:g} m) '
+                                 f'must cover the return shift ({limits["maneuver_length"]:g} m) plus the stopping '
+                                 f'distance at return_speed_mps: at least {required:.1f} m')
         self.safety_policy_id=digest(dict(search=node.search_config.__dict__,native=self.policy.c.__dict__,
                                          maximum_path_gap_m=p['native_pull_over.maximum_path_gap_m'],
                                          guard_revision='request_scope_evidence_binding_v4'))
@@ -376,7 +383,7 @@ class NativeBridge:
             return False
         ids={p['id'] for s in route['segments'] for p in s['primitives']}
         polygons=[n.shoulder_search.geometry.lanes[i]['polygon'] for i in ids if i in n.shoulder_search.geometry.lanes]+[shoulder['polygon']]
-        margin=max(.30,n.search_config.boundary_margin_m)
+        margin=max(.30,n.search_config.boundary_margin_m)+max(0.,float(n.p.get('pull_over.localization_uncertainty_m',0.)))
         contained=unary_union([Polygon(p) for p in polygons]).covers(footprint(pose,n.shoulder_limits,margin))
         record(safety,'full_footprint','OK' if contained else 'REJECT',
                'Current ego footprint containment in the observed road/shoulder corridor',
@@ -664,7 +671,11 @@ class NativeBridge:
         # Moving maneuver sweep (refuge entry/exit) against the road+refuge corridor:
         # Goal Planner's turn-in brought the front corner 0.25 m from the refuge's
         # outer edge (2026-11-17). Never larger than the parked/footprint margin.
-        sweep_margin=min(margin,max(0.,p['pull_over.maneuver_sweep_margin_m']))
+        # Localization budget (safety review 2026-12-03): every live-footprint and
+        # swept-path margin adds pull_over.localization_uncertainty_m (0 in the
+        # planning simulator, whose localization is exact).
+        localization=max(0.,float(p.get('pull_over.localization_uncertainty_m',0.)))
+        sweep_margin=min(margin,max(0.,p['pull_over.maneuver_sweep_margin_m']))+localization
         o.inside_shoulder=covered(pose,shoulder['polygon'],limits,margin,road_margin)
         try:
             gx,gy,_,_=pose_tuple(data['goal_pose'])
@@ -787,11 +798,11 @@ class NativeBridge:
         # end the ego passed 0.25 m from an unmapped wedge and the 0.3 m check
         # ended the departure with no grace (edney_fhwa, 2026-12-03).
         moving=f.state in MANEUVER_STATES
-        corridor_margin=sweep_margin if moving else margin
+        corridor_margin=sweep_margin if moving else margin+localization
         contained=unary_union([Polygon(poly) for poly in polygons]).covers(footprint(pose,limits,corridor_margin))
         record(safety,'full_footprint','OK' if contained else 'REJECT','Current ego full-footprint corridor containment',
                dict(pose=pose,margin_m=corridor_margin,required_margin_m=.30,parked_margin_m=margin,
-                    maneuver_sweep_margin_applied=moving,vehicle_limits=limits),
+                    maneuver_sweep_margin_applied=moving,localization_uncertainty_m=localization,vehicle_limits=limits),
                source='native_bridge.NativeBridge._make_input',scope='runtime')
         o.context_valid &= contained
         occupancy=n.obstacle_regions(ros_now)
@@ -810,7 +821,8 @@ class NativeBridge:
                 body=truncate_by_arc(body,f.c.return_check_horizon_m)
             trimmed=0
             if kind=='pull_over' and candidate['lanelet_id'] not in lane_ids:
-                body,trimmed=trim_goal_connection_tail(body,data.get('goal_pose',{}),f.c.approach_goal_reach_m)
+                body,trimmed=trim_goal_connection_tail(body,data.get('goal_pose',{}),f.c.approach_goal_reach_m,
+                                                       abort_goal_arc=f.c.approach_minimum_goal_arc_m)
             labelled=all(pt['lane_ids'] for pt in points)
             unexpected=sorted(lane_ids-(road_ids|{candidate['lanelet_id']}))
             prerequisites=bool(near and labelled and not unexpected)
@@ -855,7 +867,9 @@ class NativeBridge:
             if kind=='pull_over' and approach_path:
                 # Approach only (verified lane path, refuge path not yet output):
                 # the ego stops at the trajectory's first stopped point.
-                points,beyond_stop=truncate_at_stop(points,f.c.stopped_speed_mps)
+                period=1./float(p['control_update_rate_hz'])
+                points,beyond_stop=truncate_at_stop(points,f.c.stopped_speed_mps,
+                    min_stop_arc=abs(base.ego_speed if math.isfinite(base.ego_speed) else 0.)*(period+f.c.stop_cut_latency_s))
             o.trajectory_verified=bool(near and self._checked_path(points,polygons,limits,sweep_margin,occupancy,p['native_pull_over.maximum_path_gap_m'],safety,'owned_candidate_trajectory'))
             pc.update(trajectory_near_ego=near,trajectory_swept_ok=o.trajectory_verified if near else None,
                       approach_trajectory_points_beyond_stop=beyond_stop)

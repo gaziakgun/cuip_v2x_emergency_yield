@@ -78,6 +78,14 @@ class NativeConfig:
     # The full ~300 m behavior path reached a 0.1 rad lanelet kink on edney_fhwa
     # (2026-12-03) whose 0.2 m validation margin blocked every departure.
     return_check_horizon_m: float = 100.
+    # Horizon invariant (safety review 2026-12-03): return_check_horizon_m must
+    # cover the shift back into the lane (Goal Planner approximate_pull_over_distance)
+    # plus the stopping distance at this return speed (response time and
+    # stop_deceleration_mps2 below); checked at startup when the planner limits load.
+    return_speed_mps: float = 11.1
+    # Approach trajectory cut at its first stop (truncate_at_stop): applied only if
+    # that stop is at least ego speed x (control period + this latency) ahead.
+    stop_cut_latency_s: float = .5
     # Arrival in the refuge (2026-11-16): Goal Planner's lateral shift ends just
     # before its goal, so a pre-arrival stop is often impossible and Autoware
     # reaches ARRIVED (and STOP mode) with the full footprint in the refuge. An
@@ -118,6 +126,11 @@ class NativeConfig:
             raise ValueError('fallback_restore_clear_attempts must be a whole number')
         if self.critical_distance_m >= self.yield_radius_m:
             raise ValueError('critical distance must be below detection radius')
+
+    def return_horizon_required(self, shift_length_m):
+        """Shift back into the lane plus the stopping distance at return_speed_mps."""
+        v = self.return_speed_mps
+        return shift_length_m+v*self.stop_response_time_s+v*v/(2*self.stop_deceleration_mps2)
 
 
 @dataclass

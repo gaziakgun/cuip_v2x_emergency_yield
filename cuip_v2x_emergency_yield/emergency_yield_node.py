@@ -97,6 +97,9 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                          'pull_over.ambulance_object_match_m': 10.,
                          # Swept-body margin while entering/leaving the refuge (moving).
                          'pull_over.maneuver_sweep_margin_m': .2,
+                         # Localization error budget added to every live-footprint and
+                         # swept-path margin (safety review 2026-12-03); 0 in the planning sim.
+                         'pull_over.localization_uncertainty_m': .1,
                          'pull_over.map_timeout_s': 3.})
         # Planning factors / RViz walls for this node's stops and slow-downs
         # (planning_factors.py). base_link to front: wheel_base 3.089 + front_overhang 0.96.
