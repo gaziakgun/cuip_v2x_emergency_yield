@@ -985,3 +985,73 @@ def test_clear_failure_refused_in_dry_run(boundary):
     node=EmergencyYieldNode()
     result=node.clear_failure(Trigger.Request(),Trigger.Response())
     assert not result.success and 'dry-run' in result.message
+
+
+@pytest.mark.parametrize('state,contained',[('ENGAGING',True),('RETURNING',True),('PULLING_OVER',True),
+                                            ('WAITING_FOR_AMBULANCE',False),('REQUESTING_PULL_OVER',False)])
+def test_live_footprint_uses_the_sweep_margin_only_while_driving_the_maneuver(boundary,state,contained):
+    # Ego 0.25 m from the corridor edge (lane 1: |y| <= 1.5, width 2.02): inside the
+    # 0.2 m maneuver sweep margin, outside the 0.3 m parked margin (2026-12-03).
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    import copy
+    ego=copy.deepcopy(node.ego);ego.pose.pose.position.x=60.;ego.pose.pose.position.y=.24
+    node.on_ego(ego)
+    node.native.policy.state=state
+    node.native.make_input(1.,base)
+    check=node.native.runtime_safety['safety_checks']['full_footprint']
+    record=next(v for v in [check]+check.get('validations',[])
+                if v.get('reason')=='Current ego full-footprint corridor containment')
+    assert (record['status']=='OK')==contained
+    assert record['evidence']['margin_m']==(.2 if contained else .3)
+
+
+# ---- in-lane fallback after a pull-over request: restore the mission in place (2026-12-03) ----
+
+def test_fallback_restored_route_is_verified_as_the_original_mission(boundary):
+    import copy
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    f=node.native.policy
+    f.state='FALLBACK_STOP';f.inlane_resume=True;f.return_anchor=1;f.fallback_restore='set'
+    restored=copy.deepcopy(original);restored.uuid.uuid[0]=4
+    node.on_route(restored)
+    o=node.native.make_input(1.,base)
+    assert o.route_verified and not o.unexpected_route
+    moved=copy.deepcopy(restored);moved.goal_pose.position.x=140.       # not the original goal
+    node.on_route(moved)
+    assert not node.native.make_input(1.,base).route_verified
+
+
+@pytest.mark.parametrize('state,restore,changed', [
+    ('FALLBACK_STOP','clear',False), ('FALLBACK_STOP','set',False), ('FALLBACK_STOP','done',False),
+    ('ENGAGING','done',False), ('FALLBACK_STOP',None,True)])
+def test_mode_change_during_fallback_restoration_is_expected(boundary,state,restore,changed):
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    f=node.native.policy;f.state=state;f.fallback_restore=restore
+    node.context_changed=False
+    node.on_mode(OperationModeState(mode=OperationModeState.STOP))
+    assert node.context_changed is changed
+
+
+@pytest.mark.parametrize('authorized,hold,submitted', [(True,True,True),(True,False,False),(False,True,False)])
+def test_fallback_restoration_intents_reach_the_router_only_when_authorized(
+        boundary,monkeypatch,authorized,hold,submitted):
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    f=node.native.policy;f.state='FALLBACK_STOP';f.inlane_resume=True;f.return_anchor=1;f.fallback_restore='set'
+    calls=[]
+    monkeypatch.setattr(node.native.router,'submit',lambda key,kind,data,now,authorized,stop_pending:
+                        calls.append((key,kind,data,authorized)))
+    monkeypatch.setattr(f,'step',lambda now,o:Intent('set_return','1:set_return'))
+    real=node.native._make_input
+    def make(ros_now,b):
+        o=real(ros_now,b);o.stop_observed=o.stop_accepted=hold;o.context_valid=True
+        return o
+    monkeypatch.setattr(node.native,'_make_input',make)
+    node.native.tick(1.,base,authorized)
+    assert len(calls)==1
+    key,kind,data,ok=calls[0]
+    assert key=='1:set_return' and kind=='set_return' and ok is submitted
+    assert data==f.mission.remaining(1)

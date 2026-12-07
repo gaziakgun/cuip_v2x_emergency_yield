@@ -106,7 +106,9 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                          # Moderate-stop deceleration measured in the sim sweep 2026-12-03
                          # (62 m from 11.1 m/s, 14 m from 5 m/s): about 1.0 m/s^2.
                          'planning_factors.braking_decel_mps2': 1.})
-        defaults.update({'pull_over.'+k: v for k,v in SearchConfig().__dict__.items()})
+        # Tuples become ROS string-array parameters (shoulder_rules type lists).
+        defaults.update({'pull_over.'+k: (list(v) if isinstance(v, tuple) else v)
+                         for k,v in SearchConfig().__dict__.items()})
         defaults.update(NATIVE_DEFAULTS)
         self.p = {key: self.declare_parameter(key, value).value for key, value in defaults.items()}
         # Emergency-vehicle classifier (ev_node.py); off by default.
@@ -620,8 +622,12 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                 and f.state in ('REQUESTING_PULL_OVER', 'PULLING_OVER') and f.route_attempted
                 and self.shoulder_limits):
             outcome = self.native.router.ledger.get(f'{f.session}:pull_over')
-            if outcome is not None and outcome.state in ('pending', 'accepted'):
-                desired = float(self.shoulder_limits['velocity'])
+            # pull_over.approach_speed_mps: > 0 caps the approach (default 3.0 =
+            # Goal Planner's pull_over_velocity); 0 keeps the current speed, the
+            # screening then requires room for a comfortable deceleration.
+            speed = float(self.search_config.approach_speed_mps)
+            if outcome is not None and outcome.state in ('pending', 'accepted') and speed > 0:
+                desired = speed
         hard = False
         station, note = None, (f'pull-over approach limit {desired:.1f} m/s' if desired is not None else '')
         if self.ev_enabled:
@@ -1010,6 +1016,12 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         if f.state == 'RECOVERING':
             # Operator recovery changes the route and mode on purpose; the policy
             # checks every step itself.
+            return True
+        restore = getattr(f, 'fallback_restore', None)
+        if (f.state == 'FALLBACK_STOP' and restore is not None) or (f.state == 'ENGAGING' and restore == 'done'):
+            # In-lane fallback after a pull-over request: the pull-over route is
+            # cleared and the original mission set again at standstill under the
+            # own stop, then released; the policy checks every step itself.
             return True
         if f.arrived and f.state in ('RESTORING_MISSION', 'ENGAGING'):
             # Automatic resume: the refuge route is cleared/replaced and the ego is

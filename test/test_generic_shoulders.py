@@ -308,3 +308,28 @@ def test_alternative_never_overwrites_an_external_route_after_attempt():
     assert f.step(.6,o).kind=='request_stop' and f.state=='ERROR'
     assert f.step(10.,replace(o,sample_time=10.,unexpected_route=False)).kind=='request_stop'
     assert f.mission.payload==original_mission and f.candidate==original_candidate
+
+
+def test_preflight_runs_the_current_plan_sweep_in_selection_order(boundary,monkeypatch):
+    """2026-12-03: the sweep is the expensive check; it stops at the first pass."""
+    node=preflight_node(boundary,monkeypatch)
+    calls=[]
+    monkeypatch.setattr(node.native,'current_plan_safe',lambda now,route,shoulder,ego,*a:calls.append(shoulder) or True)
+    chosen=node.native.preflight_candidates(1.,{},pose())
+    assert chosen['lanelet_id']==821 and len(calls)==1
+    rows={r['lanelet_id']:r for r in node.native.candidate_assessments}
+    assert rows[821]['preflight_ready'] and rows[821]['current_plan_assessment']=='assessed'
+    assert not rows[10821]['preflight_ready'] and not rows[10821]['rejection_reasons']
+    assert rows[10821]['current_plan_assessment']=='not_assessed_nearer_candidate_selected'
+    assert rows[10821]['safety_checks']['swept_body']['status']=='NOT_ASSESSED'
+
+
+def test_preflight_sweeps_the_next_candidate_when_the_nearest_fails(boundary,monkeypatch):
+    node=preflight_node(boundary,monkeypatch)
+    first=node.shoulder_search.shoulders[821]; calls=[]
+    monkeypatch.setattr(node.native,'current_plan_safe',
+                        lambda now,route,shoulder,ego,*a:calls.append(shoulder) or shoulder is not first)
+    chosen=node.native.preflight_candidates(1.,{},pose())
+    assert chosen['lanelet_id']==10821 and len(calls)==2
+    rows={r['lanelet_id']:r for r in node.native.candidate_assessments}
+    assert rows[821]['rejection_reasons']==['current_plan_or_ego_footprint_unsafe']

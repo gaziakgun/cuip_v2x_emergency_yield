@@ -73,7 +73,9 @@ Screening includes:
 
 - native shoulder centerline/polygon, orientation, sufficient mapped length,
   containment of the entire asymmetric vehicle envelope and boundary margin;
-- exclusion of intersection/turn lanelets and crosswalk-overlapping shoulders;
+- exclusion of left/right turn lanelets, lanelets in an intersection_area, footprints within
+  `intersection_clearance_m` of a junction (stop line, intersection area or lanelet conflict area),
+  footprints crossed by another road lanelet, and crosswalk-overlapping shoulders (2026-12-03; see README);
 - fresh predicted objects, conservatively bounded over their entire supplied
   predicted sweep; unknown/stale/malformed predictions reject rather than clear;
 - a valid ambulance distance beyond `minimum_ambulance_distance_m`; ambulance

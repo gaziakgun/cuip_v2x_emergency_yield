@@ -1003,3 +1003,25 @@ def test_every_test_file_is_registered_with_colcon():
     registered = set(re.findall(r'ament_add_pytest_test\(\s*\S+\s+(test/test_\w+\.py)', cmake))
     files = {f'test/{p.name}' for p in (root/'test').glob('test_*.py')}
     assert files <= registered, sorted(files-registered)
+
+
+@pytest.mark.parametrize('drift_start_x,accepted', [(160., True), (60., False)])
+def test_return_plan_is_validated_up_to_the_return_horizon(boundary, monkeypatch, drift_start_x, accepted):
+    """2026-12-03: a corridor infringement 290 m ahead (lanelet kink) blocked every
+    departure from the refuge; only return_check_horizon_m (100 m) is validated."""
+    from rosidl_runtime_py.convert import message_to_ordereddict
+    from cuip_v2x_emergency_yield.native_mission import route_id
+    e, now = pulling_over(boundary, monkeypatch)
+    node, f = e.node, e.node.native.policy
+    assert f.c.return_check_horizon_m == 100.
+    f.state = 'AWAITING_RESUME_CONFIRMATION'
+    returned = copy.deepcopy(e.route); returned.uuid.uuid[0] = 3
+    node.on_route(returned)
+    f.owned_route_id = route_id(message_to_ordereddict(returned))
+    drift = lambda x: 0. if x < drift_start_x else min(2.5, .1*(x-drift_start_x))
+    plan = [(x, drift(x), math.atan(.1) if drift_start_x < x < drift_start_x+25 else 0., 2., [1])
+            for x in (20.+i*.5 for i in range(361))]
+    e.plan = plan
+    status = e.tick(round(now+.1, 6))
+    verified = status['native_pull_over']['path_verified'], status['native_pull_over']['trajectory_verified']
+    assert verified == ((True, True) if accepted else (False, False))

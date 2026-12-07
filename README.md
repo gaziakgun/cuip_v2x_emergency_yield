@@ -427,6 +427,7 @@ factor (seen in the planning simulator, universe 95a63318c).
   selector falls back to the next limit or its default. Never send a clear for a
   sender that has no entry.
 
+<<<<<<< HEAD
 - Standstill latch (EV classifier): once the node has published 0 m/s, it keeps 0
   until the computed limit reaches 1 m/s (`follow_policy.standstill_latch`). Stop
   limits are 0 below 0.5 m/s, and at standstill BSM position noise toggled them
@@ -573,6 +574,41 @@ gate, so the ego stops (or stays stopped) even without the watchdog; the watchdo
 adds the alarm and its own source. While approaching, only the watchdog stops the
 ego. The MRM state stayed NORMAL in every run; the only ERROR on `/diagnostics` was
 the watchdog's own.
+=======
+## Shoulder eligibility (pull-over refuges)
+
+The map observer (`src/map_observer.cpp`) publishes raw lanelet2 facts; the policy
+is in `shoulder_rules.py` and is applied for screening and for the native bridge.
+
+| Rule | Accepted | Rejected (`shoulder_search.candidates[].rejection_reasons`) |
+|---|---|---|
+| Shared road ↔ shoulder boundary (road right bound = shoulder left bound) | `line_thin` / `line_thick` with subtype `solid` or `dashed`. A solid white edge line may be crossed to yield to an emergency vehicle. | `shoulder_boundary_physical_barrier:<type>` (road_border, curbstone, guard_rail, wall, fence), `shoulder_boundary_virtual:virtual`, `shoulder_boundary_rejected_type:<type>` (keepout, stop_line, markings), `shoulder_boundary_type_not_allowed:<type>`, `shoulder_boundary_subtype_not_allowed:<type>/<subtype>`, `shoulder_boundary_type_unknown` |
+| `turn_direction` of the road and the shoulder lanelet | none, `straight` | `turn_direction_left`, `turn_direction_right`, `turn_direction_unknown:<value>`; a lanelet referencing an `intersection_area`: `intersection_area_lanelet` |
+| Intersection proximity (per vehicle footprint) | footprint ≥ `intersection_clearance_m` from every intersection feature | `near_intersection` when no admissible pose is left. Features: `intersection_area` polygons, stop lines, and lanelet conflict areas (overlap of two road lanelets that are not predecessor/successor/neighbours, i.e. where paths cross or merge). |
+| Side road / driveway | footprint overlaps no other road lanelet | `shoulder_crossed_by_road_lanelet` |
+
+Unchanged: subtype `road_shoulder`, native adjacency on the forward-connected
+route, minimum length (`insufficient_shoulder_length`), crosswalk overlap,
+full-footprint containment with 0.30 m margin (0.10 m on the road side), the
+ambulance between `minimum_ambulance_distance_m` (50 m) and the 150 m radius,
+obstacles, preparation/braking distance. Candidate rows also report
+`samples_near_intersection`, `nearest_intersection_feature`,
+`samples_crossed_by_road` and `crossing_road_lanelet_id`. Goal Planner's refined
+goal must also keep the intersection clearance, or the maneuver is not accepted.
+
+Whole left/right lanelets are not intersection features: edney_fhwa tags long
+approach lanes `left` along 200 m of straight road. Before 2026-12-03 the
+observer required `lane_change=yes` on the boundary and rejected any lanelet with
+a `turn_direction` tag (including `straight`); on edney_fhwa that left no shoulder.
+
+| Parameter (`pull_over.`) | Default |
+|---|---|
+| `allowed_boundary_types` | `[line_thin, line_thick]` |
+| `allowed_boundary_subtypes` | `[solid, dashed]` |
+| `rejected_boundary_types` | `[road_border, curbstone, guard_rail, wall, fence, virtual, keepout, stop_line, zebra_marking, pedestrian_marking, bike_marking]` |
+| `rejected_turn_directions` | `[left, right]` (`straight` cannot be listed) |
+| `intersection_clearance_m` | 10.0 |
+>>>>>>> feature/pullover-native
 
 ## Build and run
 

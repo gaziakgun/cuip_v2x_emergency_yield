@@ -293,23 +293,23 @@ def test_cleared_yield_without_auto_resume_requests_the_return():
 
 
 def test_in_lane_fallback_resumes_with_a_grant_without_the_timing():
-    f = native.fallen_back()
-    obs = native.observation(sample_time=1., srm_hold=True, yield_cleared=True,
-                             **dict(native.CLEAR, **STALE))
-    cmd = f.step(1., obs)
-    assert f.state == 'RESTORING_MISSION' and cmd.kind == 'return'
+    f = native.fallback_restored(native.fallen_back())
+    obs = native.observation(sample_time=2., srm_hold=True, yield_cleared=True,
+                             **dict(native.RESTORED, **STALE))
+    cmd = f.step(2., obs)
+    assert f.state == 'ENGAGING' and cmd.kind == 'request_stop'     # no reroute; plan check, then release
 
 
 def test_in_lane_fallback_does_not_resume_on_a_hold_alone():
-    f = native.fallen_back()
-    for t in (1., 5., 30.):
-        f.step(t, native.observation(sample_time=t, srm_hold=True, **dict(native.CLEAR, **STALE)))
+    f = native.fallback_restored(native.fallen_back())
+    for t in (2., 5., 30.):
+        f.step(t, native.observation(sample_time=t, srm_hold=True, **dict(native.RESTORED, **STALE)))
     assert f.state == 'FALLBACK_STOP'
 
 
 def test_grant_without_hold_or_fresh_srm_does_not_resume_the_fallback():
-    f = native.fallen_back()
-    f.step(1., native.observation(sample_time=1., yield_cleared=True, **dict(native.CLEAR, **STALE)))
+    f = native.fallback_restored(native.fallen_back())
+    f.step(2., native.observation(sample_time=2., yield_cleared=True, **dict(native.RESTORED, **STALE)))
     assert f.state == 'FALLBACK_STOP'
 
 

@@ -32,8 +32,13 @@ unverified; see [DEPLOYMENT.md](DEPLOYMENT.md).
 all remaining preferred route sections within the configured horizon. Crossing
 permission, complete route connectivity, actual footprint and the unchanged
 0.30 m margin are required for selection. Before a route attempt, the bridge
-checks every screened candidate against native elevation and the current plan;
-it can choose a farther eligible shoulder. These checks do not establish
+checks every screened candidate against native elevation and target
+containment, then runs the current-plan sweep in selection order (route
+distance, road id, shoulder id) and stops at the first pass; it can choose a
+farther eligible shoulder when nearer ones fail. Candidates behind a passing one
+report `current_plan_assessment: not_assessed_nearer_candidate_selected` (not a
+rejection). One full-corridor sweep per candidate per 10 Hz cycle overran the
+cycle on edney_fhwa (8 candidates), delaying SRM callbacks past `srm_timeout_s`. These checks do not establish
 hypothetical planner feasibility. `planner_feasibility` describes
 correlated feedback for the current owned route only. Selection is locked once a
 route change is attempted; no alternative routing trial or unknown-outcome retry
@@ -203,24 +208,47 @@ states in `native_pull_over.py`, not aliases for service success.
     without operator confirmation once the ambulance is confirmed outside the
     release radius and every release check holds (unchanged route, AUTONOMOUS,
     trajectory).
-  * After a route attempt (FALLBACK_STOP on the temporary refuge route): once the
-    ambulance is outside the yield radius for `passed_confirmation_s` (distance
-    only, like the legacy policy) with the ego stopped under the own hold,
-    RESTORING_MISSION changes the route back to the remaining original mission
-    from the ego's current original-route lanelet (`return_anchor_id`), verified
-    like a return route; ENGAGING then waits for a verified plan before releasing
-    (still AUTONOMOUS, the release is the departure) or engages if not
-    AUTONOMOUS, and completes on observed movement. An ambulance back inside the
-    radius, a refusal or a timeout is an ERROR that re-takes the hold.
+  * After a route attempt (FALLBACK_STOP on the temporary refuge route,
+    2026-12-03): Autoware refuses `change_route` while AUTONOMOUS and the Goal
+    Planner of that route is active ("Cannot reroute as the planner is not in
+    lane following"), so the former change_route resume always ended in ERROR.
+    Now, once the ego has stood still under the own accepted stop with nothing
+    pending for `fallback_restore_standstill_s` (2.0 s), the fallback puts the
+    original mission back in place, the same way the arrival path does:
+    `clear_route`, then `set_route` with the remaining original mission from the
+    ego's original-route lanelet (`return_anchor_id`), verified like a return
+    route. This runs whether or not the ambulance is still close and
+    independently of `auto_resume_after_pass`; the fallback is then a normal
+    in-lane hold on the original route.
+    The dwell exists because ADAPI's `clear_route` refuses an in-use route in
+    AUTONOMOUS ("The route cannot be cleared while it is in use") until every
+    twist sample of the last `stop_check_duration` (1.0 s) is below 1e-3 m/s.
+    The first sim run cleared on the first standstill sample and was refused
+    (2026-12-03). A refused clear with the route still SET changed nothing; it
+    is retried after a fresh dwell under a new request key, at most
+    `fallback_restore_clear_attempts` (3) times in total. Lost standstill or
+    hold, an unknown clear outcome, a refused or unknown `set_route`, an
+    unverified route or a timeout is an ERROR (operator recovery). Mode changes
+    during these steps are expected, not a context change.
+  * With `auto_resume_after_pass`, once the ambulance is outside the yield radius
+    for `passed_confirmation_s` (distance only, like the legacy policy), ENGAGING
+    waits for a verified plan on the restored route before releasing (still
+    AUTONOMOUS, the release is the departure) or engages if not AUTONOMOUS, and
+    completes on observed movement. No reroute is needed. An ambulance back
+    inside the radius or a lost restored route is an ERROR that re-takes the hold.
+    Without it, the hold stays until operator recovery.
 - Return needs passage evidence: the ambulance moving away beyond the clearance
   radius. If an approach side was known at the request, the passage must be on
   the matching side; if the request was made without one (distance-only
   admission), moving away on either side counts. A stationary or untracked
   ambulance never proves passage; operator recovery is required.
 - Candidate selection uses the existing forward route/map search, not fixed lanelet
-  IDs. A shared native boundary with explicit `lane_change=yes` is required for
-  native execution. Observer metadata adds actual shoulder centerline elevation,
-  crossing permission and the existing parking/refuge distinction. Maps are not edited.
+  IDs. Since 2026-12-03 the shared native boundary must be a painted line of an
+  allowed type (`pull_over.allowed_boundary_types`, default line_thin/line_thick,
+  solid or dashed); physical barriers, virtual and unknown types are rejected. The
+  earlier explicit `lane_change=yes` requirement is gone (README, "Shoulder
+  eligibility"). Observer metadata adds actual shoulder centerline elevation, raw
+  boundary/turn facts and the existing parking/refuge distinction. Maps are not edited.
 - Before a route request, the complete published LaneletRoute (UUID, start, goal,
   segments, every alternative and goal-modification permission) is serialized into
   an immutable mission snapshot. Return trims passed prefix sections at the unique
@@ -233,7 +261,17 @@ states in `native_pull_over.py`, not aliases for service success.
   before requesting a new route. The current plan is validated from the ego up to the
   screened refuge distance plus `current_plan_check_extra_m` (30 m): Autoware's
   lane path to a far mission goal can end with a short backtracking kink at that
-  goal (2.70 rad yaw step seen live on 2026-11-16) that the ego never reaches. After the request, a different published route,
+  goal (2.70 rad yaw step seen live on 2026-11-16) that the ego never reaches.
+  Leaving the refuge, the return path and trajectory are validated up to
+  `return_check_horizon_m` (100 m) ahead of the ego, every cycle, and must still
+  end on a route lane along its heading: the full ~300 m behavior path reached a
+  0.1 rad lanelet kink on edney_fhwa whose 0.2 m validation margin blocked every
+  departure (2026-12-03). While the ego drives the validated entry/exit
+  (PULLING_OVER, ENGAGING, RETURNING), its live footprint is checked with the
+  same `maneuver_sweep_margin_m` (0.2 m) the plan was swept with; other states
+  keep 0.3 m. With 0.3 m the node rejected, without grace, the plan it had just
+  accepted when the ego passed 0.25 m from an unmapped wedge at a shoulder end.
+  After the request, a different published route,
   a safe modified goal, fresh behavior path and fresh trajectory must be observed.
   Service success or an old route republished with a new timestamp is insufficient.
 - Behavior/trajectory footprints and swept hulls must remain in the original route
@@ -278,6 +316,11 @@ All fields are under `native_pull_over` in `config/emergency_yield.yaml`:
   timeout 5 s from Goal Planner handoff (see the approach phase below),
   execution timeout 60 s, stopped threshold 0.15 m/s.
 - Modified-goal tolerances: 0.5 m horizontal, 0.1 m vertical, 0.3 rad heading.
+  The vertical check accepts either the shoulder centerline height or the
+  route road lanelet's height at the goal's xy: Mission Planner gives the goal
+  the road lanelet's z (edney_fhwa's shoulders sit up to 0.15 m below the road).
+  Horizontal position and heading are never relaxed. The road height needs the
+  observer's road `center3d`; without it only the shoulder height is accepted.
 - Localization jump guard 2 m above displacement supported by observed motion.
 
 ### Approach phase until Goal Planner outputs the refuge path
@@ -295,6 +338,23 @@ until the ego is within `decide_path_distance` of the pull-over start
   `approach_goal_reach_m` (6 m) of the route goal, and the trajectory must pass
   its checks too. Missing evidence for longer than `planner_feedback_grace_s`
   ends in the fallback stop.
+- Behavior Path Planner's lane path to an off-lane refuge goal can overshoot the
+  goal's projection and double back with a flipped heading (edney_fhwa: 3
+  points, +2.3 m). If the first reversed point and all later points lie within
+  `approach_goal_reach_m` of the goal, the approach check validates the path up
+  to that point (`plan_checks.approach_goal_tail_trimmed_points`); a reversal
+  elsewhere still fails. The tail lies beyond the 10 m bound below, so it is
+  never driven under the approach. The refuge path is validated in full.
+- While Goal Planner decides the refuge path (DECIDING, ~1 s) it inserts a stop
+  ahead of the ego. During the approach the trajectory is validated up to and
+  including its first stopped point (`plan_checks.approach_trajectory_points_beyond_stop`);
+  each later trajectory is validated again as the stop moves. The refuge
+  trajectory is validated in full, including its stop at the goal.
+- `path_from_ego` skips a next sample that lies at most 1 cm behind the ego
+  (it coincides with the ego pose that replaces it). Goal Planner's refuge
+  trajectory has 0.03 m segments; with the ego on a vertex the next sample read
+  0.5 mm behind and the whole trajectory was rejected. A sample further behind
+  is still rejected.
 - Within `approach_minimum_goal_arc_m` (10 m) of the goal along a lane path,
   without the refuge path, the ego can no longer shift in: fallback stop.
 - The whole approach is bounded by `maneuver_timeout_s`. If the lane path stops
@@ -347,6 +407,155 @@ runtime/authorization blocker, dynamic planning availability, candidate/reroute 
 route intent/outcome, original/owned route identity and observed route/path/
 trajectory/shoulder/pass evidence. New state names replace the top-level state
 only when the native extension is explicitly enabled.
+
+## Nearby shoulders only (2026-12-03)
+
+### Parameters (`pull_over.*`)
+
+- `max_shoulder_distance_m` (default 4000 = off): a candidate is rejected as
+  `too_far` when the start of its usable segment (shoulder start plus rear
+  overhang and boundary margin, projected on the route) is further ahead of the
+  ego along the route. A shoulder the ego is already beside counts as 0 m.
+- `target_distance_policy`:
+  * `prepare_length` (default, legacy): the target is at least
+    `pull_over_prepare_length` (100 m) ahead, and the farthest admissible
+    target is requested.
+  * `goal_planner_request`: the target only needs room to slow from the
+    current speed to the approach speed at the comfortable deceleration, plus
+    Goal Planner's own request length (1.2 × stop distance at the approach
+    speed + `approximate_pull_over_distance`), and the nearest admissible
+    target is requested. `pull_over_prepare_length` only starts Goal Planner's
+    candidate precomputation; it is not a minimum target distance.
+- `approach_speed_mps` (default 3.0 = Goal Planner `pull_over_velocity`):
+  the external velocity limit while the request is pending or being executed.
+  0 keeps the current speed; the screening then requires the comfortable
+  deceleration distance from that speed.
+- No admissible candidate at trigger time: after the 0.5 s decision window the
+  node goes directly to the in-lane stop. No route is requested, so the
+  fallback-restore path is not involved.
+
+### Where the 33 s went (legacy policy, run 1, 2026-12-03 00:02 bag)
+
+| Phase | Time |
+|---|---|
+| SRM confirmation (EVALUATING → REQUESTING) | 0.5 s |
+| Approach to the target 126 m ahead until Goal Planner's refuge path is verified | 32.4 s (100 m, 27.4 s of it at 3.0 m/s) |
+| Goal Planner decision → PULLING_OVER | 0.1 s |
+| Lateral maneuver until stopped in the shoulder | 11.2 s (25.8 m) |
+| Total trigger → stopped | 44.3 s |
+
+The 33 s is the prepare-length approach at 3 m/s: the target has to be at least
+100 m ahead, and the approach limit holds the ego at 3 m/s for the whole of it.
+With `goal_planner_request` (run e, ego at 11.1 m/s, target 94.6 m ahead):
+approach 11.7 s (70.6 m, mostly decelerating), maneuver 10.5 s, total 22.8 s.
+
+### Sweep on edney_fhwa (planning simulator, lanelet ambulance)
+
+Setup:
+- The goal is sent when the ego has driven 270 m from the start pose. With an
+  initial gap of 140 m, inside the 150 m radius, the trigger is immediate.
+- The ambulance drives the original route's lane centerline
+  (`ambulance_path_source: lanelet`).
+- Ego 5 m/s is set by a sim-only velocity-limit sender.
+- Nearest usable shoulder at trigger: 2007400, with its usable start 61–68 m
+  ahead (it varies with ego speed). The shoulder beside the ego (2007690) is
+  too short for the timing.
+- Gap = ambulance distance behind the ego along the lane when the ego has been
+  stopped for 1 s; negative means it had already passed.
+
+| ego m/s | max_shoulder_distance_m | approach | ambulance m/s | outcome | route requested | trigger→stopped s | gap when stopped m |
+|---|---|---|---|---|---|---|---|
+| 11 | 30 | 3.0 | 6 | in-lane stop (direct) | no | 10.1 | 139.0 |
+| 11 | 30 | 3.0 | 10 | in-lane stop (direct) | no | 10.1 | 94.2 |
+| 11 | 30 | 3.0 | 15 | in-lane stop (direct) | no | 10.0 | 38.6 |
+| 11 | 30 | current | 6 | in-lane stop (direct) | no | 10.0 | 138.5 |
+| 11 | 30 | current | 10 | in-lane stop (direct) | no | 10.0 | 94.6 |
+| 11 | 30 | current | 15 | in-lane stop (direct) | no | 10.1 | 38.0 |
+| 11 | 60 | 3.0 | 6 | pull over | yes | 18.6 | 117.3 |
+| 11 | 60 | 3.0 | 10 | pull over | yes | 18.7 | 39.8 |
+| 11 | 60 | 3.0 | 15 | pull over, ambulance passed first | yes | 18.5 | -57.4 |
+| 11 | 60 | current | 6 | pull over | yes | 19.6 | 121.6 |
+| 11 | 60 | current | 10 | pull over | yes | 19.7 | 36.2 |
+| 11 | 60 | current | 15 | pull over, ambulance passed first | yes | 19.8 | -66.5 |
+| 11 | 100 | 3.0 | 6 | pull over | yes | 19.0 | 116.7 |
+| 11 | 100 | 3.0 | 10 | pull over | yes | 18.4 | 40.3 |
+| 11 | 100 | 3.0 | 15 | pull over, ambulance passed first | yes | 18.7 | -62.4 |
+| 11 | 100 | current | 6 | pull over | yes | 19.9 | 121.4 |
+| 11 | 100 | current | 10 | pull over | yes | 19.2 | 40.0 |
+| 11 | 100 | current | 15 | pull over, ambulance passed first | yes | 19.5 | -67.1 |
+| 5 | 30 | 3.0 | 6 | in-lane stop (direct) | no | 5.2 | 119.9 |
+| 5 | 30 | 3.0 | 10 | in-lane stop (direct) | no | 5.3 | 94.8 |
+| 5 | 30 | 3.0 | 15 | in-lane stop (direct) | no | 5.2 | 63.1 |
+| 5 | 30 | current | 6 | in-lane stop (direct) | no | 5.2 | 120.2 |
+| 5 | 30 | current | 10 | in-lane stop (direct) | no | 5.3 | 94.8 |
+| 5 | 30 | current | 15 | in-lane stop (direct) | no | 5.2 | 63.2 |
+| 5 | 60 | 3.0 | 6 | in-lane stop (direct) | no | 5.3 | 119.9 |
+| 5 | 60 | 3.0 | 10 | in-lane stop (direct) | no | 5.3 | 94.1 |
+| 5 | 60 | 3.0 | 15 | in-lane stop (direct) | no | 5.2 | 64.3 |
+| 5 | 60 | current | 6 | in-lane stop (direct) | no | 5.3 | 120.0 |
+| 5 | 60 | current | 10 | in-lane stop (direct) | no | 5.2 | 95.3 |
+| 5 | 60 | current | 15 | in-lane stop (direct) | no | 5.2 | 64.3 |
+| 5 | 100 | 3.0 | 6 | pull over | yes | 28.8 | 46.6 |
+| 5 | 100 | 3.0 | 10 | in-lane stop (fallback after request) | yes | 16.3 | 16.8 |
+| 5 | 100 | 3.0 | 15 | in-lane stop (fallback after request), ambulance passed first | yes | 10.6 | -3.8 |
+| 5 | 100 | current | 6 | pull over | yes | 26.4 | 60.9 |
+| 5 | 100 | current | 10 | in-lane stop (fallback after request) | yes | 17.2 | 16.2 |
+| 5 | 100 | current | 15 | in-lane stop (fallback after request), ambulance passed first | yes | 11.2 | -2.9 |
+
+Findings:
+- 30 m: no shoulder qualifies at this point; the node goes straight to the
+  in-lane stop without a route request (10 s from 11 m/s, 5 s from 5 m/s).
+- 60 m sits on the edge here: 2007400 qualifies only once the ego is within
+  60 m during the confirmation, which happened at 11 m/s and not at 5 m/s.
+- At 5 m/s with 100 m, the slow approach lets a 10 or 15 m/s ambulance reach
+  the 50 m critical distance before the maneuver, so the node falls back to the
+  in-lane stop (gap 16–17 m). The fallback-restore dwell handled it.
+- Approach speed: at 11 m/s, "current" was about 1 s slower, because the
+  comfortable-deceleration room pushes the target further out. At 5 m/s,
+  "current" was 2.4 s faster, with a 14 m larger gap at 6 m/s.
+
+### Is the 3.0 m/s approach limit still needed?
+
+- Not for Goal Planner. Within its request length it decelerates the ego to
+  `pull_over_velocity` (3 m/s) by itself at `maximum_deceleration`, and the
+  screening already includes that distance.
+- With `approach_speed_mps: 0` (current speed), the safety argument is:
+  * the target is accepted only if the ego can slow from its current speed at
+    the comfortable deceleration (1 m/s²) before Goal Planner's request
+    length, so Goal Planner never has to brake harder than its own limit;
+  * every abort (critical distance, lost plan, timing) is still an in-lane
+    moderate stop;
+  * the cost is a longer abort stop from a higher speed: about 60 m and 10 s
+    from 11 m/s, against about 4.5 m from 3 m/s. The ambulance may therefore be
+    closer when the ego comes to rest.
+- 3.0 m/s keeps aborts short. It cost nothing at 11 m/s in this sweep.
+
+### Recommendation (edney_fhwa)
+
+- Defaults: `target_distance_policy: goal_planner_request`,
+  `max_shoulder_distance_m: 100`, `approach_speed_mps: 3.0`.
+  `approach_speed_mps: 0` is reasonable for slow urban driving (≤ 5 m/s).
+- Supported ambulance speed with the 150 m radius:
+  * Support criterion used here: the ego is stopped in the shoulder while the
+    ambulance is still at least 2 s of its own travel behind.
+  * Ego at 11 m/s: up to 10 m/s (gap 36–40 m at the stop). A linear estimate
+    puts the limit at about 11 m/s.
+  * Ego at 5 m/s: up to 6 m/s (gap 47–61 m); at 10 m/s it falls back to the
+    in-lane stop. A linear estimate puts the limit at about 7 m/s.
+  * 15 m/s is not supported. At 11 m/s the ambulance passed 57–67 m before the
+    ego stopped.
+- Trigger radius needed for 15 m/s, with the same stop times and distances
+  (G − 15·t_stop + d_ego ≥ 2 s × 15 m/s):
+  * ego at 11 m/s (t_stop 18.6 s, 89 m driven): about 220 m;
+  * ego at 5 m/s (t_stop 26.4–28.8 s, about 79 m driven): about 350–385 m.
+
+  The release radius must be at least the trigger radius. Without a larger
+  radius, an in-lane stop is the only response that stops in time at 15 m/s
+  (gap 38 m from 11 m/s, 63 m from 5 m/s), but on a single-lane road it gives
+  the ambulance no lateral room.
+- Lateral clearance with the lanelet ambulance, pulled over in 2007400: 3.20 m
+  centre-to-centre, about 0.99 m edge-to-edge (ego half-width 1.01 m;
+  generator marker 2.4 m wide).
 
 ## Validation and limits
 
@@ -427,7 +636,7 @@ Updated integration files:
 
 - `cuip_v2x_emergency_yield/emergency_yield_node.py`: optional native orchestration,
   default legacy fallback, reset inhibition and additive status.
-- `src/map_observer.cpp`: read-only crossing permission and native centerline Z metadata.
+- `src/map_observer.cpp`: read-only raw boundary type/subtype, turn_direction, intersection areas, stop lines and native centerline Z metadata (policy in `shoulder_rules.py`).
 - `launch/emergency_yield.launch.py`, `config/emergency_yield.yaml`: default-off native overrides.
 - `CMakeLists.txt`, `package.xml`: production build/test registration and dependencies.
 - `README.md`, `SHOULDER_PULL_OVER.md`, `NATIVE_PULL_OVER.md`: scope and current limitations.
