@@ -50,6 +50,10 @@
       enabled: false
       dry_run: true
       route_actions_enabled: false
+    pullover:
+      enabled: false
+      oncoming_enabled: false
+      scene_clearance_m: 30.0
     pull_over:
       enabled: false
     # Move Over (Phase 3, EV classifier): DISABLED on the vehicle until tested.

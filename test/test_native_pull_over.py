@@ -480,7 +480,7 @@ def test_pulling_over_plan_loss_beyond_the_grace_still_falls_back(lost):
     assert f.state=='PULLING_OVER'
     command=f.step(.7+grace+1e-3,observation(sample_time=.8,route_identity='temporary',**lost))
     assert f.state=='FALLBACK_STOP' and command.kind=='request_stop'
-    assert f.reason=='planner/path/trajectory became unavailable or invalid'
+    assert f.reason.startswith('planner/path/trajectory became unavailable or invalid')
 
 
 def test_plan_loss_grace_never_advances_the_maneuver():
@@ -500,7 +500,7 @@ def test_critical_distance_does_not_abort_an_ongoing_pull_over():
     # Every other PULLING_OVER check still applies.
     f.step(.8,observation(sample_time=.8,route_identity='temporary',distance=40.,path_verified=False))
     f.step(1.4,observation(sample_time=.9,route_identity='temporary',distance=40.,path_verified=False))
-    assert f.state=='FALLBACK_STOP' and f.reason=='planner/path/trajectory became unavailable or invalid'
+    assert f.state=='FALLBACK_STOP' and f.reason.startswith('planner/path/trajectory became unavailable or invalid')
 
 
 def test_critical_distance_still_aborts_the_approach_before_the_refuge_path():
@@ -584,7 +584,7 @@ def test_at_the_goal_before_arrived_the_missing_forward_plan_is_not_a_fallback()
 def test_autonomy_is_still_required_before_arrival():
     f=pulling()
     f.step(.7,observation(sample_time=.7,route_identity='temporary',autonomous=False))
-    assert f.state=='ERROR' and f.reason=='autonomous mode lost; never force reengagement'
+    assert f.state=='ERROR' and f.reason.startswith('autonomous mode lost; never force reengagement')
 
 
 def test_completed_after_arrival_keeps_releasing_until_the_own_hold_is_gone():
@@ -994,3 +994,18 @@ def test_operator_recovery_aborts_to_error_when_the_ambulance_returns():
     assert f.begin_recovery(held(),3.)[0]
     f.step(3.1,held(sample_time=3.1,fresh=True,distance=90.))
     assert f.state=='ERROR' and 'ambulance inside the yield radius' in f.reason
+
+
+def test_original_goal_orientation_survives_autoware_float32_round_trip():
+    from cuip_v2x_emergency_yield.native_mission import same_goal
+    original=pose(400.)
+    original['orientation'].update(z=.9777230185469196, w=.20989899601832035)
+    returned=copy.deepcopy(original)
+    returned['orientation'].update(z=.9777230326708072, w=.2098989929861837)
+    assert same_goal(returned, original)
+    # A coordinate change is still a changed destination, at any precision.
+    returned['position']['z'] += 1e-8
+    assert not same_goal(returned, original)
+    returned=copy.deepcopy(original)
+    returned['orientation'].update(z=math.sin(1.35),w=math.cos(1.35))
+    assert not same_goal(returned, original)

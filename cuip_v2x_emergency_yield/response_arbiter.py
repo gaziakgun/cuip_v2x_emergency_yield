@@ -77,6 +77,9 @@ class Entry:
     sources: object = None         # source conflict: dict(used=label, distances={label: m})
     flags: list = field(default_factory=list)
     move_over: bool = False        # move_over.enabled: ON_SCENE answers MOVE_OVER
+    settled: bool = True           # shared speed-estimate gate for per-yield mode choice
+    sample_time: object = None     # accepted fused tracker sample, not the policy tick
+    coasting: bool = False
 
     @property
     def response(self):

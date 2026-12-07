@@ -54,6 +54,10 @@
       enabled: false
       dry_run: true
       route_actions_enabled: false
+    pullover:
+      enabled: false
+      oncoming_enabled: false
+      scene_clearance_m: 30.0
     pull_over:
       enabled: false
     # ---------------- emergency-vehicle classifier (ev_node.py) ----------------

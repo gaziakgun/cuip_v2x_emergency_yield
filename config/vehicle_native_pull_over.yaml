@@ -112,6 +112,10 @@
       # (> ADAPI stop_check_duration 1.0 s) and total clear attempts.
       fallback_restore_standstill_s: 2.0
       fallback_restore_clear_attempts: 3
+    pullover:
+      enabled: false
+      oncoming_enabled: false
+      scene_clearance_m: 30.0
     pull_over:
       enabled: false
       preferred_shoulder_side: right

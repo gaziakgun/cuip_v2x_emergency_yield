@@ -15,6 +15,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
 from .native_mission import digest, route_id, Mission, valid_pose, STAMP_ROUNDING_S
 from .native_pull_over import NativeConfig, NativeInput, NativePullOver
+from .ev_pullover import classifier_motion
 from .native_safety import (target_pose, elevation_at, covered, pose_tuple, footprint, safe_path, truncate_by_arc,
                             path_from_ego, prearrival_stop_ready, rejoins_route, ends_at,
                             arc_to_goal, trim_goal_connection_tail, truncate_at_stop)
@@ -282,13 +283,16 @@ class NativeBridge:
     def _set_scope(self,phase,reasons):
         self.scope_phase=phase;self.scope_reasons=list(reasons);self.scope_ok=not reasons
 
+    def classifier_motion(self):
+        return classifier_motion(self.node.pullover_entry()) if getattr(self.node, 'ev_pullover', False) else self.node.motion
+
     def _bind_scope(self,ros_now):
         """Record what the pull-over request of this session is bound to."""
         n,f=self.node,self.policy
         self.scope=dict(session=f.session,request_key=f'{f.session}:pull_over',
             track_generation=f.generation,mission_id=f.mission.identity if f.mission else None,
             candidate_id=candidate_identity(f.candidate),lanelet_id=f.candidate['lanelet_id'],
-            approach_side=approach_side(n.motion),request_ros_time=ros_now,
+            approach_side=approach_side(self.classifier_motion()),request_ros_time=ros_now,
             map_id=n.shoulder_map_id,projection_id=n.map_id,
             vehicle_limits_id=digest(n.shoulder_limits) if n.shoulder_limits else None,
             safety_policy_id=self.safety_policy_id)
@@ -304,7 +308,7 @@ class NativeBridge:
         Admission is distance-only, so ok is always True; the reason records
         what the timing comparison showed.
         """
-        n=self.node;limits=n.shoulder_limits;motion=n.motion or {}
+        n=self.node;limits=n.shoulder_limits;motion=self.classifier_motion() or {}
         evidence=dict(ok=True,reason='',distance_m=None,required_s=None,available_s=None)
         last=self.last_goal_arc
         distance=(last[2]+(gx-last[0])*math.cos(heading)+(gy-last[1])*math.sin(heading)) if last else None
@@ -383,7 +387,9 @@ class NativeBridge:
             return False
         ids={p['id'] for s in route['segments'] for p in s['primitives']}
         polygons=[n.shoulder_search.geometry.lanes[i]['polygon'] for i in ids if i in n.shoulder_search.geometry.lanes]+[shoulder['polygon']]
-        margin=max(.30,n.search_config.boundary_margin_m)+max(0.,float(n.p.get('pull_over.localization_uncertainty_m',0.)))
+        # The current plan is a moving sweep: use its margin plus localization.
+        margin=max(0.,n.p.get('pull_over.maneuver_sweep_margin_m', .2))
+        margin+=max(0.,float(n.p.get('pull_over.localization_uncertainty_m',0.)))
         contained=unary_union([Polygon(p) for p in polygons]).covers(footprint(pose,n.shoulder_limits,margin))
         record(safety,'full_footprint','OK' if contained else 'REJECT',
                'Current ego footprint containment in the observed road/shoulder corridor',
@@ -421,6 +427,15 @@ class NativeBridge:
                          current_plan_verified=False, planner_feasibility='not_assessed',
                          rejection_reasons=reasons)
             self.candidate_assessments.append(check)
+            if getattr(n, 'ev_pullover', False):
+                from .ev_pullover import eligible_shoulders
+                screened, _ = eligible_shoulders(n.pullover_config, [row],
+                    n.pullover_scenes(ros_now), n.shoulder_polygons())
+                from .ev_pullover import select
+                mode = select(n.pullover_config, n.pullover_entry(), screened)
+                if not screened or not mode.ready:
+                    reasons.append('not_a_classifier_eligible_shoulder_with_sufficient_time')
+                    continue
             if not row.get('accepted') or not row.get('target'):
                 if not reasons:reasons.append('geometry_and_timing_screen_not_accepted')
                 continue
@@ -473,7 +488,8 @@ class NativeBridge:
         # tick). Only the nearest passing candidate is ever selected, so check in
         # selection order and stop at the first pass: same choice, and farther
         # candidates are reported as not assessed rather than as rejected.
-        eligible.sort(key=lambda e:(e[0]['route_distance_m'],e[0]['road_lanelet_id'],e[0]['lanelet_id']))
+        eligible.sort(key=lambda e:(e[0].get('usable_start_route_distance_m', e[0]['route_distance_m']),
+                                    e[0]['route_distance_m'], e[0]['road_lanelet_id'], e[0]['lanelet_id']))
         selected = None
         for chosen, check, shoulder, distance in eligible:
             if selected is not None:
@@ -499,6 +515,9 @@ class NativeBridge:
                 continue
             check['preflight_ready'] = True
             selected = chosen
+            if getattr(n, 'ev_pullover', False):
+                from .ev_pullover import select
+                n.pullover_mode = select(n.pullover_config, n.pullover_entry(), [chosen])
         return selected
 
     def planner_feasibility(self):
@@ -531,7 +550,10 @@ class NativeBridge:
             if f.owns_maneuver:
                 if n.resume_binding != f.resume_context(o) or not f.return_context_valid(o):
                     n.clear_resume_confirmation()
-            elif not n.legacy_fallback():
+            elif not n.legacy_fallback() and not (getattr(n, 'ev_pullover', False)
+                    and n.policy.active and f.state in ('NORMAL', 'COMPLETED')):
+                # The hybrid's in-lane policy owns this confirmation; an idle
+                # native bridge must not revoke it between release and departure.
                 n.clear_resume_confirmation()
         o.resume_authorization = n.resume_binding if n.resume_confirmed else ()
         o.ego_fresh = bool(n.ego is not None and n.fresh(n.ego, n.ego_receipt, ros_now))
@@ -568,12 +590,26 @@ class NativeBridge:
         self.safety_receipt=time.monotonic()
         outcome=self.router.poll(time.monotonic())
         data=asdict(n.route) if n.route is not None else {}
-        o=NativeInput(fresh=base.valid,autonomous=base.autonomous,
+        entry=n.pullover_entry() if getattr(n, 'ev_pullover', False) else None
+        facts=getattr(entry, 'facts', None)
+        classifier_valid=bool(facts is not None and facts.valid)
+        distance=(abs(facts.s_rel) if classifier_valid and math.isfinite(facts.s_rel) else
+                  facts.distance if classifier_valid else base.distance)
+        sample_time=base.sample_time
+        if getattr(n, 'ev_pullover', False):
+            # Confirmation requires distinct accepted source samples. A new policy
+            # tick or extrapolated/coasting position is not a new V2X packet.
+            sample_time=getattr(entry, 'sample_time', None)
+            if sample_time is None:
+                sample_time=ros_now
+        o=NativeInput(fresh=classifier_valid if getattr(n, 'ev_pullover', False) else base.valid,
+            autonomous=base.autonomous,
             autonomous_available=bool(n.mode is not None and n.mode.is_autonomous_mode_available),
             context_valid=n.info is not None and not n.context_changed,
             route=data,route_identity=route_id(data) if data else '',route_version=self.route_version,
-            distance=base.distance,sample_time=base.sample_time,
-            track_generation=n.last_generation,ego_speed=base.ego_speed,
+            distance=distance,sample_time=sample_time,
+            track_generation=n.native_track_generation(),ego_speed=base.ego_speed,
+            trigger=getattr(n,'native_trigger',None),
             route_state={RouteState.SET:'SET',RouteState.ARRIVED:'ARRIVED',RouteState.UNSET:'UNSET',RouteState.CHANGING:'CHANGING'}.get(n.route_state.state,'UNKNOWN') if n.route_state else 'UNKNOWN',
             stop_observed=n.adapter.seen_status and n.adapter.own_hold,stop_accepted=n.adapter.hold_confirmed,
             release_accepted=n.adapter.released,
@@ -618,10 +654,20 @@ class NativeBridge:
         o.blocker=self.blocker
         # Passage is bound to the approach side recorded for this session's request.
         bound=self.scope if self.scope and self.scope['session']==f.session and f.owns_maneuver else None
-        self.passage=passage_evidence(n.motion,f.c.yield_radius_m,(bound['approach_side'] or 'unknown') if bound else None)
-        if f.state in ('WAITING_FOR_AMBULANCE','RESTORING_MISSION','ENGAGING') and f.owns_maneuver:
-            self.passage=self.parked_passage(ros_now)
-        o.passed_evidence=self.passage['passed']
+        if getattr(n, 'ev_pullover', False):
+            passed=n.pullover_passage_ok()
+            self.passage=dict(passed=bool(passed), direction=None,
+                              reason='' if passed else 'classifier_not_clear', method='EmergencyVehicleObservation')
+        else:
+            self.passage=passage_evidence(n.motion,f.c.yield_radius_m,(bound['approach_side'] or 'unknown') if bound else None)
+            if f.state in ('WAITING_FOR_AMBULANCE','RESTORING_MISSION','ENGAGING') and f.owns_maneuver:
+                self.passage=self.parked_passage(ros_now)
+        # Classifier pull-over mode: passage also needs the classifier's clear (no
+        # vehicle asks for a yield; the yield vehicle is no longer a yield class, is
+        # beyond the release distance and its track is not unreliable).
+        o.passed_evidence=bool(self.passage['passed'] and n.pullover_passage_ok())
+        if self.passage['passed'] and not o.passed_evidence:
+            self.passage=dict(self.passage,passed=False,reason='classifier_not_clear')
         _,_,rate=self.range_and_opening_rate(ros_now)
         o.opening_rate_mps=rate if rate is not None else math.nan
         if not n.fresh(n.ego,n.ego_receipt,ros_now):
@@ -670,12 +716,12 @@ class NativeBridge:
         road_margin=n.search_config.road_side_margin_m   # shoulder containment only
         # Moving maneuver sweep (refuge entry/exit) against the road+refuge corridor:
         # Goal Planner's turn-in brought the front corner 0.25 m from the refuge's
-        # outer edge (2026-11-17). Never larger than the parked/footprint margin.
+        # outer edge (2026-11-17). Honor the configured sweep margin without capping it.
         # Localization budget (safety review 2026-12-03): every live-footprint and
         # swept-path margin adds pull_over.localization_uncertainty_m (0 in the
         # planning simulator, whose localization is exact).
         localization=max(0.,float(p.get('pull_over.localization_uncertainty_m',0.)))
-        sweep_margin=min(margin,max(0.,p['pull_over.maneuver_sweep_margin_m']))+localization
+        sweep_margin=max(0.,p['pull_over.maneuver_sweep_margin_m'])+localization
         o.inside_shoulder=covered(pose,shoulder['polygon'],limits,margin,road_margin)
         try:
             gx,gy,_,_=pose_tuple(data['goal_pose'])
@@ -736,7 +782,7 @@ class NativeBridge:
                     if extra<=f.c.modified_goal_untimed_extra_m:
                         timing=dict(ok=True,reason='within_untimed_extra_of_timed_goal',extra_m=round(extra,3),
                                     distance_m=None,required_s=None,available_s=None)
-                    elif (n.motion or {}).get('reliable') is not True:
+                    elif (self.classifier_motion() or {}).get('reliable') is not True:
                         # Relative motion is deliberately unreliable e.g. while the
                         # ambulance crosses an intersection: no evidence of danger.
                         # Window/containment/ownership still hold; the straight-line
@@ -797,7 +843,8 @@ class NativeBridge:
         # parked, waiting) the parked/footprint margin. Returning from a shoulder
         # end the ego passed 0.25 m from an unmapped wedge and the 0.3 m check
         # ended the departure with no grace (edney_fhwa, 2026-12-03).
-        moving=f.state in MANEUVER_STATES
+        moving=(f.state in MANEUVER_STATES or (f.state == 'REQUESTING_PULL_OVER'
+                and math.isfinite(o.ego_speed) and abs(o.ego_speed) >= f.c.stopped_speed_mps))
         corridor_margin=sweep_margin if moving else margin+localization
         contained=unary_union([Polygon(poly) for poly in polygons]).covers(footprint(pose,limits,corridor_margin))
         record(safety,'full_footprint','OK' if contained else 'REJECT','Current ego full-footprint corridor containment',
@@ -907,6 +954,14 @@ class NativeBridge:
         self.observation=self.make_input(ros_now,base)
         previous=(self.policy.state,self.policy.reason)
         intent=self.policy.step(time.monotonic(),self.observation)
+        if (getattr(self.node, 'ev_pullover', False) and previous[0] == 'REQUESTING_PULL_OVER'
+                and self.policy.state == 'FALLBACK_STOP'
+                and not getattr(self.policy, 'lateral_move_started', False)):
+            from dataclasses import replace
+            from .ev_pullover import IN_LANE
+            why = 'fallback: '+self.policy.reason
+            self.node.pullover_mode = replace(self.node.pullover_mode, mode=IN_LANE, reason=why,
+                                              text='IN-LANE: '+why, ready=False)
         restore_progress=(previous[0]==self.policy.state=='FALLBACK_STOP'
                           and getattr(self.policy,'fallback_restore',None) is not None)
         if (self.policy.state in FAILURE_STATES and (self.policy.state,self.policy.reason)!=previous
@@ -1037,6 +1092,8 @@ class NativeBridge:
                 recover_step=f.recover_step if f.state=='RECOVERING' else None,
                 return_anchor_id=f.return_anchor),
             trajectory_verified=self.observation.trajectory_verified,inside_shoulder=self.observation.inside_shoulder,
+            inside_return_road=self.observation.inside_return_road,
+            movement_confirmed=self.observation.movement_confirmed,
             approach_verified=self.observation.approach_verified,
             goal_refinement=self.goal_refinement,
             goal_arc_m=self.observation.goal_arc_m if math.isfinite(self.observation.goal_arc_m) else None,

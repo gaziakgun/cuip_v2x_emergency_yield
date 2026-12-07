@@ -453,6 +453,27 @@ def test_native_confirmation_service_only_grants_bound_permission(boundary,monke
     assert status['resume_confirmation_required'] and status['resume_confirmed']
 
 
+def test_classifier_confirmation_does_not_require_legacy_srm_tracker(boundary,monkeypatch):
+    from types import SimpleNamespace
+    from test_phase1_readiness import ready_node
+    node=ready_node(boundary)
+    node.p['execute_actions']=True
+    node.ev_pullover=True
+    node.ev_decision=SimpleNamespace(clear=True)
+    node.pullover_mode=SimpleNamespace(mode='IN_LANE')
+    node.ev_available=lambda:True
+    node.ev_release_block=lambda:False
+    node.pullover_entry=lambda:None  # BSM clearance remains after the legacy SRM timeout.
+    node.policy.active=True
+    node.policy.state='WAITING_FOR_AMBULANCE'
+    node.policy.passed=True
+    node.release_checks_ready=False
+    monkeypatch.setattr(type(node.adapter),'hold_confirmed',property(lambda self:True))
+    node.routing_settled=lambda:True
+    node.count_publishers=lambda topic:1
+    assert confirm(node).success
+
+
 @pytest.mark.parametrize('fault',['state','clearance','hold','stop_pending','stop_unknown',
     'route_pending','route_unknown','plan','route','mode','context','generation','moving','dry_run'])
 def test_native_confirmation_service_rejects_invalid_or_uncertain_context(boundary,monkeypatch,fault):
@@ -1008,8 +1029,9 @@ def test_live_footprint_uses_the_sweep_margin_only_while_driving_the_maneuver(bo
     assert record['evidence']['margin_m']==(.2 if contained else .3)
 
 
-@pytest.mark.parametrize('state',['ENGAGING','WAITING_FOR_AMBULANCE'])
-def test_live_footprint_margin_adds_the_localization_budget(boundary,state):
+@pytest.mark.parametrize('state,speed,expected',[('ENGAGING',0.,.3),
+    ('WAITING_FOR_AMBULANCE',0.,.4), ('REQUESTING_PULL_OVER',3.,.3), ('REQUESTING_PULL_OVER',0.,.4)])
+def test_live_footprint_margin_adds_the_localization_budget(boundary,state,speed,expected):
     """Safety review 2026-12-03: margin = sweep (or parked) margin + localization
     uncertainty. The 0.24 m pose inside the bare 0.2 m sweep margin is rejected
     with the default 0.1 m budget."""
@@ -1020,12 +1042,13 @@ def test_live_footprint_margin_adds_the_localization_budget(boundary,state):
     ego=copy.deepcopy(node.ego);ego.pose.pose.position.x=60.;ego.pose.pose.position.y=.24
     node.on_ego(ego)
     node.native.policy.state=state
+    base.ego_speed=speed
     node.native.make_input(1.,base)
     check=node.native.runtime_safety['safety_checks']['full_footprint']
     record=next(v for v in [check]+check.get('validations',[])
                 if v.get('reason')=='Current ego full-footprint corridor containment')
     assert record['status']=='REJECT'
-    assert record['evidence']['margin_m']==pytest.approx(.3 if state=='ENGAGING' else .4)
+    assert record['evidence']['margin_m']==pytest.approx(expected)
     assert record['evidence']['localization_uncertainty_m']==.1
 
 

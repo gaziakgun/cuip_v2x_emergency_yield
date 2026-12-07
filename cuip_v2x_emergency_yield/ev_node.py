@@ -1,8 +1,9 @@
 """ROS glue of the emergency-vehicle classifier for EmergencyYieldNode (mixin).
 
 Enabled by ``ev_classifier.enabled`` (default false: the node keeps the
-single-station distance policy unchanged). In-lane mode only on this branch;
-startup is refused together with native pull-over.
+single-station distance policy unchanged). With ``pullover.enabled`` each yield
+chooses the native pull-over or the in-lane stop (pullover_node.py); native
+pull-over without ``pullover.enabled`` is refused with the classifier.
 
 Inputs: /v2x/bsm (primary) and /v2x/srm (all monitored stations), decoded only by
 the adapters (bsm_adapter.py, srm_adapter.py) into EmergencyVehicleObservation and
@@ -76,7 +77,7 @@ def ev_defaults():
          'host_clock_check': 'auto', 'host_max_clock_offset_s': .05, 'host_clock_period_s': 10.,
          'max_extrapolation_s': 1., 'lost_forget_s': 10.,
          'relevance.lookback_m': 1500., 'relevance.lookahead_m': 1500.,
-         'trigger_mode': 'distance', 'trigger_time_in_lane_s': 15., 'trigger_time_pullover_s': 31., 'max_trigger_distance_m': 1500.,
+         'trigger_mode': 'distance', 'trigger_time_in_lane_s': 15., 'trigger_time_pullover_s': 75., 'max_trigger_distance_m': 1500.,
          'oncoming.enabled': False, 'trigger_time_oncoming_s': 15., 'oncoming.max_undivided_gap_m': .5,
          'oncoming.shift_lead_s': 8.,
          'oncoming.right_bias_enabled': True, 'oncoming.right_bias_margin_m': .2,
@@ -86,6 +87,8 @@ def ev_defaults():
          'multilane.enabled': False, 'multilane.lane_change_timeout_s': 12.,
          'multilane.min_tau_for_lane_change_s': 12.,
          'bsm_topic': '/v2x/bsm'}
+    from .pullover_node import PULLOVER_DEFAULTS
+    d.update(PULLOVER_DEFAULTS)
     for key, value in InputConfig().__dict__.items():
         d[INPUT_KEYS.get(key, 'input.'+key)] = value
     t = TimeConfig()
@@ -159,13 +162,13 @@ class EvNodeMixin:
         self.input_stats = InputStats()
         if not self.ev_enabled:
             return
-        if self.p['native_pull_over.enabled']:
-            raise ValueError('ev_classifier.enabled supports the in-lane yield only on this branch; '
-                             'disable native_pull_over.enabled')
+        if self.p['native_pull_over.enabled'] and not self.p['pullover.enabled']:
+            raise ValueError('with ev_classifier.enabled the native pull-over runs only as the classifier\'s '
+                             'pull-over mode: set pullover.enabled true, or disable native_pull_over.enabled')
         p = self.p
         self.ev_trigger_config = TriggerConfig(
-            # In-lane yield only on this branch: trigger_time_pullover_s is declared for the
-            # pull-over mode and unused until that branch is rebased.
+            # In-lane trigger; the pull-over mode (pullover.enabled, trigger_time_pullover_s)
+            # is decided per yield in ev_pullover.py.
             trigger_mode=p['trigger_mode'], trigger_time_s=float(p['trigger_time_in_lane_s']),
             max_trigger_distance_m=float(p['max_trigger_distance_m']),
             yield_trigger_distance_m=float(p['yield_trigger_distance_m']),
@@ -279,6 +282,13 @@ class EvNodeMixin:
         if not self.ev_enabled:
             return
         from .route_geometry import RouteCorridor
+        # The temporary shoulder route is a planner command. Classify V2X traffic
+        # against the saved mission through its clear/set/return lifecycle.
+        native = getattr(self, 'native', None)
+        if (getattr(self, 'ev_pullover', False) and native is not None
+                and native.policy.active and native.policy.mission is not None
+                and self.ev.corridor is not None):
+            return
         if self.lane_graph is None:
             self.ev.set_corridor(None, self.lane_graph_error)
             return
@@ -362,10 +372,11 @@ class EvNodeMixin:
             p, v = self.ego.pose.pose.position, self.ego.twist.twist.linear
             if all(math.isfinite(a) for a in (p.x, p.y, v.x, v.y)):
                 ego_xy, ego_speed = (p.x, p.y), math.hypot(v.x, v.y)
-        if not self.policy.active:
+        yield_active = self.yield_active_any()
+        if not yield_active:
             self.yield_station = None
         suppressed = self.retrigger.station_id if self.retrigger.active else None
-        decision = self.ev.step(now, time.monotonic(), ego_xy, ego_speed, self.policy.active,
+        decision = self.ev.step(now, time.monotonic(), ego_xy, ego_speed, yield_active,
                                 self.yield_station, suppressed)
         for t, sid, old, new, why in self.ev.events:
             self.get_logger().info(f'EV station {sid}: {old} -> {new} ({why})')
@@ -388,7 +399,7 @@ class EvNodeMixin:
         if not self.ev_available():
             # Fail-safe: the distance rule over the nearest live station.
             focus = self.nearest_station(now, ego_xy)
-        if self.policy.active and self.yield_station is not None:
+        if yield_active and self.yield_station is not None:
             focus = self.yield_station
         self.focus_station = focus
         st = self.ev.station(focus) if focus is not None else None
@@ -589,7 +600,8 @@ class EvNodeMixin:
             return dict(enabled=False)
         status = self.ev.status(time.monotonic())
         lane = self.ev.ego_proj.lane_id if self.ev.ego_proj else None
-        status.update(lateral_offset_m=self.lateral_offset, lateral_kind=self.lateral_kind,
+        status.update(ego_lateral_offset_m=(round(self.ev.ego_proj.d, 3) if self.ev.ego_proj else None),
+                      lateral_offset_m=self.lateral_offset, lateral_kind=self.lateral_kind,
                       yield_class=self.yield_class, lane_change=dict(self.lane_change),
                       move_over_lane_change=dict(getattr(self, 'move_over_lc', {})))
         status.update(enabled=True, trigger_mode=self.p['trigger_mode'],

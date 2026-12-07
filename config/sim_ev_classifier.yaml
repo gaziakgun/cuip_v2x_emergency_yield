@@ -1,7 +1,7 @@
-# SIMULATION profile (planning simulator): in-lane Emergency Yield with the
-# emergency-vehicle classifier (EV_CLASSIFIER.md). Not for the vehicle: the
-# vehicle profiles keep ev_classifier.enabled false (code default) until the
-# classifier is validated there. Start with launch/emergency_yield.launch.py
+# SIMULATION profile (planning simulator): Emergency Yield classifier with per-yield
+# pull-over or in-lane mode. Pull-over is enabled only for simulation; every vehicle
+# only this sim profile enables pullover.enabled. Vehicle profiles keep it false. Start with
+# launch/emergency_yield.launch.py
 # params_file:=<this file> execute_actions:=true.
 /**:
   ros__parameters:
@@ -49,11 +49,26 @@
     retrigger:
       srm_silence_s: 10.0
     native_pull_over:
-      enabled: false
-      dry_run: true
-      route_actions_enabled: false
+      enabled: true
+      dry_run: false
+      route_actions_enabled: true
+      auto_resume_after_pass: true
+    pullover:
+      enabled: true
+      oncoming_enabled: false
+      scene_clearance_m: 30.0
     pull_over:
-      enabled: false
+      enabled: true
+      max_shoulder_distance_m: 100.0
+      approach_speed_mps: 3.0
+      # Planning simulator add_measurement_noise=false (verified read-only).
+      # Exact simulator poses: keep the 0.2 m sweep margin plus zero localization
+      # uncertainty. General default remains 0.1 m; never use this profile on a vehicle.
+      localization_uncertainty_m: 0.0
+      target_distance_policy: goal_planner_request
+      # Read-only sim model/planner limits; these Autoware files are never modified.
+      vehicle_info_file: /home/gazi/cuip_aai_ws/install/pacifica_vehicle_description/share/pacifica_vehicle_description/config/vehicle_info.param.yaml
+      planner_parameters_file: /home/gazi/cuip_aai_ws/install/autoware_launch/share/autoware_launch/config/planning/scenario_planning/lane_driving/behavior_planning/behavior_path_planner/goal_planner/goal_planner.param.yaml
     # ---------------- emergency-vehicle classifier (ev_node.py) ----------------
     ev_classifier:
       enabled: true
@@ -119,7 +134,7 @@
     # (a) behind: trigger on tau = gap / v_ambulance (time) or the radius (distance).
     trigger_mode: time
     trigger_time_in_lane_s: 15.0    # sweep 2026-12-03: smallest grid tau with >= 2 s margin before 50 m (ego 5/11, amb 10/15/20)
-    trigger_time_pullover_s: 31.0   # provisional (t_stop + 2 s, design doc); unused until the pull-over branch is rebased
+    trigger_time_pullover_s: 75.0   # sim sweep candidate; 750 m / 10 m/s gives tau 75 s
     max_trigger_distance_m: 1500.0
     relevance:
       corridor_half_width_m: 8.0

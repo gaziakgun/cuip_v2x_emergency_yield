@@ -66,7 +66,7 @@ def test_node_mode_priority():
     assert m(srm_hold=True, known=True) == hb.MONITORING          # the hold only exists during a yield
     assert set(hb.NON_PROTECTIVE) == {hb.IDLE, hb.MONITORING, hb.INHIBITED}
     assert set(hb.PROTECTIVE) == {hb.STOPPING, hb.WAITING, hb.RESUMING, hb.HOLD, hb.YIELD_ACTIVE, hb.SCENE,
-                                  hb.APPROACHING}
+                                  hb.APPROACHING, hb.PULLING_OVER, hb.ON_SHOULDER, hb.RETURNING}
 
 
 def test_legacy_approaching():
@@ -511,3 +511,20 @@ def test_supervisor_terminate_ignores_further_signals(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         yield_supervisor.terminate(signal.SIGINT, None)
     assert handlers == {signal.SIGINT: signal.SIG_IGN, signal.SIGTERM: signal.SIG_IGN}
+
+
+@pytest.mark.parametrize('mode', hb.PULLOVER_MODES)
+def test_interrupted_pull_over_keeps_alarm_and_watchdog_stop_until_operator_route_recovery(mode):
+    w = dog()
+    w.heartbeat(0., beat(mode))
+    assert w.step(.6) is True
+    assert w.status(.6)['pullover_interrupted']
+    w.gate([hb.WATCHDOG_SOURCE, hb.YIELD_SOURCE])
+    # A fresh process can adopt a stop, but it has lost the original route.
+    for t in (13., 14., 15., 30.):
+        w.heartbeat(t, beat(hb.STOPPING, pid=200, own_stop=True))
+        assert w.step(t) is True
+        assert w.status(t)['alarm']
+    assert w.reset(31.)
+    assert not w.status(31.)['pullover_interrupted']
+    assert w.step(31.) is False

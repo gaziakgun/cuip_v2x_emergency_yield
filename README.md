@@ -38,22 +38,21 @@ the design record; paths to `validation/`, `scripts/run_integration.sh` and
 
 The default-disabled native pull-over lifecycle, typed Autoware routing adapter,
 dry-run guarantees and current ARRIVED/clearance blockers are documented in
-[NATIVE_PULL_OVER.md](NATIVE_PULL_OVER.md). Native integration is implemented but
-has not been deployed or validated as a complete live CARLA maneuver.
+[NATIVE_PULL_OVER.md](NATIVE_PULL_OVER.md). Native route actions remain disabled in
+vehicle profiles. This branch adds per-yield classifier pull-over to the simulator
+profile only; its live simulator sweep and scenario runs are recorded in design
+document section 15 before freeze.
 
-Optional right-shoulder identification, timing/footprint screening and RViz
-diagnostics are now available, disabled by default. See
-[SHOULDER_PULL_OVER.md](SHOULDER_PULL_OVER.md) for the inspected native Autoware
-capabilities, launch commands, tests and current blockers. Physical pull-over and
-pull-out are not implemented or demonstrated; the live active Lanelet2 map
-inspected on 2026-10-30 contained zero road-shoulder lanelets. The previous
-controlled-stop behavior remains the default. The historical `left_side`
-observation below has been superseded by a live `right_side` parameter reading.
+Right-shoulder identification, footprint screening and RViz diagnostics are
+available. See [SHOULDER_PULL_OVER.md](SHOULDER_PULL_OVER.md) for native Autoware
+capabilities and the historical screening validation. The default and all vehicle
+profiles retain the existing controlled-stop behavior; `pullover.enabled` is false
+in every vehicle profile.
 
-This package consumes the existing `/v2x/srm` (`std_msgs/msg/String`) and provides
-automatic **radius entry → controlled stop → wait → radius exit → release own stop** on an
-unchanged active Autoware route. It does not implement or claim shoulder driving.
-The existing ambulance services and SRM schema are preserved.
+The legacy distance policy consumes `/v2x/srm` (`std_msgs/msg/String`). The optional
+emergency-vehicle classifier consumes `/v2x/bsm` as primary input and `/v2x/srm` as
+fallback, through `EmergencyVehicleObservation`. In the sim profile, each yield
+selects an in-lane stop or a native shoulder pull-over from that fused observation.
 
 ## Inspected deployment (2026-10-16)
 
@@ -427,7 +426,6 @@ factor (seen in the planning simulator, universe 95a63318c).
   selector falls back to the next limit or its default. Never send a clear for a
   sender that has no entry.
 
-<<<<<<< HEAD
 - Standstill latch (EV classifier): once the node has published 0 m/s, it keeps 0
   until the computed limit reaches 1 m/s (`follow_policy.standstill_latch`). Stop
   limits are 0 below 0.5 m/s, and at standstill BSM position noise toggled them
@@ -518,6 +516,22 @@ ego if the yield node dies while it was protecting the ego.
   8.3 s and 51.2 m in-lane). Future item: escalate to a harder stop based on the
   distance to the last known hazard.
 
+### Pull-over watchdog and partial-shift recovery (operator)
+
+The heartbeat uses `pulling_over`, `on_shoulder` (including the wait on the shoulder),
+and `returning`. If the node dies in any of these modes, the supervisor alarms and
+requests a stop. It holds in place and never starts a return. Check the supervisor
+alarm, last heartbeat mode and scene; keep the vehicle stopped and take it out of
+autonomous mode. Restore the original route only at standstill, verify the route and
+local plan, then use the documented watchdog recovery sequence below. Do not clear
+the supervisor stop before that verification.
+
+If the pull-over falls back after the lateral shift has started (native `FALLBACK_STOP`,
+the former run d case), it holds at the current position for the operator. Do not use
+Start Planner to return automatically. At standstill, inspect the vehicle pose, original
+route and shoulder/road clearance, restore the original route under STOP mode, verify
+the plan, then recover the stop as an operator action.
+
 ### Recovery after a watchdog stop (operator)
 
 1. Check the scene: where the emergency vehicle is, whether it has passed, and
@@ -574,7 +588,7 @@ gate, so the ego stops (or stays stopped) even without the watchdog; the watchdo
 adds the alarm and its own source. While approaching, only the watchdog stops the
 ego. The MRM state stayed NORMAL in every run; the only ERROR on `/diagnostics` was
 the watchdog's own.
-=======
+
 ## Shoulder eligibility (pull-over refuges)
 
 The map observer (`src/map_observer.cpp`) publishes raw lanelet2 facts; the policy
@@ -608,7 +622,6 @@ a `turn_direction` tag (including `straight`); on edney_fhwa that left no should
 | `rejected_boundary_types` | `[road_border, curbstone, guard_rail, wall, fence, virtual, keepout, stop_line, zebra_marking, pedestrian_marking, bike_marking]` |
 | `rejected_turn_directions` | `[left, right]` (`straight` cannot be listed) |
 | `intersection_clearance_m` | 10.0 |
->>>>>>> feature/pullover-native
 
 ## Build and run
 

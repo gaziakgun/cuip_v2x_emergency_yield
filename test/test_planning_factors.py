@@ -191,7 +191,14 @@ def test_steering_specs():
     lc = pf.steering_spec(entry('BEHIND_APPROACHING', -300., 20.), 19, pf.CLASSIFIER, 'lane_change', 0., 60.)
     assert lc.behavior == 'SHIFT_RIGHT' and lc.detail.endswith(': moving to the rightmost lane')
     with pytest.raises(ValueError):
-        pf.steering_spec(e, 21, pf.CLASSIFIER, 'pull_over', 0., 1.)
+        pf.steering_spec(e, 21, pf.CLASSIFIER, 'park', 0., 1.)
+    # Classifier pull-over mode: the maneuver onto the shoulder and the return.
+    po = pf.steering_spec(entry('BEHIND_APPROACHING', -300., 20.), 19, pf.CLASSIFIER, 'pull_over', -3.5, 62.,
+                          text='PULL OVER: shoulder 2011728, 62 m ahead')
+    assert po.behavior == 'SHIFT_RIGHT' and po.detail.startswith('PULL OVER: shoulder 2011728, 62 m ahead; ')
+    assert po.shift_end_m == 62.
+    back = pf.steering_spec(entry('AHEAD_MOVING', 300., 20.), 19, pf.CLASSIFIER, 'return', 3.5, 40.)
+    assert back.behavior == 'SHIFT_LEFT' and back.detail.startswith('RETURN to the lane and the original route')
 
 
 def test_node_steering_factor_for_own_lateral_offset(boundary):

@@ -193,6 +193,11 @@ class NativeInput:
     # Replaces only the passage/radius evidence; ownership, standstill, route
     # and plan checks still apply.
     yield_cleared: bool = False
+    # Emergency-vehicle classifier pull-over mode (ev_pullover.py): None keeps the
+    # distance rule (yield radius) for starting a pull-over; True / False is the
+    # classifier's per-yield mode decision (start / do not start). Passage, critical
+    # distance and every other check are unchanged.
+    trigger: object = None
 
 
 @dataclass(frozen=True)
@@ -228,6 +233,8 @@ class NativePullOver:
         self.prearrival_stop_requested = False
         self.arrived = False
         self.inlane_resume = False
+        self.lateral_move_started = False
+        self.operator_hold = False
         self.return_anchor = self.clear_since = None
         self.restore_step = self.engage_step = None
         self.fallback_restore = None
@@ -248,6 +255,8 @@ class NativePullOver:
 
     def transition(self, state, reason, now):
         assert state in STATES
+        if state in ('PULLING_OVER', 'RETURNING', 'ENGAGING') and not self.inlane_resume:
+            self.lateral_move_started = True
         self.state, self.reason, self.entered = state, reason, now
         self.plan_lost_since = None
 
@@ -256,6 +265,9 @@ class NativePullOver:
             self.fallback_restore = None
             self.fallback_still_since = None
             self.fallback_clear_attempts = 0
+        if getattr(self, 'lateral_move_started', False):
+            self.operator_hold = True
+            reason += '; maneuver interrupted: hold in place for operator, no automatic return'
         self.transition('ERROR' if error else 'FALLBACK_STOP', reason, now)
         return Intent('request_stop')
 
@@ -369,6 +381,7 @@ class NativePullOver:
         if not self.auto_resume:
             return hold
         measured = bool(o.fresh and o.track_generation == self.generation
+                        and (o.trigger is None or o.passed_evidence)
                         and math.isfinite(o.distance) and o.distance > self.c.yield_radius_m)
         granted = bool(o.yield_cleared and (o.fresh or o.srm_hold))
         clear = bool((measured or granted) and o.context_valid
@@ -387,6 +400,9 @@ class NativePullOver:
                 return hold
         if (o.route_identity != self.owned_route_id or not o.route_verified):
             return self.fail('restored original mission lost before the in-lane release', now, True)
+        if o.trigger is not None and not (o.path_verified and o.trajectory_verified):
+            self.reason = 'in-lane fallback: original mission restored; holding until its plan is verified'
+            return hold
         self.transition('ENGAGING', 'ambulance clear of the yield radius; original mission already restored, '
                         'releasing the own hold', now)
         self.engage_step = 'release'
@@ -519,6 +535,8 @@ class NativePullOver:
         return Intent()
 
     def _finish_recovery(self, now):
+        self.lateral_move_started = False
+        self.operator_hold = False
         self.mission = self.candidate = self.owned_route_id = None
         self.route_attempted = self.release_requested = False
         self.prearrival_stop_requested = self.arrived = self.inlane_resume = False
@@ -583,6 +601,14 @@ class NativePullOver:
                 # the original-mission plan must be verified first.
                 if not (o.path_verified and o.trajectory_verified):
                     if waited > self.c.planning_timeout_s:
+                        if o.trigger is not None:
+                            # This ego never shifted. Retain the restored-route hold
+                            # and retry only after a verified plan; no return maneuver
+                            # or repeated routing is required.
+                            self.transition('FALLBACK_STOP', 'in-lane fallback: restored route plan unavailable; holding', now)
+                            self.fallback_restore = 'done'
+                            self.clear_since = None
+                            return hold
                         return self.fail('automatic resume: return plan not verified in time', now, True)
                     self.reason = 'original mission restored; awaiting a verified plan before releasing'
                     return hold
@@ -701,6 +727,34 @@ class NativePullOver:
             and o.stop_observed and o.stop_accepted and not o.stop_pending
             and math.isfinite(o.ego_speed) and abs(o.ego_speed) < self.c.stopped_speed_mps)
 
+    def _reset_for_new_yield(self, now):
+        self.lateral_move_started = False
+        self.operator_hold = False
+        self.mission = self.candidate = self.owned_route_id = None
+        self.route_attempted = self.release_requested = False
+        self.prearrival_stop_requested = False
+        self.arrived = False
+        self.inlane_resume = False
+        self.return_anchor = self.clear_since = None
+        self.pass_sample = self.stop_since = self.route_requested_at = None
+        self.transition('NORMAL', 'new approach requires fresh confirmation', now)
+        self.trigger_sample = None
+
+    def _triggered(self, o):
+        return bool(o.trigger) if o.trigger is not None else o.distance <= self.c.yield_radius_m
+
+    def abort_to_in_lane(self, reason, now):
+        """Classifier mode: abandon a pull-over that has not started its lateral
+        move (EVALUATING / REQUESTING_PULL_OVER) for the in-lane stop. Not an
+        ERROR: a requested route is restored in place (FALLBACK_STOP restore)."""
+        if self.state == 'EVALUATING':
+            self.trigger_sample = self.decision_since = None
+            self.transition('NORMAL', 'pull-over abandoned before any request: '+reason, now)
+            return Intent()
+        if self.state == 'REQUESTING_PULL_OVER':
+            return self.fail('pull-over abandoned before the lateral move: '+reason, now)
+        raise ValueError('abort_to_in_lane only before the lateral move, not in '+self.state)
+
     def step(self, now, o):
         result = self._step(now, o)
         self.last_intent = result
@@ -715,6 +769,15 @@ class NativePullOver:
         if self.state == 'RECOVERING':
             return self._recover(now, o)
         if self.state == 'COMPLETED':
+            if o.trigger is not None:
+                # Classifier mode: a new yield is decided upstream (re-trigger
+                # suppression, class and time trigger); start over only for one.
+                if not o.trigger:
+                    if self.arrived and self.release_requested and o.stop_observed and not o.stop_pending:
+                        return Intent('release_stop')
+                    return Intent()
+                self._reset_for_new_yield(now)
+                return Intent()
             # A repeated packet cannot restart the just-completed intervention.
             if o.fresh and o.distance <= self.c.yield_radius_m and not o.passed_evidence:
                 # The ambulance of the completed encounter (same SRM acquisition)
@@ -726,28 +789,22 @@ class NativePullOver:
                     self.reason = ('completed encounter: the same ambulance is inside the radius '
                                    'but not approaching; no new yield')
                     return Intent()
-                self.mission = self.candidate = self.owned_route_id = None
-                self.route_attempted = self.release_requested = False
-                self.prearrival_stop_requested = False
-                self.arrived = False
-                self.inlane_resume = False
-                self.return_anchor = self.clear_since = None
-                self.pass_sample = self.stop_since = self.route_requested_at = None
-                self.transition('NORMAL', 'new approach requires fresh confirmation', now)
-                self.trigger_sample = None
+                self._reset_for_new_yield(now)
                 return Intent()
             # After an arrival the own hold is released until it is gone; the
             # ego cannot move: ARRIVED route and STOP mode (checked by the node).
             if self.arrived and self.release_requested and o.stop_observed and not o.stop_pending:
                 return Intent('release_stop')
             return Intent()
+        if self.state in ('ERROR', 'FALLBACK_STOP') and getattr(self, 'operator_hold', False):
+            return Intent('request_stop')
         if self.state == 'FALLBACK_STOP' and self.route_attempted and self.mission is not None:
             return self._fallback_resume(now, o)
         if self.state in ('ERROR', 'FALLBACK_STOP'):
             return Intent('request_stop')
         if self.state == 'NORMAL':
             if (o.fresh and o.autonomous and o.route_state == 'SET' and
-                    math.isfinite(o.distance) and o.distance <= self.c.yield_radius_m):
+                    math.isfinite(o.distance) and self._triggered(o)):
                 if (o.existing_hold or o.stop_pending or o.stop_unknown or
                     o.routing_pending or o.routing_unknown or o.other_stop):
                     return self.fail('pre-existing stop or unsettled routing requires investigation', now, True)
@@ -757,7 +814,7 @@ class NativePullOver:
             return Intent()
         if self.state == 'EVALUATING':
             if (not o.fresh or not o.autonomous or
-                    o.distance > self.c.yield_radius_m or o.track_generation != self.generation):
+                    not self._triggered(o) or o.track_generation != self.generation):
                 self.trigger_sample = self.decision_since = None
                 self.transition('NORMAL', 'confirmation lost; no route requested', now)
                 return Intent()
@@ -780,6 +837,9 @@ class NativePullOver:
                     self.reason = 'awaiting a cycle with complete evidence: '+(o.blocker or 'unverified candidate')
                     return Intent()
                 self.decision_since = None
+                if o.trigger is not None:
+                    self.abort_to_in_lane(o.blocker or 'no verified safe candidate/planner/return contract', now)
+                    return Intent()
                 return self.fail(o.blocker or 'no verified safe candidate/planner/return contract', now)
             if (o.existing_hold or o.stop_pending or o.stop_unknown or
                     o.routing_pending or o.routing_unknown or o.other_stop):

@@ -741,7 +741,8 @@ class EvCoordinator:
             if cls == 'BEHIND_NOT_CLOSING' and sid in self.move_over.passed:
                 trigger = False
             e = Entry(sid, cls, f, trigger, tau, why, suppressed=(sid == suppressed),
-                      move_over=self.mo_config.enabled)
+                      move_over=self.mo_config.enabled, settled=settled,
+                      sample_time=track.time, coasting=st.inputs.coasting())
             e.unreliable = st.inputs.unreliable
             e.unconfirmed = st.unconfirmed
             e.flags = st.inputs.flags() + ([f'unconfirmed: {e.unconfirmed}'] if e.unconfirmed else [])

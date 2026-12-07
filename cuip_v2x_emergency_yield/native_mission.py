@@ -60,6 +60,24 @@ def valid_pose(pose):
         return False
 
 
+def same_goal(published, expected):
+    """Exact destination coordinates, equivalent orientation at float32 precision.
+
+    Autoware's tf2 conversion rounds a restored quaternion through float32
+    (observed yaw change 1.2e-8 rad). Normalize only for comparison; the saved
+    mission and outgoing request retain the original values.
+    """
+    if not valid_pose(published) or not valid_pose(expected):
+        return False
+    if published['position'] != expected['position']:
+        return False
+    a=[published['orientation'][k] for k in ('x','y','z','w')]
+    b=[expected['orientation'][k] for k in ('x','y','z','w')]
+    na,nb=math.sqrt(sum(v*v for v in a)),math.sqrt(sum(v*v for v in b))
+    sign=1. if sum(x*y for x,y in zip(a,b)) >= 0 else -1.
+    return max(abs(x/na-sign*y/nb) for x,y in zip(a,b)) <= 2.**-23
+
+
 @dataclass(frozen=True)
 class Mission:
     # Serialized bytes prevent mutations through aliases to a ROS message or dict.
@@ -102,7 +120,7 @@ class Mission:
 
     def matches_return(self, route, road_id):
         expected = self.remaining(road_id)
-        return (route.get('goal_pose') == expected['goal'] and
+        return (same_goal(route.get('goal_pose', {}), expected['goal']) and
                 same_segments(route.get('segments'), expected['segments']) and
                 bool(route.get('allow_modification', False)) == expected['allow_goal_modification'])
 

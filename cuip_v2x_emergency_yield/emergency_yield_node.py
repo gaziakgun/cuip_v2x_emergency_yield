@@ -34,6 +34,8 @@ from .yield_decision import Config, Observation
 from .srm_hold import SrmHoldConfig, SrmHoldPolicy, classify as classify_ambulance
 from .retrigger import RetriggerConfig, RetriggerSuppression
 from .ev_node import EV_INPUT_QUEUE_DEPTH, EvNodeMixin
+from .pullover_node import PulloverNodeMixin
+from .ev_pullover import classifier_motion
 from . import planning_factors as pf
 from .autoware_adapter import AutowareAdapter
 from . import heartbeat as hb
@@ -63,7 +65,7 @@ NATIVE_HOLD_STATES = ('REQUESTING_PULL_OVER', 'PULLING_OVER', 'WAITING_FOR_AMBUL
                       'RESTORING_MISSION', 'ENGAGING')
 
 
-class EmergencyYieldNode(EvNodeMixin, Node):
+class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
     def __init__(self):
         super().__init__('emergency_yield')
         defaults = dict(Config().__dict__, srm_topic='/v2x/srm', station_id=19,
@@ -151,7 +153,10 @@ class EmergencyYieldNode(EvNodeMixin, Node):
             policy_config.update(yield_trigger_distance_m=self.p['pull_over.detection_distance_m'],
                                  yield_release_distance_m=self.p['pull_over.detection_distance_m'],
                                  yield_confirmation_s=self.p['pull_over.ambulance_confirmation_sec'])
-        if self.p['native_pull_over.enabled']:
+        ev_pullover = bool(self.ev_enabled and self.p['pullover.enabled'])
+        if self.p['native_pull_over.enabled'] and not ev_pullover:
+            # Classifier pull-over mode: the in-lane yield keeps its own radius and
+            # confirmation; the classifier decides the pull-over (ev_pullover.py).
             # Native confirmation and its unchanged-route fallback must use the
             # same radius; a smaller legacy radius must not veto a critical stop.
             policy_config.update(yield_trigger_distance_m=self.p['native_pull_over.yield_radius_m'],
@@ -181,7 +186,9 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                              'native_pull_over.maximum_path_gap_m and 3 m')
         # Fail closed before any subscription or client exists.
         self.simulation_clock = self.uses_simulation_clock()
-        refusal = startup_refusal(self.p, self.simulation_clock)
+        # Classifier pull-over mode on the host clock: execution is authorized per
+        # cycle only with the planning simulator in the graph (simulation_attested).
+        refusal = '' if ev_pullover else startup_refusal(self.p, self.simulation_clock)
         if refusal:
             raise ValueError(refusal)
         if self.screening_enabled:
@@ -226,6 +233,7 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         self.resume_confirmed = False
         self.resume_binding = ()
         self.native = NativeBridge(self) if self.p['native_pull_over.enabled'] else None
+        self.setup_pullover()
         self.confirm_service = self.create_service(
             Trigger, '/v2x/emergency_yield/confirm_resume', self.confirm_resume)
         self.reset_service = self.create_service(
@@ -418,12 +426,19 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                                         **geometry_status())
             return
         reason = ''
+        entry = self.pullover_entry() if self.ev_pullover else None
+        ev_facts = getattr(entry, 'facts', None)
         if self.shoulder_search is None or time.monotonic()-self.map_receipt > self.p['pull_over.map_timeout_s']:
             reason = 'active_map_or_observer_heartbeat_unavailable'
-        elif not observation.valid or not (observation.route_ready or self.refuge_arrival_expected()):
-            # After arrival in the refuge the route is ARRIVED; passage evidence
-            # still needs relative motion (2026-11-16: stuck waiting otherwise).
+        elif self.ev_pullover and (entry is None or ev_facts is None or not ev_facts.valid):
+            reason = 'fresh EmergencyVehicleObservation and route required'
+        elif not self.ev_pullover and (not observation.valid or
+                                       not (observation.route_ready or self.refuge_arrival_expected())):
+            # Legacy native pull-over uses its SRM observation; classifier mode
+            # uses the fused BSM/SRM EmergencyVehicleObservation above.
             reason = 'fresh_ambulance_localization_and_route_required'
+        elif self.ev_pullover and not (observation.route_ready or self.refuge_arrival_expected()):
+            reason = 'fresh_route_required'
         elif not self.shoulder_limits:
             reason = self.shoulder_error
         if reason:
@@ -454,14 +469,23 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                     if road:
                         x, y, ego_yaw = point_at(road['center'], project(road['center'], p.x, p.y)['station'])
                         ego_ref = SimpleNamespace(x=x, y=y)
-                self.motion = relative_motion(self.shoulder_search, self.tracker.estimate(now),ego_ref,ego_yaw,
-                                              self.ego.twist.twist.linear.x, observation.distance,
-                                              route_ids=ids)
+                if self.ev_pullover:
+                    self.motion = classifier_motion(entry)
+                    screen_observation = copy.copy(observation)
+                    screen_observation.valid = bool(ev_facts.valid)
+                    screen_observation.distance = (abs(ev_facts.s_rel) if math.isfinite(ev_facts.s_rel)
+                                                   else ev_facts.distance)
+                    screen_observation.route_ready = True
+                else:
+                    self.motion = relative_motion(self.shoulder_search, self.tracker.estimate(now),ego_ref,ego_yaw,
+                                                  self.ego.twist.twist.linear.x, observation.distance,
+                                                  route_ids=ids)
+                    screen_observation = observation
                 goal = route.goal_pose.position
                 self.shoulder_result = self.shoulder_search.evaluate(ids,
                     (p.x,p.y,yaw,observation.ego_speed), (goal.x,goal.y), self.motion,
                     self.shoulder_limits, self.obstacle_regions(now),
-                    geometry_observation=observation,
+                    geometry_observation=screen_observation,
                     detection_radius_m=self.policy.c.yield_trigger_distance_m)
         self.policy.search_reason = self.shoulder_result['reason']
         if self.p['pull_over.publish_candidates']:
@@ -672,13 +696,32 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         self.clear_resume_confirmation()
         now = self.get_clock().now().nanoseconds/1e9
         observation = self.observe(now)
-        eligible = bool(observation.valid and observation.distance > self.policy.c.yield_release_distance_m
-            and self.release_checks_ready and self.adapter.hold_confirmed
+        if self.ev_pullover:
+            # In classifier mode, confirmation follows the fused EmergencyVehicleObservation.
+            # The legacy SRM tracker may be absent or stale even while BSM supplies
+            # reliable clearance, so do not make it an authorization prerequisite.
+            entry = self.pullover_entry()
+            facts = getattr(entry, 'facts', None) if entry is not None else None
+            classifier_clear = bool(self.ev_available() and self.ev_decision is not None
+                and self.ev_decision.clear and not self.ev_release_block()
+                and (entry is None or (facts is not None and facts.valid and facts.reliable)))
+            clearance_ok = classifier_clear
+            release_ready = True
+        else:
+            clearance_ok = bool(observation.valid and
+                observation.distance > self.policy.c.yield_release_distance_m)
+            release_ready = self.release_checks_ready
+        eligible = bool(clearance_ok and release_ready and self.adapter.hold_confirmed
             and self.routing_settled() and self.p['execute_actions'] and not self.actions_inhibited
             and self.count_publishers('/v2x/emergency_yield/status') == 1
             and (self.native is None or not self.p['native_pull_over.dry_run']))
         response.success = False
-        if eligible and self.legacy_fallback():
+        native_state = self.native.policy.state if self.native is not None else 'NORMAL'
+        in_lane_owner = (self.policy.active and native_state in ('NORMAL', 'COMPLETED')
+            and (not self.ev_pullover or getattr(self.pullover_mode, 'mode', None) == 'IN_LANE'))
+        if eligible and in_lane_owner:
+            response.success = (self.policy.state == 'WAITING_FOR_AMBULANCE' and self.policy.passed)
+        elif eligible and self.legacy_fallback():
             response.success = (self.policy.active and self.policy.state == 'WAITING_FOR_AMBULANCE'
                                 and self.policy.passed)
         elif eligible and self.native:
@@ -715,8 +758,15 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         Move Over holding for insufficient clearance (no yield in progress): the release
         lets the ego pass at the pass speed with the maximum shift (logged with the
         same context as the operator note)."""
+        if (getattr(self, 'ev_pullover', False) and self.native is not None
+                and getattr(self.native.policy, 'operator_hold', False)):
+            response.success = False
+            response.message = ('release refused: interrupted lateral maneuver; keep stopped and inspect/restore '
+                                'the original route in STOP mode, then reset/restart; no automatic return')
+            return response
         now = self.get_clock().now().nanoseconds/1e9
-        state = self.native.policy.state if self.native else self.policy.state
+        state = (self.native.policy.state if self.native and not (self.ev_pullover and self.policy.active)
+                 else self.policy.state)
         distance = getattr(self, 'last_distance', None)
         srm_age = time.monotonic()-self.srm_receipt if math.isfinite(self.srm_receipt) else None
         context = (f'state={state} distance_m={distance} srm_age_s='
@@ -767,6 +817,15 @@ class EmergencyYieldNode(EvNodeMixin, Node):
     def note_completion(self):
         """Arm re-trigger suppression once per completed yield (in-lane resume
         to IDLE, or native COMPLETED including the legacy fallback completion)."""
+        if self.ev_pullover:
+            # Either mode can complete a yield: edge on each separately.
+            native_done = self.native.policy.state == 'COMPLETED'
+            inlane_done = bool(self.policy.resumed and not self.policy.active)
+            if (native_done and not getattr(self, 'native_was_completed', False)) or (
+                    inlane_done and not self.yield_was_completed):
+                self.arm_retrigger('completed')
+            self.native_was_completed, self.yield_was_completed = native_done, inlane_done
+            return
         completed = bool(self.native.policy.state == 'COMPLETED' if self.native else
                          (self.policy.resumed and not self.policy.active))
         if completed and not self.yield_was_completed:
@@ -813,7 +872,8 @@ class EmergencyYieldNode(EvNodeMixin, Node):
             log.warn('SRM timeout hold: '+('%.1f s until release' % status.remaining_s
                                             if status.remaining_s is not None else 'holding indefinitely')
                      +'; '+status.reason)
-        if (was_holding or status.event == 'cancelled') and self.native and self.native.policy.active:
+        if ((was_holding or status.event == 'cancelled') and self.native and self.native.policy.active
+                and not self.ev_pullover):    # classifier mode: the encounter is the yield, not a generation
             # The same station re-acquired after an SRM gap during the hold: the
             # tracker starts a new generation; keep the maneuver bound to it.
             f = self.native.policy
@@ -881,6 +941,11 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         maneuver changed it, release only the own hold, engage AUTONOMOUS, then
         NORMAL. Every step is re-checked in the ordinary tick and fails closed."""
         response.success = False
+        if (getattr(self, 'ev_pullover', False) and self.native is not None
+                and getattr(self.native.policy, 'operator_hold', False)):
+            response.message = ('recovery refused: interrupted lateral maneuver; keep stopped and inspect/restore '
+                                'the original route in STOP mode, then reset/restart; no automatic Start Planner return')
+            return response
         if not self.native:
             response.message = 'recovery refused: native pull-over disabled'
             return response
@@ -1188,7 +1253,7 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         if self.ev_enabled and self.ev_available():
             entries = list(self.ev.entries)
             known = bool(entries)
-            horizon_s = 2*self.p['trigger_time_in_lane_s']
+            horizon_s = 2*(self.p['trigger_time_pullover_s'] if self.ev_pullover else self.p['trigger_time_in_lane_s'])
             radius = self.policy.c.yield_release_distance_m
             for e in entries:
                 if e.cls in hb.YIELD_CLASSES and not e.suppressed and (
@@ -1213,9 +1278,12 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                 tracks.append(dict(station=self.p['station_id'], distance_m=round(observation.distance, 1)
                                    if math.isfinite(observation.distance) else None))
         native = bool(self.native and self.native.policy.owns_maneuver)
+        if self.ev_pullover and self.native_busy():
+            native = True
         mode = hb.node_mode(
             inhibited=self.actions_inhibited, yield_active=bool(self.policy.active or native),
             yield_state=None if native else self.policy.state, srm_hold=self.srm_hold.status.active,
+            native_state=self.native.policy.state if native and self.ev_pullover else None,
             move_over_state=mo_state, own_limit=bool(limit or self.own_velocity_limit),
             approaching=approaching, known=known)
         return mode, tracks
@@ -1231,7 +1299,7 @@ class EmergencyYieldNode(EvNodeMixin, Node):
             self.heartbeat_pub.publish(String(data=hb.encode(
                 self.heartbeat_seq, mode, own_stop=self.adapter.hold_confirmed,
                 watchdog_stop_adopted=self.watchdog_stop_adopted, tracks=tracks,
-                reason=self.policy.reason, pid=os.getpid())))
+                reason=(self.native.policy.reason if self.ev_pullover and self.native_busy() else self.policy.reason), pid=os.getpid())))
             self.heartbeat_last_mode = mode
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
             self.get_logger().error('heartbeat not published: '+str(exc))
@@ -1254,6 +1322,11 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         entries = {e.station: e for e in self.ev.entries} if available else {}
         hold = self.srm_hold.as_dict()
         note = stop_note or (hold['reason'] if hold['active'] and hold['reason'] else '')
+        if getattr(self, 'ev_pullover', False) and self.pullover_mode.text and (
+                self.policy.active or self.native_busy()):
+            # The chosen mode and its reason ("PULL OVER: shoulder 2011728, 62 m ahead",
+            # "IN-LANE: no eligible shoulder within 100 m").
+            note = self.pullover_mode.text + (f'; {note}' if note else '')
         blocked = getattr(self, 'release_blocked', None)
         if blocked and not stop_note:
             # The timeout grant is withheld (EV source conflict): say so instead of "releasing".
@@ -1287,6 +1360,17 @@ class EmergencyYieldNode(EvNodeMixin, Node):
             sid = lead.station if lead is not None else stop_station
             specs.append(pf.steering_spec(entries.get(sid), sid, mode, 'right_bias',
                                           self.lateral_offset, reach, positions.get(sid)))
+        if self.ev_pullover and self.native_busy():
+            f = self.native.policy
+            sid = stop_station
+            if f.state in ('REQUESTING_PULL_OVER', 'PULLING_OVER'):
+                arc = getattr(self.native.observation, 'goal_arc_m', math.inf)
+                end = arc if math.isfinite(arc) and arc > 0 else max(reach, 20.)
+                specs.append(pf.steering_spec(entries.get(sid), sid, mode, 'pull_over', -3.5, end,
+                                              positions.get(sid), self.pullover_mode.text))
+            elif f.state in ('RETURNING', 'ENGAGING') and not f.inlane_resume:
+                specs.append(pf.steering_spec(entries.get(sid), sid, mode, 'return', 3.5, max(reach, 20.),
+                                              positions.get(sid), self.pullover_mode.text))
         lc = getattr(self, 'lane_change', None) or {}
         if lc.get('state') == 'pending':
             sid = lc.get('station')
@@ -1398,13 +1482,19 @@ class EmergencyYieldNode(EvNodeMixin, Node):
             if self.ev_available() and observation.trigger:
                 self.lane_change_gate(observation, now)
         was_active = self.policy.active
-        action = 'none' if self.native else self.policy.step(now, observation)
+        # Classifier pull-over mode: decide the mode of this yield before the policies.
+        self.pullover_select(now, observation)
+        # In-lane policy: always without native; in pull-over mode while no native yield runs.
+        run_inlane = not self.native or (self.ev_pullover and not self.native_busy())
+        action = self.policy.step(now, observation) if run_inlane else 'none'
         if not was_active and self.policy.active:
             self.note_yield_start()
             self.clear_resume_confirmation()
             self.saved_route = copy.deepcopy(self.route)
             self.saved_route_id, self.saved_map_id = self.route_id, self.map_id
-        if not self.native and self.p['execute_actions'] and not self.actions_inhibited:
+        if self.ev_pullover and self.policy.active:
+            self.native_trigger = False
+        if run_inlane and self.p['execute_actions'] and not self.actions_inhibited:
             if self.count_publishers('/v2x/emergency_yield/status') > 1:
                 self.adapter.error = 'multiple coordinators detected; actions inhibited'
             elif action in ('request_stop', 'release_stop'):
@@ -1424,7 +1514,9 @@ class EmergencyYieldNode(EvNodeMixin, Node):
             candidate_keys=[safety_candidate_key(r) for r in self.shoulder_result.get('candidates',[])])
         if self.native:
             allowed = (self.p['execute_actions'] and not self.p['native_pull_over.dry_run'] and
-                       not self.actions_inhibited and self.count_publishers('/v2x/emergency_yield/status') == 1)
+                       not self.actions_inhibited and self.count_publishers('/v2x/emergency_yield/status') == 1
+                       and (not self.ev_pullover or self.simulation_attested()))
+            inlane_action = action
             try:
                 had_mission = self.native.policy.mission is not None
                 intent = self.native.tick(now, observation, allowed)
@@ -1466,12 +1558,17 @@ class EmergencyYieldNode(EvNodeMixin, Node):
                         and observation.resume_ready):
                     self.clear_resume_confirmation()
                     action = 'request_stop'
-                if allowed and action in ('request_stop', 'release_stop'):
+                # Pull-over mode: while the in-lane yield runs it alone writes the stop.
+                if allowed and action in ('request_stop', 'release_stop') and not (
+                        self.ev_pullover and self.policy.active):
                     self.adapter.request(action == 'request_stop')
             except (ValueError, KeyError, TypeError, OverflowError, ShapelyError) as exc:
                 self.native.policy.fail('native observation/intent rejected: '+str(exc), time.monotonic(), True)
                 action = 'request_stop'
                 if allowed:self.adapter.request(True)
+            self.pullover_after_tick()
+            if self.ev_pullover and run_inlane and not self.native_busy() and action == 'none':
+                action = inlane_action      # no native yield: report the in-lane policy's action
         self.update_velocity_limit(allowed if self.native else False)
         if self.ev_enabled:
             self.update_lateral_offset(bool(self.p['execute_actions'] and not self.actions_inhibited))
@@ -1558,13 +1655,22 @@ class EmergencyYieldNode(EvNodeMixin, Node):
         status.update(native_execution=dict(
             requested=native_execution_requested(self.p), simulation_clock=self.simulation_clock,
             unverified_capabilities=[name for name, _ in native_execution_blockers()]))
-        if self.native:
+        if self.native and self.ev_pullover and not self.native_busy():
+            # Classifier pull-over mode, no native yield: the in-lane policy's state is the
+            # yield state (IDLE ... RESUMING); the native lifecycle is reported below it.
+            native_status = self.native.status()
+            status.update(native_pull_over=native_status,planning_available=native_status['planning_available'],
+                          planning_result=native_status['route_result'],planning_blocker=native_status['blocker'],
+                          selected_yield_behavior='in_lane_stop' if self.policy.active else 'none')
+        elif self.native:
             native_status = self.native.status()
             status.update(native_pull_over=native_status,state=native_status['state'],reason=native_status['reason'],
                           planning_available=native_status['planning_available'],planning_result=native_status['route_result'],
                           planning_blocker=native_status['blocker'],
                           selected_yield_behavior='native_pull_over' if self.native.policy.owns_maneuver else 'in_lane_stop',
                           normal_driving_resumed=self.native.policy.state=='COMPLETED')
+        if self.ev_enabled:
+            status['yield_mode'] = self.pullover_status()
         try:
             status.update(safety_status_fields(self, now))
         except (ValueError, KeyError, TypeError, OverflowError, AttributeError) as exc:

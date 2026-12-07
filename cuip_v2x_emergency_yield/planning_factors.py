@@ -190,8 +190,10 @@ def build_specs(stop_active, stop_station, limit, limit_station, entries, positi
 def steering_spec(entry, station, mode, kind, shift_m, end_m, position=None, text=None):
     """Steering factor for this node's lateral request: ``kind`` 'right_bias'
     (lateral offset ``shift_m``, negative = right), 'lane_change' (preferred
-    lane RIGHT requested; the lane change module plans the path) or 'move_over'
-    (shift away from a scene; ``text`` the Move Over reason)."""
+    lane RIGHT requested; the lane change module plans the path), 'move_over'
+    (shift away from a scene; ``text`` the Move Over reason), 'pull_over' (the
+    native pull-over onto a shoulder; ``text`` the mode text) or 'return' (back
+    into the lane on the original route)."""
     reason = describe(entry, station, mode)
     if kind == 'move_over':
         behavior = SHIFT_RIGHT if shift_m < 0 else SHIFT_LEFT
@@ -201,6 +203,11 @@ def steering_spec(entry, station, mode, kind, shift_m, end_m, position=None, tex
         detail = f'{reason}: {"right" if shift_m < 0 else "left"} bias {abs(shift_m):.1f} m'
     elif kind == 'lane_change':
         behavior, detail = SHIFT_RIGHT, f'{reason}: moving to the rightmost lane'
+    elif kind == 'pull_over':
+        # Classifier pull-over mode: the Goal Planner maneuver onto the shoulder.
+        behavior, detail = SHIFT_RIGHT, f'{text or "PULL OVER"}; {reason}'
+    elif kind == 'return':
+        behavior, detail = SHIFT_LEFT, f'RETURN to the lane and the original route; {reason}'
     else:
         raise ValueError(f'unknown steering kind {kind!r}')
     return FactorSpec(behavior, station, detail, 0., position, float(shift_m), 0., max(1., float(end_m)))
