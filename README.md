@@ -520,7 +520,9 @@ ego if the yield node dies while it was protecting the ego.
 
 The heartbeat uses `pulling_over`, `on_shoulder` (including the wait on the shoulder),
 and `returning`. If the node dies in any of these modes, the supervisor alarms and
-requests a stop. It holds in place and never starts a return. Check the supervisor
+requests a stop. It holds in place and never starts a return. Its own stop remains
+latched after respawn; ordinary stop adoption cannot release a pull-over watchdog
+hold. Check the supervisor
 alarm, last heartbeat mode and scene; keep the vehicle stopped and take it out of
 autonomous mode. Restore the original route only at standstill, verify the route and
 local plan, then use the documented watchdog recovery sequence below. Do not clear
@@ -528,7 +530,8 @@ the supervisor stop before that verification.
 
 If the pull-over falls back after the lateral shift has started (native `FALLBACK_STOP`,
 the former run d case), it holds at the current position for the operator. Do not use
-Start Planner to return automatically. At standstill, inspect the vehicle pose, original
+Start Planner to return automatically. `~/release_yield` and `~/clear_failure`
+refuse an automatic return from this partial-shift hold. At standstill, inspect the vehicle pose, original
 route and shoulder/road clearance, restore the original route under STOP mode, verify
 the plan, then recover the stop as an operator action.
 

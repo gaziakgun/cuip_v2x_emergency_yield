@@ -1,5 +1,24 @@
 # Native Autoware integration — disabled, dry-run first
 
+**Classifier integration (2026-12-07, simulator only).** The sim profile now selects
+native pull-over or in-lane stopping per yield from `EmergencyVehicleObservation`
+(BSM primary / SRM fallback). See [Trigger timing](EV_CLASSIFIER.md#trigger-timing)
+and design section 15 for the current mode gates and validation. The historical
+SRM-distance admission and clock restrictions below describe the standalone native
+mode; the classifier's host-clock sim profile verifies the planning-simulator graph
+before route actions. All vehicle profiles keep `pullover.enabled: false`.
+
+Current hybrid safety additions: abort-point-bounded approach tail trimming,
+cycle-plus-latency stop cutting, a validated return-horizon invariant, and live
+sweep margin plus localization uncertainty. The exact-pose planning simulator
+(no measurement noise) explicitly budgets 0.0 m localization uncertainty; the
+general default remains 0.1 m. Scene exclusions consider all fresh BSM/SRM source
+positions and identity-cluster members. Before lateral movement, lost feasibility
+restores the original route at standstill and holds in lane. After a partial shift,
+or a pull-over watchdog loss, recovery is operator-controlled: no automatic Start
+Planner return. See [operator recovery](README.md#pull-over-watchdog-and-partial-shift-recovery-operator).
+
+
 **Update 2026-11-15 (supersedes statements below that request scope is
 unimplemented).** `NativeBridge.request_scope_verified()` is now computed from
 runtime evidence each cycle, with no configuration override:

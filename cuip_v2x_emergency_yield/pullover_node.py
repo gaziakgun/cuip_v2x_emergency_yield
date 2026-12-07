@@ -110,7 +110,22 @@ class PulloverNodeMixin:
 
     def pullover_scenes(self, now):
         positions = self.factor_positions(now)
-        return scene_points(self.ev.entries, positions, self.ev.cluster_of)
+        # A conflicted scene can have two plausible positions. Screen every
+        # fresh source position, including ambiguous identity-cluster members,
+        # so primary-source preference cannot hide an occupied shoulder.
+        alternatives = {}
+        for entry in self.ev.entries:
+            if entry.cls != 'ON_SCENE' and entry.response != 'MOVE_OVER':
+                continue
+            for sid in set(self.ev.cluster_of(entry.station)) | {entry.station}:
+                station = self.ev.station(sid)
+                if station is None:
+                    continue
+                for source in station.inputs.sources.values():
+                    track = source.tracker.estimate(now)
+                    if track is not None:
+                        alternatives.setdefault(sid, []).append((track.x, track.y))
+        return scene_points(self.ev.entries, positions, self.ev.cluster_of, alternatives)
 
     def shoulder_polygons(self):
         search = getattr(self, 'shoulder_search', None)
@@ -182,7 +197,8 @@ class PulloverNodeMixin:
             return
         busy = self.native_busy()
         f = self.native.policy
-        if not busy and f.state == 'NORMAL' and f.reason.startswith('pull-over abandoned'):
+        if (self.native_was_busy and not busy and f.state == 'NORMAL'
+                and f.reason.startswith('pull-over abandoned')):
             self.pullover_fallback_station = self.pullover_mode.station
             self.pullover_fallback_reason = f.reason
             self.pullover_mode = ModeDecision(IN_LANE, f.reason, 'IN-LANE: '+f.reason,

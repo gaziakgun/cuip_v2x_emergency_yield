@@ -504,3 +504,40 @@ def test_idle_native_bridge_preserves_the_in_lane_owners_resume_confirmation(sta
     n.policy.active = False
     bridge.make_input(2., None)
     assert not n.resume_confirmed
+
+
+def test_scene_source_conflict_excludes_both_plausible_shoulder_positions():
+    from cuip_v2x_emergency_yield.pullover_node import PulloverNodeMixin
+    scene = behind(station=20, cls='ON_SCENE')
+    scene.unreliable = 'source conflict'
+    sources = {name: SimpleNamespace(tracker=SimpleNamespace(estimate=lambda now, xy=xy:
+        SimpleNamespace(x=xy[0], y=xy[1]))) for name,xy in
+        [('bsm',(200.,-4.)),('srm',(62.,-4.))]}
+    station = SimpleNamespace(inputs=SimpleNamespace(sources=sources))
+    ev = SimpleNamespace(entries=[scene], cluster_of=lambda sid:[sid], station=lambda sid:station)
+    host = SimpleNamespace(ev=ev, factor_positions=lambda now:{20:(200.,-4.)})
+    points = PulloverNodeMixin.pullover_scenes(host, 1.)
+    assert (20,(200.,-4.)) in points and (20,(62.,-4.)) in points
+    d = select(config(), behind(), [shoulder(62.), shoulder(200.,lanelet=2)], points)
+    assert d.mode == IN_LANE and 'on-scene vehicle 20' in d.reason
+
+
+def test_preflight_fallback_latch_ends_with_its_yield_and_cannot_relatch_from_old_reason():
+    from cuip_v2x_emergency_yield.pullover_node import PulloverNodeMixin
+    from cuip_v2x_emergency_yield.emergency_yield_node import EmergencyYieldNode
+    f = SimpleNamespace(state='NORMAL', reason='pull-over abandoned before any request: unsafe plan')
+    events = []
+    host = SimpleNamespace(ev_pullover=True, native=SimpleNamespace(policy=f),
+        policy=SimpleNamespace(resumed=False, active=False), native_was_busy=True,
+        pullover_mode=SimpleNamespace(station=19), pullover_generation=1,
+        native_busy=lambda:False, yield_was_completed=False, arm_retrigger=events.append)
+    PulloverNodeMixin.pullover_after_tick(host)
+    assert host.pullover_fallback_station == 19
+    host.policy.resumed = True
+    EmergencyYieldNode.note_completion(host)
+    assert host.pullover_fallback_station is None and events == ['completed']
+    PulloverNodeMixin.pullover_after_tick(host)
+    assert host.pullover_fallback_station is None
+    # The same station can now be selected for a genuinely new encounter once
+    # the existing re-trigger policy clears its suppression.
+    assert select(config(), behind(station=19), [shoulder()]).ready

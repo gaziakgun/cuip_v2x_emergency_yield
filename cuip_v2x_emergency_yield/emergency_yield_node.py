@@ -824,6 +824,10 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             if (native_done and not getattr(self, 'native_was_completed', False)) or (
                     inlane_done and not self.yield_was_completed):
                 self.arm_retrigger('completed')
+                # A preflight failure belongs to this yield, not every future
+                # encounter with the same station after re-trigger suppression.
+                self.pullover_fallback_station = None
+                self.pullover_fallback_reason = ''
             self.native_was_completed, self.yield_was_completed = native_done, inlane_done
             return
         completed = bool(self.native.policy.state == 'COMPLETED' if self.native else

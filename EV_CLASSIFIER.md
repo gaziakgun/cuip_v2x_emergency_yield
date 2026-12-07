@@ -350,11 +350,13 @@ Optional J2735 fields are read when present (`timeStamp`, `second`, `sequenceNum
   combination (worst margin 4.0 s, ego 11 / ambulance 20); 10 s fails at ego 11 m/s (1.3-1.6 s).
   15 s keeps a worst margin of about 9 s for SRM latency and faster ambulances; idle wait 11.7-19.4 s.
   The right shift starts `oncoming.shift_lead_s` (8 s) earlier, at 23 s.
-- `trigger_time_pullover_s` (sim profile, currently 31 s): pull-over admission threshold.
+- `trigger_time_pullover_s` (sim profile, currently 75 s): pull-over admission threshold.
   A pull-over starts only for an allowed yield class with an eligible, unoccupied shoulder
   inside `pull_over.max_shoulder_distance_m` and enough time to complete before the native
   critical distance. Otherwise the in-lane stop waits for `trigger_time_in_lane_s` (15 s).
-  The measured simulation sweep is recorded in design document section 15.
+  Admission reserves the planner's forward goal-refinement window as well as
+  approach, braking, maneuver and safety time. The measured simulation sweep is
+  recorded in design document section 15.
 - `trigger_hysteresis_s` (2 s): an active time trigger holds until tau exceeds the threshold by this.
 - Settling gate: a new track can start a tau or oncoming meeting-time trigger only when it is at least
   `min_track_age_s` (1 s) old, has `min_track_samples` (5) and the speed standard deviation over

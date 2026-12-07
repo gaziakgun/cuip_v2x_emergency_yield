@@ -61,7 +61,7 @@ RETURNING_STATES = ('RETURNING', 'ENGAGING')
 class PulloverConfig:
     enabled: bool = False
     oncoming_enabled: bool = False
-    trigger_time_s: float = 31.          # trigger_time_pullover_s
+    trigger_time_s: float = 75.          # trigger_time_pullover_s (same default as ev_node)
     max_shoulder_distance_m: float = 100.
     critical_distance_m: float = 50.     # native_pull_over.critical_distance_m
     scene_clearance_m: float = 30.
@@ -127,16 +127,17 @@ def time_to_critical(entry, critical_m):
     return max(0., gap-critical_m)/closing
 
 
-def scene_points(entries, positions, cluster_of):
+def scene_points(entries, positions, cluster_of, alternatives=None):
     """(x, y) of every ON_SCENE / Move Over vehicle and of the tracks of its ambiguous
     cluster (the same scene may be reported by several tracks)."""
     out = []
     for e in entries:
         if e.cls in SCENE_CLASSES or getattr(e, 'response', None) == 'MOVE_OVER':
             for sid in set(cluster_of(e.station)) | {e.station}:
-                xy = positions.get(sid)
-                if xy is not None and all(math.isfinite(v) for v in xy):
-                    out.append((sid, xy))
+                points = [positions.get(sid)] + list((alternatives or {}).get(sid, ()))
+                for xy in points:
+                    if xy is not None and all(math.isfinite(v) for v in xy):
+                        out.append((sid, xy))
     return out
 
 
