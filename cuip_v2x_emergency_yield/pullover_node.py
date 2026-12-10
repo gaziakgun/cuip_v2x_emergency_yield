@@ -68,7 +68,26 @@ class PulloverNodeMixin:
 
     # ------------------------------------------------------------- helpers
     def native_busy(self):
-        return bool(self.native and self.native.policy.active)
+        """A native pull-over owns the yield. IN_LANE_DELEGATED does not: after a
+        definitively refused request the in-lane policy owns stop and release."""
+        return bool(self.native and self.native.policy.active
+                    and not getattr(self.native.policy, 'delegated', False))
+
+    def native_delegated(self):
+        return bool(self.native and getattr(self.native.policy, 'delegated', False))
+
+    def delegated_encounter_live(self):
+        """The encounter handed to the in-lane yield still asks for a yield: its
+        station (followed through re-merges) has a fresh arbiter entry whose
+        response is YIELD. Coasting entries count; a lost track does not."""
+        station = getattr(self, 'delegated_station', None)
+        if station is None or not self.ev_available():
+            return False
+        station = self.ev.resolve(station)
+        for e in self.ev.entries:
+            if e.station == station:
+                return bool(e.response == 'YIELD' and not e.suppressed)
+        return False
 
     def yield_active_any(self):
         """A yield in progress: the in-lane policy or a native pull-over (classifier focus)."""
@@ -170,18 +189,23 @@ class PulloverNodeMixin:
                 self.pullover_mode = ModeDecision(IN_LANE, 'in-lane yield in progress',
                                                   'IN-LANE: in-lane yield in progress', False, self.pullover_mode.station)
             self.native_trigger = False
+            self.pullover_cycle_config = None   # no pull-over selection this cycle
             return
         if busy:
             if entry is not None:
                 self.pullover_mode.station = entry.station
             # Keep the decision of this yield; before the lateral move re-check it.
             if f.state in BEFORE_LATERAL_MOVE:
+                # One timing model per cycle, shared with the native preflight
+                # (native_bridge.preflight_candidates reads pullover_cycle_config).
+                cycle_config = PulloverNodeMixin.timing_config_for_cycle(self)
+                self.pullover_cycle_config = cycle_config
                 arc = getattr(self.native.observation, 'goal_arc_m', math.inf)
                 ego_v = observation.ego_speed if math.isfinite(observation.ego_speed) else 0.
-                why = abort_reason(PulloverNodeMixin.timing_config_for_cycle(self), entry, (f.candidate or {}).get('lanelet_id'),
+                why = abort_reason(cycle_config, entry, (f.candidate or {}).get('lanelet_id'),
                                    scenes, polygons, arc if math.isfinite(arc) else None, ego_v, f.candidate)
                 if not why and f.state == 'EVALUATING':
-                    fresh = select(PulloverNodeMixin.timing_config_for_cycle(self), entry, self.shoulder_result.get('ranked_candidates', []),
+                    fresh = select(cycle_config, entry, self.shoulder_result.get('ranked_candidates', []),
                                    scenes, polygons)
                     if fresh.mode != PULL_OVER:
                         why = fresh.reason
@@ -194,13 +218,36 @@ class PulloverNodeMixin:
                                                       self.pullover_mode.station)
             self.native_trigger = bool(f.state not in ('NORMAL', 'COMPLETED'))
             return
-        mode = select(PulloverNodeMixin.timing_config_for_cycle(self), entry, self.shoulder_result.get('ranked_candidates', []),
+        cycle_config = PulloverNodeMixin.timing_config_for_cycle(self)
+        self.pullover_cycle_config = cycle_config
+        mode = select(cycle_config, entry, self.shoulder_result.get('ranked_candidates', []),
                       scenes, polygons, self.shoulder_result.get('reason', ''))
-        if entry is not None and entry.station == getattr(self, 'pullover_fallback_station', None):
+        latched = getattr(self, 'pullover_fallback_station', None)
+        resolve = getattr(getattr(self, 'ev', None), 'resolve', None)
+        if latched is not None and callable(resolve):
+            latched = resolve(latched)
+        if entry is not None and latched is not None and latched == entry.station:
+            self.pullover_fallback_lost_since = None
             why = self.pullover_fallback_reason
             mode = ModeDecision(IN_LANE, why, 'IN-LANE: '+why, False, entry.station)
-        elif entry is None:
-            self.pullover_fallback_station = None
+        elif entry is None and latched is not None:
+            # A tick without the yield vehicle (coasting gap, focus change) must
+            # not re-enable a pull-over for the same encounter: the latch ends
+            # only after the station stays silent as long as the re-trigger rule.
+            mono = time.monotonic()
+            lost = getattr(self, 'pullover_fallback_lost_since', None)
+            if lost is None:
+                self.pullover_fallback_lost_since = mono
+            elif mono-lost >= float(getattr(self, 'p', {}).get('retrigger.srm_silence_s', 10.)):
+                self.pullover_fallback_station = None
+                self.pullover_fallback_lost_since = None
+        if PulloverNodeMixin.native_delegated(self):
+            # After a refused request the in-lane policy owns this encounter: no
+            # native start (it would be ignored) and, above all, the in-lane
+            # trigger is never withheld for a pull-over that cannot run now.
+            why = 'in-lane yield owns this encounter after the rejected pull-over request'
+            mode = ModeDecision(IN_LANE, why, 'IN-LANE: '+why, False, entry.station if entry is not None
+                                else getattr(self, 'delegated_station', None))
         self.pullover_mode = mode
         self.native_trigger = bool(mode.mode == PULL_OVER and mode.ready)
         if (entry is not None and getattr(entry, 'rear_yield_request', False)
@@ -218,24 +265,70 @@ class PulloverNodeMixin:
             # if pull-over later becomes infeasible, the normal in-lane trigger runs.
             observation.trigger = False
 
-    def pullover_after_tick(self):
+    def pullover_after_tick(self, now=None, observation=None):
         """Edge bookkeeping after the native step: a native yield starting sets the
-        classifier yield station; one ending starts a new encounter identity."""
+        classifier yield station; one ending starts a new encounter identity; a
+        refused request handed to the in-lane yield transfers ownership."""
         if not self.ev_pullover:
             return
         busy = self.native_busy()
         f = self.native.policy
+        delegated = bool(getattr(f, 'delegated', False))
         if (self.native_was_busy and not busy and f.state == 'NORMAL'
                 and f.reason.startswith('pull-over abandoned')):
             self.pullover_fallback_station = self.pullover_mode.station
             self.pullover_fallback_reason = f.reason
+            self.pullover_fallback_lost_since = None
             self.pullover_mode = ModeDecision(IN_LANE, f.reason, 'IN-LANE: '+f.reason,
                                               False, self.pullover_mode.station)
+        if self.native_was_busy and not busy and delegated:
+            self.inlane_handover(now, observation)
+        if delegated and self.policy.active:
+            self.delegated_inlane_started = True
+        self.delegated_inlane_completed = bool(delegated and getattr(self, 'delegated_inlane_started', False)
+                                               and self.policy.resumed and not self.policy.active)
         if busy and not self.native_was_busy:
             self.note_yield_start()
         if self.native_was_busy and not busy:
             self.pullover_generation += 1
         self.native_was_busy = busy
+
+    def inlane_handover(self, now, observation):
+        """Native REQUESTING_PULL_OVER -> IN_LANE_DELEGATED (definitively refused
+        request, original mission unchanged and verified by the policy).
+
+        The same tick: latch the in-lane mode for this encounter (no second
+        pull-over attempt), make the in-lane policy the stop owner, and let it
+        stop without a second confirmation if its trigger already holds (the
+        native confirmation of distinct samples already ran). An own stop that
+        is held at this moment is transferred, not released. No route request,
+        clear or release is issued here."""
+        f = self.native.policy
+        station = self.pullover_mode.station
+        self.delegated_station = station
+        self.delegated_inlane_started = False
+        self.delegated_inlane_completed = False
+        self.pullover_fallback_station = station
+        self.pullover_fallback_reason = 'fallback: '+f.reason
+        self.pullover_fallback_lost_since = None
+        self.pullover_mode = ModeDecision(IN_LANE, 'fallback: '+f.reason, 'IN-LANE: fallback, '+f.reason,
+                                          False, station)
+        self.native_trigger = False
+        if self.adapter.seen_status and self.adapter.own_hold and not self.policy.active:
+            self.policy.adopt_hold()
+            self.policy.reason = ('own stop transferred from the native pull-over to the in-lane yield after the '
+                                  'rejected request; holding until clearance')
+            self.delegated_inlane_started = True
+        elif now is not None and not self.policy.active:
+            # The native path already confirmed this encounter; while the pull-over
+            # owned it the in-lane trigger was withheld (observation.trigger False in
+            # this tick). Seed the confirmation so the in-lane stop is requested on the
+            # next tick, not after a fresh yield_confirmation_s (sim 2026-12-10 S2:
+            # 252 ms without any protective command). The in-lane policy clears the
+            # seed itself if the next observation does not ask for a yield.
+            self.policy.trigger_since = now-self.policy.c.yield_confirmation_s
+        self.get_logger().warn(f'pull-over request rejected; in-lane yield owns the encounter of station {station}: '
+                               + f.reason)
 
     def pullover_passage_ok(self):
         """Classifier side of the native passage evidence (ANDed with it)."""
@@ -267,4 +360,11 @@ class PulloverNodeMixin:
                                   if math.isfinite(getattr(self.native.observation, 'goal_arc_m', math.inf)) else None),
                       aborts=list(getattr(self, 'pullover_aborts', [])),
                       simulation_attested=dict(self.sim_attest, checked=None) if self.ev_pullover else None)
+        cycle = getattr(self, 'pullover_cycle_config', None)
+        # Diagnostic only: the timing model of this cycle's selection and of the last preflight.
+        st['timing'] = dict(
+            selection_predicted_timing=(bool(cycle.experimental_predicted_timing) if cycle is not None else None),
+            static_predicted_timing=bool(getattr(getattr(self, 'pullover_config', None),
+                                                 'experimental_predicted_timing', False)),
+            last_preflight=dict(getattr(self, 'pullover_preflight_timing', None) or {}) or None)
         return st

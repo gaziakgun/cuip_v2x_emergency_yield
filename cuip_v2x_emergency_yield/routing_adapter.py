@@ -1,5 +1,6 @@
 """Serialized native ADAPI routing writer with fail-closed, default dry-run gating."""
 import copy
+import time
 from dataclasses import dataclass
 
 from autoware_adapi_v1_msgs.srv import SetRoute, SetRoutePoints, ClearRoute, ChangeOperationMode
@@ -52,6 +53,16 @@ def request_message(kind, data, stamp):
     return msg
 
 
+# Why an outcome is what it is. ``state`` keeps its historical values (pending,
+# accepted, rejected, unknown, suppressed); ``cause`` tells the rejections apart:
+#   service_unavailable - refused locally, the request was never dispatched;
+#   explicit_rejection  - dispatched, and the service answered success=false;
+#   timeout             - dispatched, no answer within the timeout (state unknown);
+#   transport_error     - dispatched or partly dispatched, exception (state unknown).
+# Only the first two prove that this request changed nothing in Autoware.
+DEFINITIVE_REJECTIONS = ('service_unavailable', 'explicit_rejection')
+
+
 @dataclass
 class Outcome:
     key: str
@@ -59,6 +70,18 @@ class Outcome:
     state: str
     started: float
     message: str = ''
+    cause: str = ''
+    dispatched: bool = False
+    code: object = None          # ResponseStatus.code of an answered request
+    finished: object = None      # monotonic time of the answer / local refusal
+
+    @property
+    def definitive_rejection(self):
+        return self.state == 'rejected' and self.cause in DEFINITIVE_REJECTIONS
+
+    def as_dict(self):
+        return dict(key=self.key, kind=self.kind, state=self.state, cause=self.cause or None,
+                    message=self.message, code=self.code, dispatched=self.dispatched)
 
 
 class RoutingAdapter:
@@ -76,8 +99,9 @@ class RoutingAdapter:
         return all(self.clients[k].service_is_ready() for k in ('pull_over', 'return'))
 
     def poll(self, now):
-        if self.future is not None and now-self.outcome.started > self.timeout:
+        if self.future is not None and now-self.outcome.started > self.timeout and self.outcome.state == 'pending':
             self.outcome.state = 'unknown'
+            self.outcome.cause = 'timeout'
             self.outcome.message = 'routing outcome unknown; original future retained, no retry'
         return self.outcome
 
@@ -94,19 +118,24 @@ class RoutingAdapter:
             self.ledger[key] = outcome;self.outcome = outcome
             return outcome
         if not self.clients[kind].service_is_ready():
-            outcome = Outcome(key, kind, 'rejected', now, 'routing service unavailable')
+            outcome = Outcome(key, kind, 'rejected', now, 'routing service unavailable',
+                              cause='service_unavailable', dispatched=False, finished=now)
             self.ledger[key] = outcome;self.outcome = outcome
             return outcome
         outcome = Outcome(key, kind, 'pending', now)
         self.ledger[key] = outcome;self.outcome = outcome
         try:
             request = request_message(kind, data, self.node.get_clock().now().to_msg())
+            outcome.dispatched = True
             self.future = self.clients[kind].call_async(request)
             self.future.add_done_callback(lambda f: self._done(f, outcome))
         except Exception as exc:
             # A transport exception may have occurred after delivery. It cannot
             # authorize retry, another route or release of a protective stop.
+            # A request that failed to build was never sent, but the historical
+            # (conservative) state is kept: unknown, never a definitive rejection.
             outcome.state = 'unknown';outcome.message = str(exc)
+            outcome.cause = 'transport_error' if outcome.dispatched else 'request_build_error'
         return outcome
 
     def _done(self, future, outcome):
@@ -114,8 +143,12 @@ class RoutingAdapter:
             result = future.result()
             if outcome.state != 'unknown':
                 outcome.state = 'accepted' if result.status.success else 'rejected'
+                outcome.cause = 'accepted' if result.status.success else 'explicit_rejection'
                 outcome.message = result.status.message
+                code = getattr(result.status, 'code', None)
+                outcome.code = int(code) if isinstance(code, int) else None
+                outcome.finished = time.monotonic()
         except Exception as exc:
-            outcome.state = 'unknown';outcome.message = str(exc)
+            outcome.state = 'unknown';outcome.cause = 'transport_error';outcome.message = str(exc)
         finally:
             self.future = None

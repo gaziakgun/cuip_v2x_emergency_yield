@@ -28,10 +28,14 @@
     # Real effect: requests and releases this package's own stop source only.
     execute_actions: true
     # SRM-timeout hold (srm_hold.py). While a yield is active and SRMs stop:
-    #  - last known ambulance ahead of the ego and moving away (opening faster than
-    #    min_opening_mps): release after passed_release_grace_s;
-    #  - otherwise (behind, approaching, unknown): hold max_hold_s, WARN every
-    #    warn_period_s, then release; max_hold_s <= 0 holds indefinitely.
+    #  - passage of the same encounter confirmed before the loss (ambulance ahead of
+    #    the ego and opening faster than min_opening_mps, continuously for
+    #    passage_confirmation_s): release after passed_release_grace_s;
+    #  - otherwise (behind, beside, approaching, unknown, a single "passed" sample,
+    #    or another encounter's passage): protective hold, WARN every warn_period_s.
+    #    After max_hold_s the hold ESCALATES to the operator (srm_hold.operator_required)
+    #    and the stop is KEPT. It is never released by the timer: communication loss
+    #    is not passage. max_hold_s <= 0 escalates at once.
     # A release only replaces the clearance evidence: the own stop, route, mode and
     # trajectory checks of the normal release path still apply. A fresh SRM cancels
     # the hold. Operator release: ros2 service call /emergency_yield/release_yield

@@ -66,7 +66,7 @@ def waiting():
 
 
 def test_all_requested_states_and_full_observed_sequence():
-    assert set(STATES)==set('NORMAL EVALUATING REQUESTING_PULL_OVER PULLING_OVER WAITING_FOR_AMBULANCE REQUESTING_RETURN AWAITING_RESUME_CONFIRMATION RETURNING COMPLETED FALLBACK_STOP ERROR RESTORING_MISSION ENGAGING RECOVERING'.split())
+    assert set(STATES)==set('NORMAL EVALUATING REQUESTING_PULL_OVER PULLING_OVER WAITING_FOR_AMBULANCE REQUESTING_RETURN AWAITING_RESUME_CONFIRMATION RETURNING COMPLETED FALLBACK_STOP ERROR RESTORING_MISSION ENGAGING RECOVERING IN_LANE_DELEGATED'.split())
     f=waiting()
     stopped=observation(ego_speed=0.,inside_shoulder=True,stop_observed=True,stop_accepted=True,
         distance=220.,passed_evidence=True,route_identity='temporary',route_version=2)

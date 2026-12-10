@@ -342,6 +342,97 @@ All fields are under `native_pull_over` in `config/emergency_yield.yaml`:
   observer's road `center3d`; without it only the shoulder height is accepted.
 - Localization jump guard 2 m above displacement supported by observed motion.
 
+### Rejected pull-over request → in-lane yield (`IN_LANE_DELEGATED`, 2026-12-10)
+
+Observed 2026-12-09 in the planning simulator: `change_route_points` for the
+refuge route was refused by Mission Planner (`ERROR_REROUTE_FAILED`, "New route
+is not safe. Reroute failed."; mission_planner log: lane length 48.8 m < safety
+length 50.1 m at 5.0 m/s). Autoware's `check_reroute_safety` requires
+`max(v·reroute_time_threshold (10 s), minimum_reroute_length (30 m))` of common
+lane ahead and is skipped below 0.01 m/s; a refusal happens before any route
+change. Before this fix the bridge counted the refusal as a request-scope change,
+so the generic "stale SRM/localization" check fired first and the node entered
+ERROR. ERROR holds the stop indefinitely, and a coordinator restart adopts the
+stop as a context change, so nothing released it automatically.
+
+Now:
+
+- The routing outcome carries `cause` (`explicit_rejection`, `service_unavailable`,
+  `timeout`, `transport_error`, `request_build_error`), `code`, `message`,
+  `dispatched`. Only `explicit_rejection` and `service_unavailable` are definitive.
+- A definitive rejection of the session's own pull-over request (classifier
+  pull-over mode only) is handed to the in-lane yield as `IN_LANE_DELEGATED` only
+  when all of these hold: no pending/unknown routing transaction; route identity
+  and version unchanged since the request; no temporary route observed; no lateral
+  move started; route SET, expected route, AUTONOMOUS, valid context, planner
+  ready; fresh observation of the same encounter; ego footprint inside the
+  original route corridor; stop ownership clean. Any failed condition is an ERROR
+  that keeps the protective hold, names the blockers (`rejection_handover`) and
+  needs the operator. Unknown/timeout outcomes always go to ERROR.
+- Delegation issues no route call and releases nothing. An existing own hold is
+  transferred to the in-lane policy (adopted, no gap), or the in-lane trigger is
+  seeded so it stops at once. The in-lane policy then owns stop and release
+  (including resume confirmation). `IN_LANE_DELEGATED` ends as COMPLETED when the
+  in-lane yield completes, NORMAL when the encounter ends with nothing held, and
+  ERROR on any routing activity or route change meanwhile.
+- Preflight screen (`native_pull_over.reroute_safety_screen`, default true):
+  candidates whose distance is within `max(v·reroute_time_threshold_s,
+  minimum_reroute_length_m) + reroute_safety_margin_m` (10 s, 30 m, 5 m) are
+  rejected with `reroute_safety_length_not_met`, so the refused request is not sent
+  in the first place. The two Autoware values are mirrored by hand from
+  `mission_planner.param.yaml`; keep them in step.
+- `last_failure` / `failures[]` add `routing` (request key, outcome with cause and
+  message, pending/unknown keys, service readiness, original/current route ids and
+  versions, temporary-route state), `handover` and `failure_class`.
+- Native preflight now uses the same per-cycle timing configuration as selection
+  (`timing_config_for_cycle()`, simulator dynamic timing only).
+
+#### Fixes from closed-loop simulator validation (2026-12-10)
+
+The planning-simulator runs of this change (`validation/rejection_recovery_20261210_0826`)
+found five more defects and led to one new diagnostic. Each has a unit test in
+`test/test_rejection_recovery.py`, except the corridor cache: only its result
+(`inside_original_corridor`) is covered, through the real-bridge refusal test.
+
+- **In-lane trigger seeding at handover.** While the pull-over owned the encounter,
+  the in-lane trigger was withheld. After delegation the in-lane policy restarted its
+  `yield_confirmation_s`, so for 252 ms nothing protective was commanded (run S2e).
+  If no own hold exists to transfer, `inlane_handover()` now back-dates
+  `trigger_since` by `yield_confirmation_s`, because the native path already
+  confirmed the encounter. The in-lane stop is then requested on the next tick. If
+  that tick no longer asks for a yield, the in-lane policy drops the seed itself.
+- **FALLBACK_STOP after a definitive refusal.** In run S2f, the classifier re-check
+  aborted the pull-over (→ `FALLBACK_STOP`) in the same tick that the refusal
+  arrived. The refusal was then counted as a context change, so the fallback could
+  never resume. In `FALLBACK_STOP`, a scope reason of exactly
+  `pull_over_request_rejected` now counts as a routing outcome, not a context
+  change, but only when all of the following hold:
+  - the session's request was definitively rejected;
+  - nothing is pending or unknown;
+  - the route version is unchanged since the request;
+  - no temporary route was observed.
+
+  An unknown outcome, or any other scope reason, still invalidates the context.
+- **`operator_action` for a stuck FALLBACK_STOP.** When `FALLBACK_STOP` cannot
+  resume by itself because the context is not verified, the status now reports
+  `operator_action.required` with the blocker and the `clear_failure`/`reset_stop`
+  procedure. Before, the vehicle stood still and the status reported nothing to do.
+- **Original-corridor union cache.** Computing `inside_original_corridor` re-unioned
+  the road polygons every tick. The union is now cached per (map geometry, road
+  lanelet set). The result is unchanged; the A/B tick timing was p95 0.169 s before
+  and 0.163 s after.
+- **`failure_class` after arrival.** A failure after the ego reached the refuge is no
+  longer reported as a routing or maneuver failure:
+  - `return_not_verified` from ENGAGING/RECOVERING (for example, the return
+    trajectory failing the swept-corridor check);
+  - `post_arrival_failure` from WAITING_FOR_AMBULANCE, RESTORING_MISSION or
+    AWAITING_RESUME_CONFIRMATION.
+- **`pullover.timing` status diagnostic.** The status reports
+  `selection_predicted_timing` (this cycle's model), `static_predicted_timing` (the
+  configured default) and `last_preflight` (`predicted_timing`, `from_cycle`). This
+  shows that selection and preflight used the same timing model. It is diagnostic
+  only.
+
 ### Approach phase until Goal Planner outputs the refuge path
 
 A refuge is selected at least the 100 m preparation length ahead, so after the

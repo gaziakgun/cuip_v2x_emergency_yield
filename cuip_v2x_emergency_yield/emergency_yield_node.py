@@ -717,7 +717,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             and (self.native is None or not self.p['native_pull_over.dry_run']))
         response.success = False
         native_state = self.native.policy.state if self.native is not None else 'NORMAL'
-        in_lane_owner = (self.policy.active and native_state in ('NORMAL', 'COMPLETED')
+        in_lane_owner = (self.policy.active and native_state in ('NORMAL', 'COMPLETED', 'IN_LANE_DELEGATED')
             and (not self.ev_pullover or getattr(self.pullover_mode, 'mode', None) == 'IN_LANE'))
         if eligible and in_lane_owner:
             response.success = (self.policy.state == 'WAITING_FOR_AMBULANCE' and self.policy.passed)
@@ -857,24 +857,32 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         srm_fresh = bool(math.isfinite(self.srm_receipt) and mono-self.srm_receipt <= self.p['srm_timeout_s']
                          and track is not None)
         ego_ok = bool(self.ego is not None and self.fresh(self.ego, self.ego_receipt, now))
+        # Passage evidence belongs to one encounter: the classifier yield station
+        # (else its focus), or the SRM tracker generation without the classifier.
+        if getattr(self, 'ev_enabled', False):
+            encounter = ('station', self.yield_station if self.yield_station is not None else self.focus_station)
+        else:
+            encounter = ('generation', self.last_generation)
         if srm_fresh and ego_ok:
             p, q = self.ego.pose.pose.position, self.ego.pose.pose.orientation
             yaw = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
             self.srm_hold.observe(*classify_ambulance(track, p.x, p.y, yaw, self.ego.twist.twist.linear.x,
-                                                      self.srm_hold.c.min_opening_mps))
+                                                      self.srm_hold.c.min_opening_mps), now=mono, encounter=encounter)
         was_holding = self.srm_hold.status.active
-        status = self.srm_hold.step(mono, self.yield_in_progress(), srm_fresh)
+        status = self.srm_hold.step(mono, self.yield_in_progress(), srm_fresh, encounter=encounter)
         log = self.get_logger()
         if status.event == 'started':
             log.warn('SRM timeout during an active yield: '+status.reason)
         elif status.event == 'released':
             log.warn('SRM timeout policy RELEASES the yield ('+status.case+'): '+status.reason
                      +'; the normal release path follows')
+        elif status.event == 'escalated':
+            log.error('SRM timeout hold ESCALATED, operator action required: '+status.reason)
         elif status.event == 'cancelled':
             log.info(status.reason)
         if status.warn and status.event != 'started':
-            log.warn('SRM timeout hold: '+('%.1f s until release' % status.remaining_s
-                                            if status.remaining_s is not None else 'holding indefinitely')
+            log.warn('SRM timeout hold: '+('%.1f s until operator escalation' % status.remaining_s
+                                            if status.remaining_s is not None else 'holding for the operator')
                      +'; '+status.reason)
         if ((was_holding or status.event == 'cancelled') and self.native and self.native.policy.active
                 and not self.ev_pullover):    # classifier mode: the encounter is the yield, not a generation
@@ -898,12 +906,17 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
                     log.warn(f'SRM timeout release withheld: {blocked}; operator release required '
                              'unless the conflict resolves')
                 self.release_blocked = blocked
-            else:
-                grant = 'srm_timeout_grace' if status.case == 'passed_grace' else 'srm_timeout_max_hold'
+            elif status.case == 'passed_grace':
+                # Only a confirmed passage of this encounter is released by the
+                # timeout policy; the maximum hold never releases (srm_hold.py).
+                grant = 'srm_timeout_grace'
         if not status.release or grant:
             self.release_blocked = None
         self.release_grant = grant
         observation.release_grant = grant
+        if status.active and not grant and not observation.valid:
+            # The in-lane policy reports its hold with this reason.
+            observation.reason = status.reason
         if grant:
             # The grant replaces the clearance evidence; every release check
             # (route, mode, trajectory, own stop, single coordinator) still holds.
@@ -937,6 +950,40 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         self.native_srm_hold = bool(status.active and not srm_fresh and ego_ok)
         self.native_yield_cleared = bool(grant)
         return observation
+
+    def operator_action_status(self):
+        """Why the coordinator cannot end its protective hold by itself, and the
+        documented operator procedure (status only; changes nothing)."""
+        reasons, procedure = [], None
+        reset = ('verify the scene is clear; switch Autoware to STOP mode; '
+                 'ros2 run cuip_v2x_emergency_yield reset_stop --confirm-scene-clear; restart the coordinator')
+        f = self.native.policy if self.native else None
+        if f is not None and getattr(f, 'operator_hold', False):
+            reasons.append('interrupted lateral maneuver: hold in place, no automatic return')
+            procedure = reset
+        elif f is not None and f.state == 'ERROR':
+            reasons.append('native pull-over ERROR: '+f.reason)
+            procedure = 'clear_failure (RViz panel) when the ambulance is clear, or: '+reset
+        elif (f is not None and f.state == 'FALLBACK_STOP'
+              and not getattr(self.native.observation, 'context_valid', True)):
+            # Held in place and unable to resume by itself (e.g. an unverified request scope).
+            reasons.append('native FALLBACK_STOP cannot resume automatically: '
+                           + (getattr(self.native, 'blocker', '') or 'context not verified'))
+            procedure = 'clear_failure (RViz panel) when the ambulance is clear, or: '+reset
+        adopted = [r for r in (getattr(self, 'context_change_reasons', None) or []) if 'adopted' in r]
+        if adopted and self.policy.active:
+            reasons.append('stop adopted from a previous coordinator process or the watchdog ('
+                           + '; '.join(adopted) + '); its encounter and route context are unknown')
+            procedure = reset
+        elif self.policy.active and (self.context_changed or self.policy.context_changed):
+            reasons.append('route/projection/control context changed during the yield: '
+                           + ', '.join(getattr(self, 'context_change_reasons', None) or ['unknown']))
+            procedure = procedure or reset
+        if self.srm_hold.status.operator_required:
+            reasons.append('SRM timeout without confirmed passage: '+self.srm_hold.status.reason)
+            procedure = procedure or ('~/release_yield after confirming the ambulance has passed, '
+                                      'or wait for a fresh observation')
+        return dict(required=bool(reasons), reasons=reasons, procedure=procedure)
 
     def clear_failure(self, request, response):
         """Operator recovery from ERROR / FALLBACK_STOP (RViz panel button).
@@ -1570,7 +1617,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
                 self.native.policy.fail('native observation/intent rejected: '+str(exc), time.monotonic(), True)
                 action = 'request_stop'
                 if allowed:self.adapter.request(True)
-            self.pullover_after_tick()
+            self.pullover_after_tick(now, observation)
             if self.ev_pullover and run_inlane and not self.native_busy() and action == 'none':
                 action = inlane_action      # no native yield: report the in-lane policy's action
         self.update_velocity_limit(allowed if self.native else False)
@@ -1590,6 +1637,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             self.manual_release = None
         hold = self.srm_hold.as_dict()
         status = dict(srm_hold=hold, release_grant=self.release_grant or None,
+                      operator_action=self.operator_action_status(),
                       release_blocked=getattr(self, 'release_blocked', None),
                       hold_reason=hold['reason'] if hold['active'] else None,
                       hold_remaining_s=hold['remaining_s'] if hold['active'] else None,

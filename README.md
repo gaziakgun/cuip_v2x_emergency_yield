@@ -338,8 +338,17 @@ velocity from the SRM track, classified against the ego heading and odometry.
 
 | Last known state | Behaviour |
 |---|---|
-| Ahead of the ego along its heading **and** range opening by more than `min_opening_mps` ("passed and moving away") | Release after `passed_release_grace_s` (2.0 s) through the normal `RESUMING → IDLE` path. |
-| Anything else: behind, beside, approaching, stationary, head-on (already passed but behind), unreliable track, never seen | Hold for `max_hold_s` (30.0 s), WARN every `warn_period_s` (1 s) with the remaining time, then release through `RESUMING` with a clear WARN. `max_hold_s <= 0` holds indefinitely. |
+| Passage **confirmed for the same encounter**: last known state ahead of the ego along its heading **and** range opening by more than `min_opening_mps`, observed continuously for `passage_confirmation_s` (1.0 s) before the loss | Release after `passed_release_grace_s` (2.0 s) through the normal `RESUMING → IDLE` path. |
+| Anything else: behind, beside, approaching, stationary, head-on (already passed but behind), unreliable track, never seen, a single "passed" sample, or a passage recorded for another station/generation | Protective hold. WARN every `warn_period_s` (1 s) with the remaining time; when `max_hold_s` (30.0 s) elapses the hold **escalates** (ERROR log, `srm_hold.operator_required`, event `escalated`) and keeps the stop. It is never released by the timer: communication loss is not passage. `max_hold_s <= 0` escalates immediately and holds indefinitely. |
+
+Changed 2026-12-10: before, case 2 released through `RESUMING` when `max_hold_s`
+elapsed, and one "passed" sample was enough for case 1. Both could release a stop
+whose ambulance was never seen to pass. Recovery from an escalated hold is a fresh
+SRM showing the ambulance beyond the release distance (normal clearance), or the
+operator (`~/release_yield`, or the `reset_stop` procedure for an adopted stop);
+`operator_action` in the status names the procedure. It also does so for a native
+pull-over in ERROR, for an interrupted lateral maneuver, and for a `FALLBACK_STOP`
+that cannot resume because its context is not verified.
 
 - The case is fixed when the hold starts.
 - A new valid SRM during the hold cancels the timeout (INFO log) and normal
@@ -352,14 +361,21 @@ velocity from the SRM track, classified against the ego heading and odometry.
   refuge, and then returns on the original mission (automatic resume) or requests
   the return (operator confirmation), exactly as after a measured pass. An in-lane
   `FALLBACK_STOP` resumes with the grant when `auto_resume_after_pass` is true.
+- Passage evidence is kept per encounter (classifier station, else SRM track
+  generation) while SRMs flow; it is cleared when the ambulance is no longer ahead
+  and opening, and a reacquired SRM of a different encounter never inherits it.
 - Status `/v2x/emergency_yield/status`: `srm_hold` (`active`, `case`,
-  `release_granted`, `remaining_s`, `elapsed_s`, `reason`, `last_known_ambulance`),
-  `release_grant`, `hold_reason`, `hold_remaining_s`.
+  `release_granted`, `remaining_s`, `elapsed_s`, `reason`, `last_known_ambulance`,
+  `operator_required`, `passage_basis` = `confirmed_passage` /
+  `passage_not_confirmed` / `passage_of_another_encounter` / `no_passage_evidence`,
+  `last_known_encounter`, `passage_confirmation_s`), `release_grant`, `hold_reason`,
+  `hold_remaining_s`, and `operator_action` (`required`, `reasons`, `procedure`).
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `srm_hold.passed_release_grace_s` | 2.0 | Case 1 grace. |
-| `srm_hold.max_hold_s` | 30.0 | Case 2 maximum hold; `<= 0` = indefinite. |
+| `srm_hold.max_hold_s` | 30.0 | Case 2: time until the hold escalates to the operator (it is not released); `<= 0` = escalate at once. |
+| `srm_hold.passage_confirmation_s` | 1.0 | How long "ahead and opening" must be observed before the loss to count as a confirmed passage. |
 | `srm_hold.min_opening_mps` | 0.5 | Opening rate needed for "moving away". |
 | `srm_hold.warn_period_s` | 1.0 | WARN period during the hold. |
 

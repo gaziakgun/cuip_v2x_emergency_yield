@@ -14,7 +14,7 @@ from tier4_planning_msgs.msg import RerouteAvailability
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
 from .native_mission import digest, route_id, Mission, valid_pose, STAMP_ROUNDING_S
-from .native_pull_over import NativeConfig, NativeInput, NativePullOver
+from .native_pull_over import NativeConfig, NativeInput, NativePullOver, DELEGATED
 from .ev_pullover import classifier_motion
 from .native_safety import (target_pose, elevation_at, covered, pose_tuple, footprint, safe_path, truncate_by_arc,
                             path_from_ego, prearrival_stop_ready, rejoins_route, ends_at,
@@ -39,12 +39,22 @@ DEFAULTS = {
     'native_pull_over.maximum_path_gap_m': 1.,
     'native_pull_over.maximum_source_path_gap_m': 2.5,
     'native_pull_over.modified_goal_topic': '/planning/scenario_planning/modified_goal',
+    # Preflight screen mirroring Autoware's reroute safety check (read only; the
+    # values must match mission_planner.param.yaml: reroute_time_threshold,
+    # minimum_reroute_length). A refuge closer than the required shared length
+    # plus the margin is not requested: Mission Planner would refuse it.
+    'native_pull_over.reroute_safety_screen': True,
+    'native_pull_over.reroute_time_threshold_s': 10.,
+    'native_pull_over.minimum_reroute_length_m': 30.,
+    'native_pull_over.reroute_safety_margin_m': 5.,
 }
 DEFAULTS.update({'native_pull_over.'+k:v for k,v in NativeConfig().__dict__.items()})
 # States in which the ego drives a validated refuge entry/exit plan.
 MANEUVER_STATES=('PULLING_OVER','ENGAGING','RETURNING')
 STATUS_TOPIC = '/v2x/emergency_yield/status'
 FAILURE_STATES = ('ERROR', 'FALLBACK_STOP')
+# Owned-scope reasons that only describe this session's own routing outcome.
+ROUTING_OUTCOME_SCOPE_REASONS = frozenset(('pull_over_request_rejected', 'pull_over_request_unknown'))
 
 
 def approach_side(motion):
@@ -429,10 +439,18 @@ class NativeBridge:
             self.candidate_assessments.append(check)
             if getattr(n, 'ev_pullover', False):
                 from .ev_pullover import eligible_shoulders
-                screened, _ = eligible_shoulders(n.pullover_config, [row],
+                # The same timing model as this cycle's mode selection
+                # (pullover_select): the simulator-only predicted timing when it
+                # is attested, the conservative model otherwise (vehicle default).
+                cycle_config = self.cycle_pullover_config()
+                # Diagnostic only (status pullover.timing): which model the preflight used.
+                n.pullover_preflight_timing = dict(
+                    predicted_timing=bool(cycle_config.experimental_predicted_timing),
+                    from_cycle=cycle_config is getattr(n, 'pullover_cycle_config', None))
+                screened, _ = eligible_shoulders(cycle_config, [row],
                     n.pullover_scenes(ros_now), n.shoulder_polygons())
                 from .ev_pullover import select
-                mode = select(n.pullover_config, n.pullover_entry(), screened)
+                mode = select(cycle_config, n.pullover_entry(), screened)
                 if not screened or not mode.ready:
                     reasons.append('not_a_classifier_eligible_shoulder_with_sufficient_time')
                     continue
@@ -474,6 +492,12 @@ class NativeBridge:
                 distance = row.get('route_distance_m')
                 if distance is None or not math.isfinite(distance) or distance < 0:
                     reasons.append('invalid_screened_route_distance')
+                else:
+                    shortfall = self.reroute_safety_shortfall(distance)
+                    if shortfall is not None:
+                        reasons.append('reroute_safety_length_not_met')
+                        check['reroute_safety'] = dict(route_distance_m=round(distance, 2),
+                            required_m=round(shortfall, 2) if math.isfinite(shortfall) else None)
                 if not reasons:
                     eligible.append((chosen, check, shoulder, distance))
             except (ValueError, KeyError, TypeError):
@@ -517,8 +541,40 @@ class NativeBridge:
             selected = chosen
             if getattr(n, 'ev_pullover', False):
                 from .ev_pullover import select
-                n.pullover_mode = select(n.pullover_config, n.pullover_entry(), [chosen])
+                n.pullover_mode = select(self.cycle_pullover_config(), n.pullover_entry(), [chosen])
         return selected
+
+    def cycle_pullover_config(self):
+        """PulloverConfig of this cycle: the one pullover_select used (cached on
+        the node each tick), else the node's static configuration."""
+        n = self.node
+        cached = getattr(n, 'pullover_cycle_config', None)
+        return cached if cached is not None else n.pullover_config
+
+    def reroute_safety_shortfall(self, distance):
+        """Autoware Mission Planner refuses a reroute while AUTONOMOUS when the
+        length shared by the current and the new route, up to the new goal, is
+        not above max(v * reroute_time_threshold, minimum_reroute_length)
+        (MissionPlanner::check_reroute_safety; 2026-12-09: 48.81 m < 50.13 m at
+        5.01 m/s refused the pull-over). Mission Planner skips the check below
+        0.01 m/s. Returns the required length when this refuge is closer than
+        that plus the configured margin, else None. A prediction only: a refusal
+        that still happens is handled by the policy (in-lane handover or ERROR),
+        so an unknown ego speed does not reject a candidate here."""
+        p, n = self.node.p, self.node
+        if not p.get('native_pull_over.reroute_safety_screen', True) or distance is None:
+            return None
+        try:
+            v = n.ego.twist.twist.linear
+            speed = math.hypot(float(v.x), float(v.y))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if not math.isfinite(speed) or speed < .01:
+            return None
+        required = (max(speed*float(p.get('native_pull_over.reroute_time_threshold_s', 10.)),
+                        float(p.get('native_pull_over.minimum_reroute_length_m', 30.)))
+                    + float(p.get('native_pull_over.reroute_safety_margin_m', 5.)))
+        return required if distance <= required else None
 
     def planner_feasibility(self):
         """Describe observed plan evidence, never infer hypothetical target feasibility."""
@@ -551,7 +607,7 @@ class NativeBridge:
                 if n.resume_binding != f.resume_context(o) or not f.return_context_valid(o):
                     n.clear_resume_confirmation()
             elif not n.legacy_fallback() and not (getattr(n, 'ev_pullover', False)
-                    and n.policy.active and f.state in ('NORMAL', 'COMPLETED')):
+                    and n.policy.active and f.state in ('NORMAL', 'COMPLETED', DELEGATED)):
                 # The hybrid's in-lane policy owns this confirmation; an idle
                 # native bridge must not revoke it between release and departure.
                 n.clear_resume_confirmation()
@@ -620,7 +676,18 @@ class NativeBridge:
             # SRM-timeout hold / release grants, decided by the node (srm_hold.py, ~/release_yield).
             srm_hold=bool(getattr(n,'native_srm_hold',False)),
             yield_cleared=bool(getattr(n,'native_yield_cleared',False)))
-        if outcome:o.rpc_state=outcome.state;o.rpc_key=outcome.key
+        if outcome:
+            o.rpc_state=outcome.state;o.rpc_key=outcome.key
+            o.rpc_cause=getattr(outcome,'cause','') or '';o.rpc_message=getattr(outcome,'message','') or ''
+        o.temporary_route_observed=bool(self.temporary_route_uuid is not None or self.temporary_route_key is not None
+                                        or f.owned_route_id is not None)
+        if getattr(n, 'ev_pullover', False):
+            # In-lane delegation facts (pullover_node.py): the in-lane policy runs
+            # beside the native lifecycle only in the classifier's pull-over mode.
+            o.inlane_active=bool(n.policy.active)
+            o.inlane_completed=bool(getattr(n,'delegated_inlane_completed',False))
+            live=getattr(n,'delegated_encounter_live',None)
+            o.encounter_live=bool(live()) if callable(live) else False
         search=n.shoulder_search
         map_fresh=search is not None and time.monotonic()-n.map_receipt<=p['pull_over.map_timeout_s']
         o.context_valid &= map_fresh
@@ -642,7 +709,28 @@ class NativeBridge:
         if f.owns_maneuver:
             self._set_scope('owned',self._owned_scope(o))
             if not self.request_scope_verified():
-                o.context_valid=False
+                # A refused or unknown outcome of this session's own pull-over
+                # request is a routing outcome, not a changed context: leave it to
+                # the policy's specific handling (in-lane handover or ERROR with
+                # the routing reason). Any other scope reason invalidates the context.
+                routing_only=bool(f.state=='REQUESTING_PULL_OVER' and self.scope_reasons and
+                    set(self.scope_reasons)<=ROUTING_OUTCOME_SCOPE_REASONS)
+                # FALLBACK_STOP after a definitively refused request (sim 2026-12-10
+                # S2: the classifier re-check aborted the pull-over in the same tick
+                # the refusal arrived): Autoware refused before changing anything, so
+                # with the route version unchanged, no temporary route and nothing
+                # pending or unknown, the refusal is not a context change either.
+                # Otherwise the fallback could never resume. An unknown outcome, or
+                # any other scope reason, still invalidates the context.
+                if not routing_only and f.state=='FALLBACK_STOP' and set(self.scope_reasons)=={'pull_over_request_rejected'}:
+                    req=self.router.ledger.get(f'{f.session}:pull_over') if f.route_attempted else None
+                    routing_only=bool(req is not None and getattr(req,'definitive_rejection',False)
+                        and self.router.future is None
+                        and not any(v.state=='unknown' for v in self.router.ledger.values())
+                        and self.route_version==f.request_route_version
+                        and not o.temporary_route_observed)
+                if not routing_only:
+                    o.context_valid=False
                 self.blocker='request_scope_unverified: '+', '.join(self.scope_reasons or ['unknown'])
         else:
             self._set_scope('none',['no_native_request_under_evaluation'])
@@ -852,6 +940,16 @@ class NativeBridge:
                     maneuver_sweep_margin_applied=moving,localization_uncertainty_m=localization,vehicle_limits=limits),
                source='native_bridge.NativeBridge._make_input',scope='runtime')
         o.context_valid &= contained
+        # The original driving corridor alone (no refuge): the in-lane handover
+        # after a refused request needs the whole footprint on the original road.
+        # Cached per map geometry and route lanelet set: rebuilding the union every
+        # tick doubled the per-tick geometry cost (sim 2026-12-10: 0.15-0.2 s ticks).
+        corridor_key=(id(search.geometry),frozenset(i for i in road_ids if i in search.geometry.lanes))
+        if getattr(self,'_corridor_cache',(None,None))[0]!=corridor_key:
+            self._corridor_cache=(corridor_key,unary_union([Polygon(poly) for poly in road_polygons])
+                                  if road_polygons else None)
+        corridor=self._corridor_cache[1]
+        o.inside_original_corridor=bool(corridor is not None and corridor.covers(footprint(pose,limits,corridor_margin)))
         occupancy=n.obstacle_regions(ros_now)
         min_receipt=max(self.route_receipt,f.route_requested_at or -math.inf)
         approach_path=False
@@ -1051,8 +1149,60 @@ class NativeBridge:
                 stop_observed=o.stop_observed,stop_pending=o.stop_pending,stop_unknown=o.stop_unknown,
                 routing_pending=o.routing_pending,routing_unknown=o.routing_unknown,
                 other_stop=o.other_stop,existing_hold=o.existing_hold,rpc_state=o.rpc_state),
-            other_stop_sources=sorted(str(v) for v in (getattr(n.adapter,'other_sources',None) or [])))
+            other_stop_sources=sorted(str(v) for v in (getattr(n.adapter,'other_sources',None) or [])),
+            routing=self.routing_snapshot(),
+            handover=dict(f.handover) if getattr(f,'handover',None) else None,
+            failure_class=self.failure_class(record_reason=f.reason,from_state=from_state))
         self.failures=(self.failures+[record])[-5:]
+
+    def routing_snapshot(self):
+        """Routing evidence of this session, to tell apart: service unavailable,
+        explicit rejection, timeout/unknown, accepted request followed by an
+        unexpected route, and no request at all."""
+        f,router=self.policy,self.router
+        key=f'{f.session}:pull_over' if f.route_attempted else None
+        outcome=router.ledger.get(key) if key else None
+        def ready(kind):
+            client=router.clients.get(kind)
+            try:return bool(client.service_is_ready()) if client is not None else None
+            except Exception:return None  # noqa: BLE001 - diagnostics only
+        return dict(request_key=key,
+            outcome=outcome.as_dict() if outcome is not None and hasattr(outcome,'as_dict') else
+                (dict(state=outcome.state,message=outcome.message) if outcome is not None else None),
+            last_outcome=router.outcome.as_dict() if router.outcome is not None and hasattr(router.outcome,'as_dict') else None,
+            pending=router.future is not None,
+            unknown_keys=sorted(k for k,v in router.ledger.items() if v.state=='unknown'),
+            service_ready=dict(pull_over=ready('pull_over'),return_=ready('return'),clear=ready('clear')),
+            original_route_id=f.mission.identity if f.mission else None,
+            current_route_id=self.observation.route_identity or None,
+            route_version=self.route_version,request_route_version=f.request_route_version,
+            route_changed_since_request=bool(f.route_attempted and (self.route_version!=f.request_route_version)),
+            temporary_route_uuid_pinned=self.temporary_route_uuid is not None,
+            temporary_route_key=self.temporary_route_key,
+            owned_route_id=f.owned_route_id,
+            temporary_route_observed=bool(self.temporary_route_uuid is not None or f.owned_route_id is not None))
+
+    def failure_class(self,record_reason='',from_state=''):
+        """One label for what ended the encounter (diagnostics only)."""
+        f,o=self.policy,self.observation
+        outcome=self.router.ledger.get(f'{f.session}:pull_over') if f.route_attempted else None
+        # After arrival in the refuge the pull-over itself succeeded; a failure while
+        # restoring/engaging/recovering is a return failure (sim 2026-12-10: return
+        # trajectory failed the swept-corridor check during ENGAGING).
+        if getattr(f,'arrived',False) and from_state in ('RESTORING_MISSION','ENGAGING','RECOVERING',
+                'AWAITING_RESUME_CONFIRMATION','WAITING_FOR_AMBULANCE'):
+            return 'return_not_verified' if from_state in ('ENGAGING','RECOVERING') else 'post_arrival_failure'
+        if getattr(f,'operator_hold',False):return 'interrupted_lateral_maneuver'
+        if outcome is not None:
+            cause=getattr(outcome,'cause','')
+            if outcome.state=='rejected':
+                return 'routing_service_unavailable' if cause=='service_unavailable' else 'routing_rejected'
+            if outcome.state=='unknown':return 'routing_outcome_unknown'
+            if outcome.state=='accepted' and (o.unexpected_route or 'verification' in record_reason):
+                return 'accepted_request_unexpected_route'
+        if not o.fresh and not o.srm_hold:return 'observation_lost'
+        if not o.context_valid:return 'context_invalidated'
+        return 'other'
 
     def status(self):
         f=self.policy;o=self.router.outcome
@@ -1081,6 +1231,10 @@ class NativeBridge:
                 safety_policy_id=self.safety_policy_id),
             route_result=o.state if o else 'not_requested',
             route_result_message=getattr(o, 'message', None),
+            route_result_cause=getattr(o, 'cause', None) or None,
+            routing=self.routing_snapshot(),
+            delegated_to_in_lane=f.delegated,
+            rejection_handover=dict(f.handover) if getattr(f, 'handover', None) else None,
             intent=self.router.last_intent,
             original_mission_id=f.mission.identity if f.mission else None,owned_route_id=f.owned_route_id,
             route_verified=self.observation.route_verified,path_verified=self.observation.path_verified,

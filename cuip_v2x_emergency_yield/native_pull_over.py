@@ -13,7 +13,10 @@ STATES = ('NORMAL', 'EVALUATING', 'REQUESTING_PULL_OVER', 'PULLING_OVER',
           # Automatic resume after an arrival in the refuge (auto_resume_after_pass).
           'RESTORING_MISSION', 'ENGAGING',
           # Operator recovery from ERROR / FALLBACK_STOP (clear_failure service).
-          'RECOVERING')
+          'RECOVERING',
+          # Definitively rejected pull-over request, original mission unchanged:
+          # the in-lane yield owns the encounter (see _pull_over_rejected).
+          'IN_LANE_DELEGATED')
 
 
 @dataclass(frozen=True)
@@ -198,6 +201,25 @@ class NativeInput:
     # classifier's per-yield mode decision (start / do not start). Passage, critical
     # distance and every other check are unchanged.
     trigger: object = None
+    # Routing outcome detail of the last request (routing_adapter.Outcome): the
+    # cause tells a definitive rejection (explicit_rejection / service_unavailable)
+    # from an unknown outcome (timeout / transport_error).
+    rpc_cause: str = ''
+    rpc_message: str = ''
+    # A temporary (refuge) route of this session was pinned or adopted.
+    temporary_route_observed: bool = False
+    # Full ego footprint inside the union of the original route's road lanelets.
+    inside_original_corridor: bool = False
+    # In-lane delegation after a rejected pull-over request (IN_LANE_DELEGATED):
+    # the node's in-lane policy is active / has completed its yield since the
+    # handover, and the delegated encounter still asks for a yield.
+    inlane_active: bool = False
+    inlane_completed: bool = False
+    encounter_live: bool = False
+
+
+# Handover from a rejected pull-over request to the in-lane yield.
+DELEGATED = 'IN_LANE_DELEGATED'
 
 
 @dataclass(frozen=True)
@@ -244,14 +266,25 @@ class NativePullOver:
         self.recover_requested = False
         self.service_requested_at = None
         self.request_previous_route_id = None
+        # Evidence of the last rejected-request handover decision (status only).
+        self.handover = None
+        self.delegation_idle_since = None
 
     @property
     def active(self):
         return self.state not in ('NORMAL', 'COMPLETED')
 
     @property
+    def delegated(self):
+        """The in-lane yield owns this encounter after a definitively rejected
+        pull-over request that changed nothing (IN_LANE_DELEGATED)."""
+        return self.state == DELEGATED
+
+    @property
     def owns_maneuver(self):
-        return self.active and self.mission is not None and self.route_attempted
+        # A delegated encounter has no native maneuver: the request was refused
+        # before any route change and the in-lane policy owns stop and release.
+        return self.active and self.mission is not None and self.route_attempted and not self.delegated
 
     def transition(self, state, reason, now):
         assert state in STATES
@@ -755,6 +788,112 @@ class NativePullOver:
             return self.fail('pull-over abandoned before the lateral move: '+reason, now)
         raise ValueError('abort_to_in_lane only before the lateral move, not in '+self.state)
 
+    # ------------------------------------------------ rejected request handover
+    def rejection_handover_blockers(self, o):
+        """Why a rejected pull-over request can NOT be handed to the in-lane yield.
+
+        Empty only when the request of this session was definitively refused
+        (answered success=false, or never dispatched), nothing of it can still
+        arrive, the original mission is demonstrably the current route, no
+        temporary route or lateral move exists, the ego is inside the original
+        road corridor and the runtime context and stop ownership are clean.
+        """
+        key = f'{self.session}:pull_over'
+        reasons = []
+        if self.state != 'REQUESTING_PULL_OVER':
+            reasons.append('not_requesting_pull_over')
+        if o.trigger is None:
+            # Only the classifier pull-over mode runs the in-lane policy beside
+            # the native lifecycle; the legacy distance mode has no owner to hand to.
+            reasons.append('in_lane_delegation_requires_classifier_pull_over_mode')
+        if o.rpc_key != key or o.rpc_state != 'rejected':
+            reasons.append('request_not_rejected')
+        elif o.rpc_cause not in ('explicit_rejection', 'service_unavailable'):
+            reasons.append('rejection_cause_not_definitive')
+        if o.routing_pending or o.routing_unknown:
+            reasons.append('routing_transaction_unsettled')
+        if self.lateral_move_started:
+            reasons.append('lateral_move_started')
+        if o.temporary_route_observed or self.owned_route_id is not None:
+            reasons.append('temporary_route_observed')
+        if self.mission is None or o.route_identity != self.mission.identity:
+            reasons.append('original_route_identity_not_verified')
+        if o.route_version != self.request_route_version or o.route_identity != self.request_previous_route_id:
+            reasons.append('route_changed_since_request')
+        if o.route_state != 'SET':
+            reasons.append('route_state_not_set')
+        if o.unexpected_route:
+            reasons.append('unexpected_route')
+        if not o.autonomous:
+            reasons.append('operation_mode_not_autonomous')
+        if not o.context_valid:
+            reasons.append('runtime_context_invalid')
+        if not o.planner_ready:
+            reasons.append('planner_not_ready')
+        if not o.fresh or o.track_generation != self.generation:
+            reasons.append('observation_not_fresh_or_encounter_changed')
+        if not o.inside_original_corridor:
+            reasons.append('ego_outside_original_corridor')
+        if o.other_stop or o.stop_unknown or o.stop_pending:
+            reasons.append('stop_ownership_not_clean')
+        return reasons
+
+    def _pull_over_rejected(self, now, o):
+        """REQUESTING_PULL_OVER and this session's request was refused."""
+        blockers = self.rejection_handover_blockers(o)
+        detail = f'{o.rpc_cause or "unclassified"}: {o.rpc_message or "no message"}'
+        self.handover = dict(decided_at=now, session=self.session, cause=o.rpc_cause or None,
+                             message=o.rpc_message, blockers=list(blockers),
+                             accepted=not blockers, original_route_id=self.mission.identity if self.mission else None,
+                             route_version=o.route_version, request_route_version=self.request_route_version,
+                             stop_transferred=bool(not blockers and o.stop_observed))
+        if blockers:
+            return self.fail(f'pull-over routing rejected ({detail}); in-lane handover blocked: '
+                             + ', '.join(blockers) + '; protective hold, operator recovery required', now, True)
+        self.delegation_idle_since = None
+        self.transition(DELEGATED, f'pull-over routing rejected ({detail}); original mission unchanged and '
+                        'verified; in-lane yield owns this encounter', now)
+        return Intent()
+
+    def _end_delegation(self, state, reason, now):
+        self.mission = self.candidate = self.owned_route_id = None
+        self.route_attempted = False
+        self.trigger_sample = self.decision_since = self.delegation_idle_since = None
+        self.pass_sample = self.stop_since = self.route_requested_at = None
+        self.transition(state, reason, now)
+        return Intent()
+
+    def _delegated(self, now, o):
+        """IN_LANE_DELEGATED: the node's in-lane policy owns stop and release.
+
+        Issues no stop, route or release of its own. It watches that nothing of
+        the refused request appears (a routing transaction or a route other than
+        the original mission: ownership is then uncertain -> ERROR, protective
+        hold), and ends with the in-lane yield (COMPLETED) or, when the in-lane
+        policy never became active, once the encounter no longer asks for a
+        yield (NORMAL: nothing is held, nothing is released)."""
+        if o.routing_pending or o.routing_unknown:
+            return self.fail('routing transaction pending/unknown while the in-lane yield owns the encounter '
+                             'after a rejected pull-over request', now, True)
+        if self.mission is None or o.route_identity != self.mission.identity:
+            return self.fail('route changed while the in-lane yield owns the encounter after a rejected '
+                             'pull-over request; route ownership uncertain', now, True)
+        if o.inlane_completed:
+            return self._end_delegation('COMPLETED', 'in-lane yield completed after the rejected pull-over '
+                                        'request; original mission unchanged', now)
+        if o.inlane_active or o.encounter_live:
+            self.delegation_idle_since = None
+            self.reason = ('in-lane yield active after the rejected pull-over request' if o.inlane_active else
+                           'in-lane yield owns this encounter after the rejected pull-over request; '
+                           'awaiting its trigger')
+            return Intent()
+        if self.delegation_idle_since is None or now < self.delegation_idle_since:
+            self.delegation_idle_since = now
+        if now-self.delegation_idle_since < self.c.passed_confirmation_s:
+            return Intent()
+        return self._end_delegation('NORMAL', 'delegated encounter no longer asks for a yield before the in-lane '
+                                    'trigger; nothing held, nothing released', now)
+
     def step(self, now, o):
         result = self._step(now, o)
         self.last_intent = result
@@ -853,6 +992,13 @@ class NativePullOver:
             self.started = now
             self.transition('REQUESTING_PULL_OVER', 'requesting native temporary destination', now)
             return self._route_request('pull_over', o, now)
+        if self.state == DELEGATED:
+            return self._delegated(now, o)
+        if (self.state == 'REQUESTING_PULL_OVER' and o.rpc_key == f'{self.session}:pull_over'
+                and o.rpc_state == 'rejected'):
+            # Before the generic freshness/context check: a refused request is a
+            # routing outcome, not a context change, and is reported as such.
+            return self._pull_over_rejected(now, o)
 
         if ((not o.fresh and not o.srm_hold) or not o.context_valid or o.track_generation != self.generation):
             return self.fail('stale SRM/localization or changed projection/map/acquisition', now, True)

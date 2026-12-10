@@ -93,19 +93,26 @@ def test_case1_passed_and_moving_away_releases_after_the_grace():
     assert s.release and s.event == ''                      # latched, reported once
 
 
-def test_case2_holds_for_max_hold_warning_each_second_then_releases():
+def test_case2_holds_for_max_hold_warning_each_second_then_escalates_without_release():
+    # Changed 2026-12-10 (requirement: never release solely because the maximum
+    # hold elapsed). Before: the maximum hold granted a release.
     p = holding(NOT_PASSED)
-    warns = []
-    for i in range(0, 301):
+    warns, events = [], []
+    for i in range(0, 601):
         t = 10.+i*.1
         s = p.step(t, True, False)
+        events.append(s.event)
         if s.warn:
             warns.append(round(t, 1))
         if t < 40.-1e-9:
-            assert not s.release and s.case == 'max_hold'
+            assert not s.release and s.case == 'max_hold' and not s.operator_required
             assert abs(s.remaining_s-(40.-t)) < 1e-6
-    assert s.release and s.event == 'released' and 'maximum hold elapsed' in s.reason
-    assert warns == [10.+i for i in range(30)]               # every second, none after the release
+        else:
+            assert not s.release and s.operator_required and s.remaining_s is None
+    assert events.count('escalated') == 1 and 'released' not in events
+    assert s.active and 'maximum hold elapsed' in s.reason and 'operator release' in s.reason
+    assert 'communication loss is not passage' in s.reason
+    assert warns == [10.+i for i in range(61)]               # keeps warning: the hold persists
 
 
 def test_unknown_last_state_also_uses_max_hold():
@@ -123,8 +130,9 @@ def test_max_hold_zero_or_negative_holds_indefinitely():
         p = holding(NOT_PASSED, max_hold_s=value)
         s = p.step(0., True, False)
         assert s.case == 'indefinite' and s.remaining_s is None
+        assert s.operator_required                           # escalated at once
         s = p.step(1e6, True, False)
-        assert s.active and not s.release and s.warn and 'indefinitely' in s.reason
+        assert s.active and not s.release and s.warn and 'operator release' in s.reason
 
 
 def test_passed_grace_is_independent_of_an_indefinite_max_hold():
@@ -178,7 +186,8 @@ def test_status_dictionary_reports_reason_and_remaining_time():
     p.step(12.25, True, False)
     d = p.as_dict()
     assert d['active'] and d['case'] == 'max_hold' and d['remaining_s'] == 17.75
-    assert d['last_known_ambulance'] == NOT_PASSED and 'holding the yield' in d['reason']
+    assert d['last_known_ambulance'] == NOT_PASSED and 'protective hold' in d['reason']
+    assert d['operator_required'] is False and d['passage_basis'] == 'no_passage_evidence'
     json.dumps(d)
 
 
@@ -376,17 +385,45 @@ def test_release_yield_without_a_yield_suppresses_a_fresh_ambulance(boundary, cl
     assert r.success and node.manual_release is None and node.suppressed_generation == 3
 
 
-def test_srm_timeout_grant_flows_into_the_observation(boundary, clock):
+def test_srm_max_hold_escalates_to_the_operator_and_never_grants_a_release(boundary, clock):
+    # Changed 2026-12-10: before, the maximum hold produced 'srm_timeout_max_hold'.
     node = make_node(boundary, execute_actions=True, **{'srm_hold.max_hold_s': 5.})
     node.policy.active = True                               # yield held, no SRM at all
     obs = node.apply_srm_hold(0., Observation(valid=False))
     assert node.srm_hold.status.active and node.srm_hold.status.case == 'max_hold' and not obs.release_grant
-    clock[0] += 5.
-    obs = node.apply_srm_hold(0., Observation(valid=False))
-    assert obs.release_grant == 'srm_timeout_max_hold' and node.release_grant == 'srm_timeout_max_hold'
-    node.policy.active = False                              # yield ended: hold and grant end
+    for _ in range(20):
+        clock[0] += 5.
+        obs = node.apply_srm_hold(0., Observation(valid=False))
+        assert not obs.release_grant and not node.release_grant and not node.native_yield_cleared
+    assert node.srm_hold.status.operator_required and 'operator release' in obs.reason
+    action = node.operator_action_status()
+    assert action['required'] and '~/release_yield' in action['procedure']
+    node.policy.active = False                              # yield ended: hold ends
     obs = node.apply_srm_hold(0., Observation(valid=False))
     assert not obs.release_grant and not node.srm_hold.status.active
+
+
+def test_srm_loss_after_a_confirmed_passage_grants_the_grace_release_through_the_node(boundary, clock):
+    # Node-level counterpart of the replaced max-hold grant test: the only timeout
+    # grant left is srm_timeout_grace, after a passage of the same encounter was
+    # observed for passage_confirmation_s; never before the grace elapses.
+    node = make_node(boundary, execute_actions=True)
+    encounter = ('generation', node.last_generation)
+    start = clock[0]
+    for i in range(16):                                     # 1.5 s of passed-and-opening samples
+        node.srm_hold.observe(PASSED, dict(reason='ahead of the ego and moving away'),
+                              now=start+i*.1, encounter=encounter)
+    clock[0] = start+1.6
+    node.policy.active = True                               # yield held, SRMs now lost
+    obs = node.apply_srm_hold(0., Observation(valid=False))
+    assert node.srm_hold.status.case == 'passed_grace' and not obs.release_grant
+    clock[0] += node.srm_hold.c.passed_release_grace_s-.1
+    obs = node.apply_srm_hold(0., Observation(valid=False))
+    assert not obs.release_grant                            # grace not over yet
+    clock[0] += .2
+    obs = node.apply_srm_hold(0., Observation(valid=False))
+    assert obs.release_grant == 'srm_timeout_grace' and node.release_grant == 'srm_timeout_grace'
+    assert not node.srm_hold.status.operator_required
 
 
 def test_status_reports_hold_reason_and_remaining_time(boundary, clock):
