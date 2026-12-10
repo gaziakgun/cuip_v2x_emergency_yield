@@ -16,6 +16,12 @@ A yield uses the pull-over only if all of these hold:
   the maneuver and its ``safety_margin_s``) is at most the time until the
   ambulance is within the native critical distance (50 m).
 
+The default-off ``simulator.rear_yield.enabled`` policy also admits a moving,
+reliable, same-direction BEHIND_NOT_CLOSING request when simulator-attested.
+Its class and measured relative motion stay unchanged. The same shoulder and
+native safety checks apply; rejection uses the ordinary in-lane stop within the
+pull-over request window. No convergence, passage or resume check is bypassed.
+
 Otherwise the yield waits for ``trigger_time_in_lane_s`` and stops in its lane.
 Before the lateral move (native EVALUATING / REQUESTING_PULL_OVER) the same
 checks run every cycle with the remaining approach; when one fails the
@@ -39,8 +45,8 @@ def classifier_motion(entry):
     f = entry.facts
     gap = abs(f.s_rel) if math.isfinite(f.s_rel) else f.distance
     closing = f.v_along-f.ego_speed
-    behind = entry.cls == 'BEHIND_APPROACHING' and f.s_rel < 0
-    ahead = entry.cls == 'ONCOMING' and f.s_rel > 0
+    behind = entry.cls == 'BEHIND_APPROACHING' and f.s_rel < 0 and closing > 0.
+    ahead = entry.cls == 'ONCOMING' and f.s_rel > 0 and closing < 0.
     converging = bool(f.valid and f.reliable and (behind or ahead))
     rate = abs(closing)
     conflict = gap/max(rate, .1) if math.isfinite(gap) and converging else None
@@ -71,10 +77,11 @@ class PulloverConfig:
     goal_search_forward_m: float = 40.  # reserve the native planner's forward refinement window
     safety_margin_s: float = 5.
     deceleration_mps2: float = 1.
+    experimental_predicted_timing: bool = False
 
     def __post_init__(self):
         for k, v in self.__dict__.items():
-            if k in ('enabled', 'oncoming_enabled'):
+            if k in ('enabled', 'oncoming_enabled', 'experimental_predicted_timing'):
                 continue
             if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
                 raise ValueError(f'pullover {k} must be finite and non-negative')
@@ -94,13 +101,17 @@ class ModeDecision:
     required_s: object = None        # time the pull-over needs (screening estimate, incl. margin)
     available_s: object = None       # time until the ambulance is within the critical distance
     excluded: tuple = ()             # shoulders rejected near a scene vehicle
+    predicted_available_s: object = None
+    conservative_available_s: object = None
 
     def as_dict(self):
         r = lambda v: round(v, 2) if isinstance(v, float) and math.isfinite(v) else v
         return dict(mode=self.mode, reason=self.reason, text=self.text, ready=self.ready, station=self.station,
                     shoulder_id=self.shoulder_id, shoulder_ahead_m=r(self.shoulder_ahead_m),
                     required_s=r(self.required_s), available_s=r(self.available_s),
-                    excluded_shoulders=list(self.excluded))
+                    excluded_shoulders=list(self.excluded),
+                    predicted_available_s=r(self.predicted_available_s),
+                    conservative_available_s=r(self.conservative_available_s))
 
 
 def _in_lane(reason, station=None, **kw):
@@ -125,6 +136,71 @@ def time_to_critical(entry, critical_m):
     if closing <= 1e-6:
         return math.inf
     return max(0., gap-critical_m)/closing
+
+
+
+def predicted_time_to_critical(entry, critical_m, deceleration_mps2):
+    """Diagnostic prediction with immediate constant ego deceleration."""
+    f = entry.facts
+    a = deceleration_mps2
+    ve = f.v_along
+    vh = max(0., f.ego_speed)
+
+    if not all(math.isfinite(v) for v in
+               (f.s_rel, ve, f.ego_speed, critical_m, a)):
+        return None
+
+    if f.s_rel >= 0 or ve <= 0 or a <= 0 or critical_m < 0:
+        return None
+
+    g = max(0., -f.s_rel-critical_m)
+    if g == 0:
+        return 0.
+
+    ts = vh/a
+    ds = vh**2/(2*a)
+
+    if g <= ve*ts-ds:
+        dv = ve-vh
+        root = math.sqrt(dv**2+2*a*g)
+        return 2*g/(root+dv) if dv >= 0 else (root-dv)/a
+
+    return (g+ds)/ve
+
+
+
+def decision_time_to_critical(entry, config):
+    """Select the timing model for simulation experiments."""
+    conservative = time_to_critical(
+        entry, config.critical_distance_m)
+
+    station = getattr(entry, 'station', None)
+
+    if not config.experimental_predicted_timing:
+        return conservative
+
+    # Reserved synthetic station IDs only.
+    if not isinstance(station, int):
+        return conservative
+
+    if not 4026531840 <= station <= 4294967295:
+        return conservative
+
+    if entry.cls not in (
+        'BEHIND_APPROACHING', 'BEHIND_NOT_CLOSING'
+    ):
+        return conservative
+
+    predicted = predicted_time_to_critical(
+        entry,
+        config.critical_distance_m,
+        config.deceleration_mps2
+    )
+
+    if predicted is None or not math.isfinite(predicted):
+        return conservative
+
+    return predicted
 
 
 def scene_points(entries, positions, cluster_of, alternatives=None):
@@ -201,7 +277,7 @@ def select(c, entry, candidates, scenes=(), polygons=None, screening_reason=''):
     if facts is None or not facts.valid or not facts.reliable:
         return _in_lane('yield motion is not reliable', station)
     allowed = PULLOVER_CLASSES+(('ONCOMING',) if c.oncoming_enabled else ())
-    if entry.cls not in allowed:
+    if entry.cls not in allowed and not getattr(entry, 'rear_yield_request', False):
         return _in_lane(f'class {entry.cls}' + (' (pullover.oncoming_enabled false)'
                                                 if entry.cls == 'ONCOMING' else ''), station)
     if getattr(entry, 'coasting', False):
@@ -222,9 +298,14 @@ def select(c, entry, candidates, scenes=(), polygons=None, screening_reason=''):
     if required is not None and math.isfinite(required):
         speed = c.approach_speed_mps if c.approach_speed_mps > 0 else max(facts.ego_speed, c.maneuver_speed_mps)
         required += c.goal_search_forward_m/max(speed, .1)
-    available = time_to_critical(entry, c.critical_distance_m)
+    available = decision_time_to_critical(entry, c)
     common = dict(station=station, shoulder_id=cand.get('lanelet_id'), shoulder_ahead_m=ahead,
-                  required_s=required, available_s=available, excluded=ex)
+                  required_s=required, available_s=available,
+                  conservative_available_s=time_to_critical(
+                      entry, c.critical_distance_m),
+                  predicted_available_s=predicted_time_to_critical(
+                      entry, c.critical_distance_m, c.deceleration_mps2),
+                  excluded=ex)
     if available is None or required is None or not math.isfinite(required):
         return _in_lane('pull-over timing unknown', **common)
     tau = entry.tau
@@ -255,14 +336,14 @@ def abort_reason(c, entry, shoulder_id, scenes, polygons, goal_arc_m, ego_speed,
     if getattr(entry, 'unreliable', None):
         return f'yield observation unreliable: {entry.unreliable}'
     allowed = PULLOVER_CLASSES+(('ONCOMING',) if c.oncoming_enabled else ())
-    if entry.cls not in allowed:
+    if entry.cls not in allowed and not getattr(entry, 'rear_yield_request', False):
         return f'yield vehicle is now {entry.cls}'
     if candidate is not None:
         sid = shoulder_near_scene(candidate, scenes, c.scene_clearance_m, (polygons or {}).get(shoulder_id))
         if sid is not None:
             return f'on-scene vehicle {sid} at shoulder {shoulder_id}'
     need = remaining_time(c, goal_arc_m, ego_speed)
-    available = time_to_critical(entry, c.critical_distance_m)
+    available = decision_time_to_critical(entry, c)
     if need is not None and available is not None and need > available:
         return (f'pull-over can no longer complete: needs {need:.0f} s, ambulance within '
                 f'{c.critical_distance_m:g} m in {available:.0f} s')

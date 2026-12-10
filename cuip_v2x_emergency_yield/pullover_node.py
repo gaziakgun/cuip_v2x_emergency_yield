@@ -24,7 +24,7 @@ from .ev_pullover import (PulloverConfig, ModeDecision, select, abort_reason, sc
                           BEFORE_LATERAL_MOVE, IN_LANE, PULL_OVER)
 
 PULLOVER_DEFAULTS = {'pullover.enabled': False, 'pullover.oncoming_enabled': False,
-                     'pullover.scene_clearance_m': 30.}
+                     'pullover.scene_clearance_m': 30., 'simulator.rear_yield.enabled': False}
 # Graph evidence of the planning simulator (and of a vehicle, which vetoes it).
 SIMULATOR_NODES = ('simple_planning_simulator',)
 VEHICLE_NODE_MARKERS = ('pacmod', 'vehicle_interface', 'socketcan', 'can_bridge', 'ros_bridge')
@@ -42,6 +42,8 @@ class PulloverNodeMixin:
         self.native_trigger = None
         self.native_was_busy = False
         self.sim_attest = dict(attested=False, checked=-math.inf, reason='not checked yet')
+        if p.get('simulator.rear_yield.enabled', False) and not self.ev_pullover:
+            raise ValueError('simulator.rear_yield.enabled requires classifier pull-over mode and native preflight')
         if not self.ev_pullover:
             return
         if self.native is None:
@@ -132,6 +134,23 @@ class PulloverNodeMixin:
         return {k: v['polygon'] for k, v in search.shoulders.items()} if search is not None else {}
 
     # ---------------------------------------------------------------- tick
+    def timing_config_for_cycle(self):
+        import os
+        from dataclasses import replace
+
+        enabled = (
+            os.environ.get('EV_SIM_DYNAMIC_TIMING') == '1'
+            and os.environ.get('ROS_LOCALHOST_ONLY') == '1'
+            and self.context.get_domain_id() == 180
+            and not self.simulation_clock
+            and self.simulation_attested()
+        )
+
+        return replace(
+            self.pullover_config,
+            experimental_predicted_timing=bool(enabled)
+        )
+
     def pullover_select(self, now, observation):
         """Before the decision policies. Sets ``self.pullover_mode`` and
         ``self.native_trigger``; withholds the in-lane trigger while the pull-over
@@ -159,10 +178,10 @@ class PulloverNodeMixin:
             if f.state in BEFORE_LATERAL_MOVE:
                 arc = getattr(self.native.observation, 'goal_arc_m', math.inf)
                 ego_v = observation.ego_speed if math.isfinite(observation.ego_speed) else 0.
-                why = abort_reason(self.pullover_config, entry, (f.candidate or {}).get('lanelet_id'),
+                why = abort_reason(PulloverNodeMixin.timing_config_for_cycle(self), entry, (f.candidate or {}).get('lanelet_id'),
                                    scenes, polygons, arc if math.isfinite(arc) else None, ego_v, f.candidate)
                 if not why and f.state == 'EVALUATING':
-                    fresh = select(self.pullover_config, entry, self.shoulder_result.get('ranked_candidates', []),
+                    fresh = select(PulloverNodeMixin.timing_config_for_cycle(self), entry, self.shoulder_result.get('ranked_candidates', []),
                                    scenes, polygons)
                     if fresh.mode != PULL_OVER:
                         why = fresh.reason
@@ -175,7 +194,7 @@ class PulloverNodeMixin:
                                                       self.pullover_mode.station)
             self.native_trigger = bool(f.state not in ('NORMAL', 'COMPLETED'))
             return
-        mode = select(self.pullover_config, entry, self.shoulder_result.get('ranked_candidates', []),
+        mode = select(PulloverNodeMixin.timing_config_for_cycle(self), entry, self.shoulder_result.get('ranked_candidates', []),
                       scenes, polygons, self.shoulder_result.get('reason', ''))
         if entry is not None and entry.station == getattr(self, 'pullover_fallback_station', None):
             why = self.pullover_fallback_reason
@@ -184,6 +203,15 @@ class PulloverNodeMixin:
             self.pullover_fallback_station = None
         self.pullover_mode = mode
         self.native_trigger = bool(mode.mode == PULL_OVER and mode.ready)
+        if (entry is not None and getattr(entry, 'rear_yield_request', False)
+                and not entry.suppressed and not entry.unreliable
+                and mode.mode == IN_LANE
+                and math.isfinite(entry.tau) and entry.tau <= self.pullover_config.trigger_time_s
+                and -entry.facts.s_rel <= self.p['max_trigger_distance_m']):
+            # The ordinary selector has screened the pull-over first. If its
+            # feasibility/timing fails (or native preflight latched a fallback),
+            # request the existing in-lane policy without changing convergence.
+            observation.trigger = True
         if self.native_trigger:
             # The selected native mode owns this yield, including while native
             # confirmation is pending. Never issue the in-lane stop on the same tick;

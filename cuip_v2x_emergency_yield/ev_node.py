@@ -367,6 +367,8 @@ class EvNodeMixin:
         """Classify and arbitrate before observe(); points the legacy single-track
         fields (tracker, srm_receipt, last_srm) at the focus station."""
         self.rebuild_corridor()
+        self.ev.rear_yield_enabled = bool(self.p.get('simulator.rear_yield.enabled', False)
+                                          and self.simulation_attested())
         ego_xy, ego_speed = None, 0.
         if self.ego is not None and self.fresh(self.ego, self.ego_receipt, now):
             p, v = self.ego.pose.pose.position, self.ego.twist.twist.linear

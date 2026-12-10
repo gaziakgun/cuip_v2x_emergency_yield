@@ -25,7 +25,8 @@ from .ev_classifier import (ClassifierConfig, EvClassifier, track_facts, crossin
                             derived_only)
 from .follow_policy import FollowBand, FollowConfig
 from .move_over import EgoState, MoveOverConfig, MoveOverPolicy, member_from, scene_facts
-from .response_arbiter import Entry, TriggerConfig, arbitrate, crossing_stop, follow_for, yield_trigger
+from .response_arbiter import (Entry, TriggerConfig, arbitrate, crossing_stop, follow_for,
+                               yield_trigger, rear_yield_candidate)
 
 YIELD_STARTERS = ('BEHIND_APPROACHING', 'ONCOMING', 'WRONG_WAY', 'CROSSING')
 ROTATION_WARN_HOLD_S = 10.      # the simultaneous-rotation warning stays in the status this long
@@ -161,6 +162,7 @@ class EvCoordinator:
         self.latency_all = LatencyMonitor(time_config.latency_window_s)   # survives forgotten stations
         self.time_config, self.cls_config = time_config, cls_config
         self.trigger_config, self.follow_config = trigger_config, follow_config
+        self.rear_yield_enabled = False  # runtime simulator attestation, default off
         self.stations = {}
         self.corridor = None
         self.corridor_reason = 'awaiting map and route'
@@ -714,7 +716,11 @@ class EvCoordinator:
             if cls != st.last_class:
                 self.events.append((now, sid, st.last_class, cls, st.classifier.state.reason))
                 st.last_class = cls
-            trigger, tau, why = yield_trigger(cls, f, self.trigger_config, st.triggered, settled)
+            rear_request = bool(self.rear_yield_enabled and settled and not st.inputs.coasting()
+                                and not st.inputs.unreliable
+                                and rear_yield_candidate(cls, f, self.cls_config))
+            trigger, tau, why = yield_trigger(cls, f, self.trigger_config, st.triggered, settled,
+                                            rear_yield=rear_request)
             if cls == 'BEHIND_NOT_CLOSING' and sid in self.move_over.passed:
                 # A scene vehicle the ego passed while it stood: no close-behind yield
                 # (it is still standing; it gets the normal rules once it moves).
@@ -726,7 +732,8 @@ class EvCoordinator:
             used, used_key = st.inputs.active.upper(), (0 if trigger else 1, tau)
             dists = {used: f.s_rel}
             for label, fa in alts:
-                ta, taua, whya = yield_trigger(cls, fa, self.trigger_config, st.triggered, settled)
+                ta, taua, whya = yield_trigger(cls, fa, self.trigger_config, st.triggered, settled,
+                    rear_yield=rear_request and rear_yield_candidate(cls, fa, self.cls_config))
                 if label in POSITION_ALTS:
                     dists[POSITION_ALTS[label]] = fa.s_rel
                     if (0 if ta else 1, taua) < used_key:
@@ -742,7 +749,7 @@ class EvCoordinator:
                 trigger = False
             e = Entry(sid, cls, f, trigger, tau, why, suppressed=(sid == suppressed),
                       move_over=self.mo_config.enabled, settled=settled,
-                      sample_time=track.time, coasting=st.inputs.coasting())
+                      sample_time=track.time, coasting=st.inputs.coasting(), rear_yield_request=rear_request)
             e.unreliable = st.inputs.unreliable
             e.unconfirmed = st.unconfirmed
             e.flags = st.inputs.flags() + ([f'unconfirmed: {e.unconfirmed}'] if e.unconfirmed else [])
@@ -1181,6 +1188,7 @@ class EvCoordinator:
                 return round(v, n) if isinstance(v, (int, float)) and math.isfinite(v) else None
             tracks.append(dict(
                 station=sid, cls=st.classifier.cls, candidate=st.classifier.state.candidate or None,
+                rear_yield_request=bool(e and e.rear_yield_request),
                 class_reason=st.classifier.state.reason, response=st.classifier.response,
                 trigger=e.trigger if e else False, trigger_reason=e.trigger_reason if e else '',
                 tau_s=r(e.tau) if e else None, suppressed=e.suppressed if e else False,

@@ -80,10 +80,11 @@ class Entry:
     settled: bool = True           # shared speed-estimate gate for per-yield mode choice
     sample_time: object = None     # accepted fused tracker sample, not the policy tick
     coasting: bool = False
+    rear_yield_request: bool = False  # simulator policy only; class/motion stay measured
 
     @property
     def response(self):
-        return response_of(self.cls, self.move_over)
+        return YIELD if self.rear_yield_request else response_of(self.cls, self.move_over)
 
 
 def _distance_rule(f, c):
@@ -132,7 +133,22 @@ def crossing_stop(f, c):
                 conflict_decel_mps2=round(need_conflict, 2) if math.isfinite(need_conflict) else None)
 
 
-def yield_trigger(cls, f, c, was_triggered=False, settled=True):
+def rear_yield_candidate(cls, f, config):
+    """Moving, reliable, same-direction rear EV; never invent closing motion.
+
+    Emergency activity and station filtering have already run at input ingestion.
+    This predicate changes response eligibility, not the motion classifier.
+    """
+    return bool(cls in ('BEHIND_APPROACHING', 'BEHIND_NOT_CLOSING')
+                and f.valid and f.reliable
+                and all(isinstance(v, (int, float)) and math.isfinite(v)
+                        for v in (f.s_rel, f.speed, f.v_along, f.heading_rel))
+                and f.s_rel < -config.beside_band_m
+                and f.speed > config.stationary_speed_mps and f.v_along > 0.
+                and abs(f.heading_rel) <= config.heading_tolerance_rad)
+
+
+def yield_trigger(cls, f, c, was_triggered=False, settled=True, rear_yield=False):
     """(trigger, tau, reason) for one track. ``was_triggered``: a time trigger,
     once met, holds until tau exceeds the threshold by ``trigger_hysteresis_s``
     (tau estimates jitter with the velocity estimate). ``settled`` False: the
@@ -144,7 +160,7 @@ def yield_trigger(cls, f, c, was_triggered=False, settled=True):
     if RESPONSE.get(cls) != YIELD and cls != 'BEHIND_NOT_CLOSING':
         return False, math.inf, ''
     distance = _distance_rule(f, c)
-    if cls == 'BEHIND_NOT_CLOSING':
+    if cls == 'BEHIND_NOT_CLOSING' and not rear_yield:
         gap = -f.s_rel
         close = f.valid and 0 <= gap <= c.behind_close_yield_m
         return close, math.inf, (f'behind within {c.behind_close_yield_m:g} m' if close else '')
@@ -153,7 +169,7 @@ def yield_trigger(cls, f, c, was_triggered=False, settled=True):
         return True, 0., "wrong-way overtake in the ego's lane"
     if c.trigger_mode == 'distance' or cls == 'UNKNOWN_BEHIND':
         return distance, math.inf, ('inside the yield radius' if distance else 'outside the yield radius')
-    if cls == 'BEHIND_APPROACHING':
+    if cls == 'BEHIND_APPROACHING' or rear_yield:
         gap = -f.s_rel
         tau = gap/f.v_along if f.v_along > .1 else math.inf
         timed = tau <= c.trigger_time_s+hold and gap <= c.max_trigger_distance_m
