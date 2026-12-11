@@ -111,10 +111,14 @@ mkdir -p ~/emergency_yield_ws/src && cd ~/emergency_yield_ws/src
 git clone <repository> cuip_v2x_emergency_yield    # check out the reviewed commit
 cd ~/emergency_yield_ws
 colcon build --packages-select cuip_v2x_emergency_yield
-colcon test --packages-select cuip_v2x_emergency_yield && colcon test-result --verbose
 source install/setup.bash
 sha256sum install/cuip_v2x_emergency_yield/share/cuip_v2x_emergency_yield/config/vehicle_*.yaml
 ```
+**Do not run `colcon test` on the vehicle computer.** Many unit tests start real coordinator
+nodes in the current ROS domain, some with actions enabled, so they would join the vehicle's
+graph. The tests run on a development machine for the reviewed commit. The exact,
+step-separated vehicle commands (install, read-only inspection, shadow start) are in
+`tools/vehicle_inspection/PHYSICAL_VEHICLE_STEPS.md`.
 
 ## Before the first session: read-only compatibility checks
 
@@ -123,7 +127,9 @@ commit and preset, ROS/RMW/DDS, overlays, vehicle and sensor model, the real SRM
 payload samples, rates, clock synchronization, localization, planning, route and mode interfaces
 (including the TRANSIENT_LOCAL QoS the node needs), stop and velocity-limit interfaces, diagnostics
 and the DDS lease against the watchdog respawn delay. **The real SRM/BSM schema has not been
-recorded yet; until it has, stage B can run only with synthetic inputs.**
+recorded yet; until it has, stage B can run only with synthetic inputs.** The standalone tool
+`tools/vehicle_inspection/ey_vehicle_inspect.py` collects all of this read-only in one bounded run
+and lists the missing evidence (`tools/vehicle_inspection/README.md`).
 
 ## Start order
 

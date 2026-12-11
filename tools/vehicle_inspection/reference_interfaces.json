@@ -1,0 +1,146 @@
+{
+ "autoware_adapi_v1_msgs/msg/OperationModeState": {
+  "is_autonomous_mode_available": "boolean",
+  "is_autoware_control_enabled": "boolean",
+  "is_in_transition": "boolean",
+  "is_local_mode_available": "boolean",
+  "is_remote_mode_available": "boolean",
+  "is_stop_mode_available": "boolean",
+  "mode": "uint8",
+  "stamp": "builtin_interfaces/Time"
+ },
+ "autoware_adapi_v1_msgs/msg/RouteState": {
+  "stamp": "builtin_interfaces/Time",
+  "state": "uint16"
+ },
+ "autoware_adapi_v1_msgs/srv/ChangeOperationMode": {
+  "request": {},
+  "response": {
+   "status": "autoware_adapi_v1_msgs/ResponseStatus"
+  }
+ },
+ "autoware_adapi_v1_msgs/srv/ClearRoute": {
+  "request": {},
+  "response": {
+   "status": "autoware_adapi_v1_msgs/ResponseStatus"
+  }
+ },
+ "autoware_adapi_v1_msgs/srv/SetRoute": {
+  "request": {
+   "goal": "geometry_msgs/Pose",
+   "header": "std_msgs/Header",
+   "option": "autoware_adapi_v1_msgs/RouteOption",
+   "segments": "sequence<autoware_adapi_v1_msgs/RouteSegment>"
+  },
+  "response": {
+   "status": "autoware_adapi_v1_msgs/ResponseStatus"
+  }
+ },
+ "autoware_adapi_v1_msgs/srv/SetRoutePoints": {
+  "request": {
+   "goal": "geometry_msgs/Pose",
+   "header": "std_msgs/Header",
+   "option": "autoware_adapi_v1_msgs/RouteOption",
+   "waypoints": "sequence<geometry_msgs/Pose>"
+  },
+  "response": {
+   "status": "autoware_adapi_v1_msgs/ResponseStatus"
+  }
+ },
+ "autoware_internal_planning_msgs/msg/PathWithLaneId": {
+  "header": "std_msgs/Header",
+  "left_bound": "sequence<geometry_msgs/Point>",
+  "points": "sequence<autoware_internal_planning_msgs/PathPointWithLaneId>",
+  "right_bound": "sequence<geometry_msgs/Point>"
+ },
+ "autoware_internal_planning_msgs/msg/PlanningFactorArray": {
+  "factors": "sequence<autoware_internal_planning_msgs/PlanningFactor>",
+  "header": "std_msgs/Header"
+ },
+ "autoware_internal_planning_msgs/msg/VelocityLimit": {
+  "constraints": "autoware_internal_planning_msgs/VelocityLimitConstraints",
+  "max_velocity": "float",
+  "sender": "string",
+  "stamp": "builtin_interfaces/Time",
+  "use_constraints": "boolean"
+ },
+ "autoware_internal_planning_msgs/msg/VelocityLimitClearCommand": {
+  "command": "boolean",
+  "sender": "string",
+  "stamp": "builtin_interfaces/Time"
+ },
+ "autoware_map_msgs/msg/LaneletMapBin": {
+  "data": "sequence<uint8>",
+  "header": "std_msgs/Header",
+  "name_map": "string",
+  "version_map": "string",
+  "version_map_format": "string"
+ },
+ "autoware_map_msgs/msg/MapProjectorInfo": {
+  "map_origin": "geographic_msgs/GeoPoint",
+  "mgrs_grid": "string",
+  "projector_type": "string",
+  "scale_factor": "float",
+  "vertical_datum": "string"
+ },
+ "autoware_planning_msgs/msg/LaneletRoute": {
+  "allow_modification": "boolean",
+  "goal_pose": "geometry_msgs/Pose",
+  "header": "std_msgs/Header",
+  "segments": "sequence<autoware_planning_msgs/LaneletSegment>",
+  "start_pose": "geometry_msgs/Pose",
+  "uuid": "unique_identifier_msgs/UUID"
+ },
+ "autoware_planning_msgs/msg/PoseWithUuidStamped": {
+  "header": "std_msgs/Header",
+  "pose": "geometry_msgs/Pose",
+  "uuid": "unique_identifier_msgs/UUID"
+ },
+ "autoware_planning_msgs/msg/Trajectory": {
+  "header": "std_msgs/Header",
+  "points": "sequence<autoware_planning_msgs/TrajectoryPoint>"
+ },
+ "diagnostic_msgs/msg/DiagnosticArray": {
+  "header": "std_msgs/Header",
+  "status": "sequence<diagnostic_msgs/DiagnosticStatus>"
+ },
+ "nav_msgs/msg/Odometry": {
+  "child_frame_id": "string",
+  "header": "std_msgs/Header",
+  "pose": "geometry_msgs/PoseWithCovariance",
+  "twist": "geometry_msgs/TwistWithCovariance"
+ },
+ "std_msgs/msg/String": {
+  "data": "string"
+ },
+ "tier4_control_msgs/msg/IsStopped": {
+  "data": "boolean",
+  "requested_sources": "sequence<string>",
+  "stamp": "builtin_interfaces/Time"
+ },
+ "tier4_control_msgs/srv/SetStop": {
+  "request": {
+   "request_source": "string",
+   "stop": "boolean"
+  },
+  "response": {
+   "status": "autoware_common_msgs/ResponseStatus"
+  }
+ },
+ "tier4_external_api_msgs/srv/SetPreferredLane": {
+  "request": {
+   "lane_change_direction": "uint8"
+  },
+  "response": {
+   "status": "autoware_common_msgs/ResponseStatus"
+  }
+ },
+ "tier4_planning_msgs/msg/LateralOffset": {
+  "lateral_offset": "float",
+  "stamp": "builtin_interfaces/Time"
+ },
+ "tier4_planning_msgs/msg/RerouteAvailability": {
+  "availability": "boolean",
+  "stamp": "builtin_interfaces/Time"
+ }
+}

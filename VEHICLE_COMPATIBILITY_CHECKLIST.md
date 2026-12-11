@@ -5,6 +5,13 @@ change. **Every command here only reads.** None launches, sets, calls a service,
 changes a parameter. Run them with the vehicle's normal stack already started by its own
 operator; do not start this package for the inspection.
 
+**Preferred:** `tools/vehicle_inspection/ey_vehicle_inspect.py` collects every section below in
+one bounded, read-only run and writes a timestamped report with the missing evidence
+(`tools/vehicle_inspection/README.md`, steps in `tools/vehicle_inspection/PHYSICAL_VEHICLE_STEPS.md`).
+One difference from the manual commands: every `ros2` CLI command starts an rclpy node, which
+publishes one `/parameter_events` message and may start the `ros2` daemon. The tool does
+neither.
+
 Rules:
 - Run in the vehicle's own environment: the shell the vehicle operator uses, with the vehicle's
   setup files sourced. Do not change `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION` or the DDS
