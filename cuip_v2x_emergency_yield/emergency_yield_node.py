@@ -1,5 +1,6 @@
 """V2X coordinator: Autoware retains all control and trajectory generation."""
 import copy
+import dataclasses
 import os
 import hashlib
 import json
@@ -44,7 +45,11 @@ from .road_geometry import project
 from .shoulder_search import (
     SearchConfig, ShoulderSearch, load_limits, relative_motion, geometry_status, PLANNING_BLOCKER,
     motion_status, point_at)
-from .deployment import native_execution_blockers, native_execution_requested, startup_refusal
+from .deployment import (native_execution_blockers, native_execution_requested, startup_refusal,
+                         deployment_profile_refusal)
+from .action_authority import (ActionAuthority, VELOCITY_LIMIT, STOP, ROUTE, LATERAL, LANE_CHANGE, SHADOW_FACTOR_TOPIC, SHADOW_WALL_TOPIC,
+                               create_publisher as create_guarded_publisher, is_real,
+                               reject_parameter_updates)
 from .shoulder_policy import ShoulderYieldDecision
 from .native_bridge import NativeBridge, DEFAULTS as NATIVE_DEFAULTS
 from .native_mission import FUTURE_STAMP_TOLERANCE_S, MAX_FUTURE_STAMP_TOLERANCE_S, STAMP_ROUNDING_S
@@ -115,9 +120,18 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         defaults.update({'pull_over.'+k: (list(v) if isinstance(v, tuple) else v)
                          for k,v in SearchConfig().__dict__.items()})
         defaults.update(NATIVE_DEFAULTS)
+        # Vehicle deployment profile (action_authority.py, deployment.py): '' for the
+        # development/simulation configuration; set by every config/vehicle_*.yaml.
+        defaults['deployment_profile'] = ''
         self.p = {key: self.declare_parameter(key, value).value for key, value in defaults.items()}
+        # Fixed for the life of the process, before any client or publisher exists.
+        self.action_authority = ActionAuthority(self.p['deployment_profile'], self.p['execute_actions'])
+        self.action_authority.logger = self.get_logger()
         # Emergency-vehicle classifier (ev_node.py); off by default.
         self.declare_ev_parameters()
+        refusal = deployment_profile_refusal(self.p)
+        if refusal:
+            raise ValueError(refusal)
         for key in ('srm_timeout_s', 'control_update_rate_hz', 'input_timeout_s'):
             if not math.isfinite(self.p[key]) or self.p[key] <= 0:
                 raise ValueError(key + ' must be finite and positive')
@@ -210,7 +224,8 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         self.yield_was_completed = False
         self.native_srm_hold = self.native_yield_cleared = False
         self.release_checks_ready = False   # set by observe() every tick
-        self.adapter = AutowareAdapter(self, self.p['stop_service'], self.p['request_source'])
+        self.adapter = AutowareAdapter(self, self.p['stop_service'], self.p['request_source'],
+                                       self.action_authority)
         self.projection = self.info = self.route = self.mode = self.route_state = None
         self.ego = self.trajectory = None
         self.ego_receipt = self.trajectory_receipt = self.srm_receipt = -math.inf
@@ -276,8 +291,13 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         self.heartbeat_seq = 0
         self.watchdog_stop_adopted = False
         # Same QoS as autoware_planning_factor_interface (depth 1, volatile).
-        self.factor_pub = self.create_publisher(PlanningFactorArray, '/planning/planning_factors/'+pf.MODULE, 1)
-        self.wall_pub = self.create_publisher(MarkerArray, '/v2x/emergency_yield/virtual_wall', 1)
+        # A passive process never announces its hypothetical stops on the operator-facing
+        # Autoware topic: they go to a shadow topic, marked as not executed.
+        self.factor_topic = ('/planning/planning_factors/'+pf.MODULE if self.action_authority.active
+                             else SHADOW_FACTOR_TOPIC)
+        self.factor_pub = self.create_publisher(PlanningFactorArray, self.factor_topic, 1)
+        self.wall_pub = self.create_publisher(MarkerArray, '/v2x/emergency_yield/virtual_wall'
+                                              if self.action_authority.active else SHADOW_WALL_TOPIC, 1)
         self.factor_status = pf.StatusTracker()
         self.factor_binding = pf.BindingFilter()
         self.factor_summary = None
@@ -287,9 +307,9 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         # pull_over_velocity makes Goal Planner walk the goal forward and finally
         # choose a lateral candidate half in the lane. Autoware's external velocity
         # limit selector takes the minimum over senders, as the MRM comfortable stop does.
-        self.velocity_limit_pub = self.create_publisher(
+        self.velocity_limit_pub = create_guarded_publisher(self, self.action_authority, VELOCITY_LIMIT,
             VelocityLimit, '/planning/scenario_planning/max_velocity_candidates', latched)
-        self.velocity_clear_pub = self.create_publisher(
+        self.velocity_clear_pub = create_guarded_publisher(self, self.action_authority, VELOCITY_LIMIT,
             VelocityLimitClearCommand, '/planning/scenario_planning/clear_velocity_limit', latched)
         self.velocity_limit = None
         self.velocity_limit_hard = False
@@ -318,6 +338,13 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             f'Distance-only SRM policy, any direction; trigger inside '
             f'{self.policy.c.yield_trigger_distance_m:g} m, release outside '
             f'{self.policy.c.yield_release_distance_m:g} m; per-source moderate stop')
+        a = self.action_authority
+        (self.get_logger().warn if a.active else self.get_logger().info)(
+            f'EXECUTION MODE {a.execution_mode.upper()}: deployment profile {a.profile or "(development)"}, '
+            f'execute_actions {a.execute_actions}; commandable interfaces: {", ".join(sorted(a.granted)) or "none"}'
+            + ('' if a.active else '; decisions are recommendations only, nothing is sent to the vehicle'))
+        # Last: every parameter is declared. A later `ros2 param set` is refused.
+        reject_parameter_updates(self, 'the emergency yield node')
 
     def uses_simulation_clock(self):
         """use_sim_time as declared by rclpy; unknown counts as a vehicle clock."""
@@ -624,11 +651,13 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             return
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              reliability=ReliabilityPolicy.RELIABLE)
+        if not is_real(self.velocity_clear_pub):
+            return
         self.destroy_publisher(self.velocity_limit_pub)
         self.destroy_publisher(self.velocity_clear_pub)
-        self.velocity_limit_pub = self.create_publisher(
+        self.velocity_limit_pub = create_guarded_publisher(self, self.action_authority, VELOCITY_LIMIT,
             VelocityLimit, '/planning/scenario_planning/max_velocity_candidates', latched)
-        self.velocity_clear_pub = self.create_publisher(
+        self.velocity_clear_pub = create_guarded_publisher(self, self.action_authority, VELOCITY_LIMIT,
             VelocityLimitClearCommand, '/planning/scenario_planning/clear_velocity_limit', latched)
 
     def release_own_velocity_limit_on_shutdown(self):
@@ -659,7 +688,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         station, note = None, (f'pull-over approach limit {desired:.1f} m/s' if desired is not None else '')
         if self.ev_enabled:
             # Classifier follow / hold-behind / junction-stop limit: same sender, minimum.
-            ev_allowed = bool(self.p['execute_actions'] and not self.actions_inhibited and self.autonomous()
+            ev_allowed = bool(self.may(VELOCITY_LIMIT) and self.autonomous()
                               and self.count_publishers('/v2x/emergency_yield/status') == 1)
             limit, ev_hard = self.ev_velocity_limit(ev_allowed)
             if limit is not None and (desired is None or limit < desired):
@@ -712,7 +741,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
                 observation.distance > self.policy.c.yield_release_distance_m)
             release_ready = self.release_checks_ready
         eligible = bool(clearance_ok and release_ready and self.adapter.hold_confirmed
-            and self.routing_settled() and self.p['execute_actions'] and not self.actions_inhibited
+            and self.routing_settled() and self.may(STOP)
             and self.count_publishers('/v2x/emergency_yield/status') == 1
             and (self.native is None or not self.p['native_pull_over.dry_run']))
         response.success = False
@@ -773,7 +802,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
                    f'{None if srm_age is None else round(srm_age, 2)} ros_time={now:.3f} '
                    f'wall_time={time.strftime("%Y-%m-%dT%H:%M:%S%z")} caller=unknown (std_srvs/Trigger)')
         response.success = False
-        if not self.p['execute_actions'] or self.actions_inhibited:
+        if not self.may(STOP):
             response.message = 'release refused: actions disabled or inhibited; nothing is held by this node'
         elif self.native and (self.native.policy.state == 'ERROR' or (
                 self.native.policy.state == 'FALLBACK_STOP' and self.native.policy.route_attempted
@@ -1000,8 +1029,8 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         if not self.native:
             response.message = 'recovery refused: native pull-over disabled'
             return response
-        if not (self.p['execute_actions'] and not self.p['native_pull_over.dry_run']
-                and not self.actions_inhibited and self.count_publishers('/v2x/emergency_yield/status') == 1):
+        if not (self.may(STOP) and self.may(ROUTE) and not self.p['native_pull_over.dry_run']
+                and self.count_publishers('/v2x/emergency_yield/status') == 1):
             response.message = 'recovery refused: actions disabled, dry-run, inhibited or duplicate coordinator'
             return response
         now = self.get_clock().now().nanoseconds/1e9
@@ -1295,7 +1324,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
     def own_stop_active(self):
         """This node's moderate stop is requested (executing) or observed held."""
         native_owns = bool(self.native and self.native.policy.owns_maneuver)
-        executing = bool(self.p['execute_actions'] and not self.actions_inhibited)
+        executing = self.may(STOP)
         return bool(self.adapter.own_hold or (self.policy.active and executing and not native_owns))
 
     def heartbeat_mode(self, observation):
@@ -1395,7 +1424,10 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         if available and mo is not None and self.ev_decision is not None and \
                 self.ev_decision.limit_source == 'move over' and self.velocity_limit_station == mo.station:
             limit_detail = mo.text or None
-        specs = pf.build_specs(self.own_stop_active(), stop_station, limit, self.velocity_limit_station,
+        # Passive: the hypothetical stop (published only on the shadow topic, marked).
+        stop = (self.own_stop_active() if self.action_authority.active else
+                bool(self.policy.active or (self.native and self.native.policy.owns_maneuver)))
+        specs = pf.build_specs(stop, stop_station, limit, self.velocity_limit_station,
                                entries, positions, mode, distance, note, self.velocity_limit_note,
                                handover, same_yield, limit_detail)
         # Steering factors for this node's lateral requests (Phase 2): the right-biased
@@ -1477,12 +1509,17 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
 
     def publish_planning_factors(self, now, observation, stop_note='', lifetime_s=None):
         items = self.factor_items(now, self.factor_specs(now, observation, stop_note))
+        if not self.action_authority.active:
+            # Hypothetical only: say so in every factor (shadow topic, never Autoware's).
+            items = [(dataclasses.replace(s, detail='SHADOW, NOT EXECUTED: '+s.detail), p, st)
+                     for s, p, st in items]
         stamp = self.get_clock().now().to_msg()
         self.factor_pub.publish(pf.to_msg([(s, p) for s, p, _ in items if p], stamp))
         life = self.p['planning_factors.marker_lifetime_s'] if lifetime_s is None else lifetime_s
         self.wall_pub.publish(pf.to_markers(items, stamp, self.p['planning_factors.base_link_to_front_m'], life))
         finite = lambda v: round(v, 2) if isinstance(v, float) and math.isfinite(v) else None
-        self.factor_summary = dict(topic='/planning/planning_factors/'+pf.MODULE, count=len(items), factors=[
+        self.factor_summary = dict(topic=self.factor_topic, hypothetical=not self.action_authority.active,
+                                   count=len(items), factors=[
             dict(behavior=s.behavior, station=s.station, detail=s.detail, velocity_mps=finite(float(s.velocity)),
                  status=st, distance_m=finite(p[0].distance) if p else None,
                  pose_source=p[0].source if p else None) for s, p, st in items],
@@ -1507,8 +1544,33 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         except Exception as exc:  # noqa: BLE001 - shutdown path must not raise
             self.get_logger().error('could not publish planning factors at shutdown: '+str(exc))
 
+    def may(self, interface):
+        """Central check before any vehicle-affecting call: granted to this process at
+        start (action_authority.py) and not inhibited by a prepared operator reset."""
+        return bool(self.action_authority.permits(interface) and not self.actions_inhibited)
+
+    def executed_action(self, dispatch_before):
+        """The stop command actually sent to the gate this cycle ('none' if nothing)."""
+        if self.adapter.dispatch_count != dispatch_before:
+            return self.adapter.last_dispatch
+        return 'none'
+
+    def action_inhibited_reason(self):
+        """Why a recommended action is not (or would not be) executed; None if it would."""
+        a, reasons = self.action_authority, []
+        if not a.active:
+            reasons.append('shadow mode: ' + a.denial_reason('stop'))
+        if self.actions_inhibited:
+            reasons.append('actions inhibited (operator reset prepared)')
+        if self.adapter.error.startswith('multiple coordinators'):
+            reasons.append(self.adapter.error)
+        if self.native and self.native.router.dry_run:
+            reasons.append('native pull-over dry-run: route requests are recorded, not sent')
+        return '; '.join(reasons) or None
+
     def tick(self):
         tick_wall = time.monotonic()
+        dispatch_before = self.adapter.dispatch_count
         previous_start = getattr(self, 'tick_wall_start', None)
         self.tick_wall_start = tick_wall
         self.stale_inputs = []
@@ -1545,7 +1607,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             self.saved_route_id, self.saved_map_id = self.route_id, self.map_id
         if self.ev_pullover and self.policy.active:
             self.native_trigger = False
-        if run_inlane and self.p['execute_actions'] and not self.actions_inhibited:
+        if run_inlane and self.may(STOP):
             if self.count_publishers('/v2x/emergency_yield/status') > 1:
                 self.adapter.error = 'multiple coordinators detected; actions inhibited'
             elif action in ('request_stop', 'release_stop'):
@@ -1564,8 +1626,8 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             ros_now=now, map_id=self.shoulder_map_id, route_id=self.route_id,
             candidate_keys=[safety_candidate_key(r) for r in self.shoulder_result.get('candidates',[])])
         if self.native:
-            allowed = (self.p['execute_actions'] and not self.p['native_pull_over.dry_run'] and
-                       not self.actions_inhibited and self.count_publishers('/v2x/emergency_yield/status') == 1
+            allowed = (self.may(STOP) and not self.p['native_pull_over.dry_run'] and
+                       self.count_publishers('/v2x/emergency_yield/status') == 1
                        and (not self.ev_pullover or self.simulation_attested()))
             inlane_action = action
             try:
@@ -1622,8 +1684,8 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
                 action = inlane_action      # no native yield: report the in-lane policy's action
         self.update_velocity_limit(allowed if self.native else False)
         if self.ev_enabled:
-            self.update_lateral_offset(bool(self.p['execute_actions'] and not self.actions_inhibited))
-            self.move_over_actions(bool(self.p['execute_actions'] and not self.actions_inhibited
+            self.update_lateral_offset(self.may(LATERAL))
+            self.move_over_actions(bool(self.may(LANE_CHANGE)
                                         and self.autonomous()))
         if self.p['planning_factors.enabled']:
             # Diagnostics only: must never delay or prevent the stop writer.
@@ -1670,6 +1732,12 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
                       radius_clearance_confirmed=self.policy.passed,
                       normal_driving_resumed=self.policy.resumed,
                       execute_actions=self.p['execute_actions'],
+                      execution_mode=self.action_authority.execution_mode,
+                      deployment_profile=self.action_authority.profile or None,
+                      recommended_action=action,
+                      executed_action=self.executed_action(dispatch_before),
+                      action_inhibited_reason=self.action_inhibited_reason(),
+                      action_authority=self.action_authority.as_dict(),
                       actions_inhibited=self.actions_inhibited,
                       stop_service_response=self.adapter.last_response,
                       stop_service_request=self.adapter.last_request,

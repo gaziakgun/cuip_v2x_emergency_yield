@@ -182,8 +182,8 @@ alone decides.
   decision flags for 10 s (`rotation_warning` in the status).
 
 **Separation sweep with the adaptive gate (2026-12-05, offline, `ev/sep_sweep2.py`) --
-SUPERSEDED (assumed join-on-rotation); re-measure with the stage-3b measured sigma
-(VEHICLE_TEST_PLAN stage 3b).** Two
+SUPERSEDED (assumed join-on-rotation); re-measure with the stage-B3b measured sigma
+(VEHICLE_TEST_PLAN stage B3b).** Two
 vehicles at 15 m/s, BSM ids rotating every 8 s, white noise sigma per axis on every
 position, the reported accuracy = sigma (adaptive) or absent (fixed 5 m gate); 5 seeds per
 cell; "single" = one rotating vehicle (every 4 s) kept as one track, 10 seeds. Smallest
@@ -204,7 +204,7 @@ at sigma 2 m the fixed tolerances lose a single rotating vehicle in half the see
 tracker's 1 m noise tolerance resets it on noise "jumps" and the 5 m gate misses).
 Simultaneous rotations need roughly 3 sigma lateral and 2 sigma longitudinal; staggered
 rotations are not separation-limited. Measure sigma on the vehicle (VEHICLE_TEST_PLAN
-stage 3b) before relying on rotation. (Sweep from round 2, before the ambiguity rule:
+stage B3b) before relying on rotation. (Sweep from round 2, before the ambiguity rule:
 there, "fail" meant a possible id swap; with the ambiguity rule closer vehicles are split
 into new tracks instead, so no swap, at the cost of re-settling.)
 
@@ -265,9 +265,9 @@ into new tracks instead, so no swap, at the cost of re-settling.)
     vehicles are the ambiguous case (separation sweep above; the node now splits them
     into new tracks that must re-settle) and the node warns "simultaneous ID rotation
     nearby";
-  - **hard deployment precondition for stage 4 when the BSM sigma measured in
-    VEHICLE_TEST_PLAN stage 3b is above 1 m:** stable IDs OR independently randomized
-    rotation timing (an explicit stage-4 entry criterion);
+  - **hard deployment precondition for stage C3 when the BSM sigma measured in
+    VEHICLE_TEST_PLAN stage B3b is above 1 m:** stable IDs OR independently randomized
+    rotation timing (an explicit stage-C3 entry criterion);
   - the position association is a fallback only.
 - **SRM, optional fields to request upstream:**
   - `timeStamp`/`second`/`sequenceNumber`;
@@ -299,7 +299,7 @@ noise sigma 2 m, ambulance behind at 15 m/s:
    early yield, never a late one). Smoothing that speed would delay a trigger for a
    vehicle that is really accelerating, so it is not done. Stage 4 already requires stable
    ids or independently randomized rotation when the BSM sigma measured in
-   VEHICLE_TEST_PLAN stage 3b is above 1 m.
+   VEHICLE_TEST_PLAN stage B3b is above 1 m.
 2. **4 steady tracks with SRMs instead of 2.** Each vehicle keeps one SRM track (stable
    SRM id) and one track for its current BSM id. They are not paired while the other
    vehicle is inside the gate: the no-merge-while-ambiguous rule is kept on purpose,
@@ -388,9 +388,12 @@ See `config/sim_ev_classifier.yaml` for every parameter with its value; defaults
 `input.srm.enabled`, `input.primary`, `input.fallback_after_s`, `input.position_conflict_m`,
 `input.conflict_persist_s`, `input.srm_mismatch_m`, `input.assoc_gate_m`, `input.assoc_heading_tol_deg`,
 `input.assoc_speed_tol_mps`, `input.assoc_confirm_s`, `input.kin_speed_tol_mps`, `input.kin_heading_tol_deg`,
-`input.kin_persist_s`, `classify.min_speed_for_heading_mps`. Vehicle (stage 4):
-`config/vehicle_ev_classifier.yaml` (`vehicle.launch.py profile:=ev_classifier`); the other vehicle
-profiles keep the classifier off (SRM only, legacy radius, no BSM subscription).
+`input.kin_persist_s`, `classify.min_speed_for_heading_mps`. Vehicle:
+`config/vehicle_shadow.yaml` (passive, the default of `vehicle.launch.py`) and
+`config/vehicle_in_lane_stop.yaml` (`mode:=in_lane_stop authorize_active:=in_lane_stop`, longitudinal
+only); `vehicle_native_pull_over.yaml` keeps the classifier off (SRM only, legacy radius, no BSM
+subscription). The former `vehicle_ev_classifier.yaml` was merged into the in-lane profile with
+lateral bias, multilane and lane change disabled (2026-12-10).
 
 ## Status
 
@@ -493,8 +496,8 @@ first (`set_preferred_lane` RIGHT). Both appear as SHIFT_RIGHT steering factors.
 ## Move Over (Phase 3, `move_over.py`; design doc section 14)
 
 Sim only: `move_over.enabled: true` in `config/sim_ev_classifier.yaml`, **false in every
-vehicle profile** (`vehicle_ev_classifier.yaml`, `vehicle_in_lane_stop.yaml`,
-`vehicle_native_pull_over.yaml`). Disabled, ON_SCENE holds behind like AHEAD_STOPPED.
+vehicle profile** (`vehicle_shadow.yaml`, `vehicle_in_lane_stop.yaml`,
+`vehicle_native_pull_over.yaml`); the in-lane profile refuses to start with it enabled. Disabled, ON_SCENE holds behind like AHEAD_STOPPED.
 
 ### On-scene detection (classifier)
 

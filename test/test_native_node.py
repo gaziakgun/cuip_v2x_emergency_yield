@@ -44,11 +44,20 @@ def boundary(monkeypatch):
     monkeypatch.setattr(Node,'get_clock',lambda *a:NS(now=lambda:NS(
         nanoseconds=int(clock[0]*1e9),to_msg=lambda:Time(sec=int(clock[0]),nanosec=int(clock[0]%1*1e9)))))
     monkeypatch.setattr(Node,'count_publishers',lambda *a:publisher_count[0])
+    param_callbacks=[]
+    monkeypatch.setattr(Node,'add_on_set_parameters_callback',lambda self,cb:param_callbacks.append(cb))
+    # The graph of a running Autoware: every service this package may call is served.
+    # Inert stand-ins of a passive process read readiness from here (action_authority.py).
+    from cuip_v2x_emergency_yield.routing_adapter import SERVICES
+    from cuip_v2x_emergency_yield.ev_node import PREFERRED_LANE_SERVICE
+    served=[name for name,_ in SERVICES.values()]+['/control/vehicle_cmd_gate/set_stop',PREFERRED_LANE_SERVICE]
+    monkeypatch.setattr(Node,'get_service_names_and_types',lambda self:[(n,['srv']) for n in served+list(clients)])
     from rclpy.qos import QoSProfile, DurabilityPolicy
     monkeypatch.setattr(Node, 'get_publishers_info_by_topic', lambda self, topic: [
         NS(endpoint_gid=[i+1], qos_profile=QoSProfile(depth=1,
             durability=DurabilityPolicy.TRANSIENT_LOCAL)) for i in range(publisher_count[0])])
-    return NS(overrides=overrides,clients=clients,pubs=publications,clock=clock,publisher_count=publisher_count)
+    return NS(overrides=overrides,clients=clients,pubs=publications,clock=clock,publisher_count=publisher_count,
+              param_callbacks=param_callbacks)
 
 
 def feed(node,boundary,now,*,ego_x=100.,ambulance_x=None,ambulance_y=0.):
@@ -421,8 +430,7 @@ def native_confirmation_fixture(boundary,monkeypatch):
     from test_phase1_readiness import ready_node
     from test_native_pull_over import return_observed
     boundary.overrides['native_pull_over.enabled']=True
-    node=ready_node(boundary)
-    node.p.update({'execute_actions':True,'native_pull_over.dry_run':False})
+    node=ready_node(boundary,execute=True,**{'native_pull_over.dry_run':False})
     node.policy.active=False
     f,o,_=return_observed()
     node.native.policy=f
@@ -456,8 +464,7 @@ def test_native_confirmation_service_only_grants_bound_permission(boundary,monke
 def test_classifier_confirmation_does_not_require_legacy_srm_tracker(boundary,monkeypatch):
     from types import SimpleNamespace
     from test_phase1_readiness import ready_node
-    node=ready_node(boundary)
-    node.p['execute_actions']=True
+    node=ready_node(boundary,execute=True)
     node.ev_pullover=True
     node.ev_decision=SimpleNamespace(clear=True)
     node.pullover_mode=SimpleNamespace(mode='IN_LANE')
@@ -524,8 +531,7 @@ def test_native_enabled_legacy_fallback_requires_confirmation_and_protects_other
         boundary,monkeypatch,other_stop):
     from test_phase1_readiness import ready_node
     boundary.overrides['native_pull_over.enabled']=True
-    node=ready_node(boundary)
-    node.p.update({'execute_actions':True,'native_pull_over.dry_run':False})
+    node=ready_node(boundary,execute=True,**{'native_pull_over.dry_run':False})
     node.native.policy.state='FALLBACK_STOP'
     node.policy.state='WAITING_FOR_AMBULANCE'
     node.policy.passed=True
@@ -802,6 +808,7 @@ def test_approach_velocity_limit_follows_the_issued_pull_over_and_is_cleared_aft
 def test_velocity_limit_clear_only_for_an_own_published_limit(boundary):
     """Fix 2026-12-02: startup, repeated clears and shutdown never send a clear
     unless this process published a limit that is still in the selector."""
+    boundary.overrides['execute_actions']=True   # ownership applies to an acting node
     node=EmergencyYieldNode()
     limits=boundary.pubs['/planning/scenario_planning/max_velocity_candidates']
     clears=boundary.pubs['/planning/scenario_planning/clear_velocity_limit']
@@ -819,7 +826,7 @@ def test_velocity_limit_clear_only_for_an_own_published_limit(boundary):
 
 def test_no_velocity_limit_without_an_issued_request(boundary,monkeypatch):
     from cuip_v2x_emergency_yield.routing_adapter import Outcome
-    boundary.overrides['native_pull_over.enabled']=True
+    boundary.overrides.update({'native_pull_over.enabled':True,'execute_actions':True})
     node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
     f=node.native.policy;f.session=1
     node.native.router.ledger['1:pull_over']=Outcome('1:pull_over','pull_over','suppressed',0.)

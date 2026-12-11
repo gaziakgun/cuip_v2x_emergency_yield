@@ -342,10 +342,16 @@ def call_release(node):
     return node.release_yield(None, NS(success=None, message=''))
 
 
-def test_node_starts_without_any_velocity_limit_message(boundary):
-    make_node(boundary)
-    assert not boundary.pubs['/planning/scenario_planning/clear_velocity_limit']
-    assert not boundary.pubs['/planning/scenario_planning/max_velocity_candidates']
+@pytest.mark.parametrize('execute', [True, False])
+def test_node_starts_without_any_velocity_limit_message(boundary, execute):
+    make_node(boundary, execute_actions=execute)
+    topics = ('/planning/scenario_planning/clear_velocity_limit',
+              '/planning/scenario_planning/max_velocity_candidates')
+    if execute:
+        assert not any(boundary.pubs[t] for t in topics)
+    else:
+        # Passive: the publishers do not even exist (action_authority.py).
+        assert not any(t in boundary.pubs for t in topics)
 
 
 def test_srm_hold_parameters_reach_the_policy(boundary):

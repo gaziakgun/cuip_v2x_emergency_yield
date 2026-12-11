@@ -1,13 +1,20 @@
-# Vehicle deployment profile, STAGE 4 of VEHICLE_TEST_PLAN.md: in-lane Emergency Yield
-# with the emergency-vehicle classifier (EV_CLASSIFIER.md). Classifier mode: BSM is the
-# primary input (the node subscribes to bsm_topic), the SRM is the fallback and carries
-# the intent. The other vehicle profiles keep the classifier off (SRM-only, legacy
-# distance radius, no BSM subscription). This profile COMMANDS the vehicle's stop gate.
-# Enable one feature per sub-stage (oncoming / crossing below; both off by default).
-# Start it with launch/vehicle.launch.py profile:=ev_classifier.
+# Vehicle deployment profile SHADOW (default of vehicle.launch.py): PASSIVE observation.
+# Same parameters as vehicle_in_lane_stop.yaml (checked by a test), but nothing is ever
+# sent to the vehicle: real SRM/BSM inputs, classification, relative motion, time to the
+# critical distance and the in-lane yield decision are evaluated and reported in
+# /v2x/emergency_yield/status (execution_mode shadow, recommended_action, executed_action
+# none, action_inhibited_reason). Hypothetical planning factors go to
+# /v2x/emergency_yield/shadow/planning_factors only, never to Autoware's topic.
+# The watchdog raises alarms and diagnostics only.
+# Start: ros2 launch cuip_v2x_emergency_yield vehicle.launch.py vehicle_model:=<model>
+# Native pull-over feasibility (read-only, dry-run): add shadow_of:=native_pull_over.
 /**:
   ros__parameters:
     use_sim_time: false
+    # Named vehicle deployment profile: the node enforces its invariants at start
+    # (deployment.py deployment_profile_refusal) and grants NO vehicle interface
+    # (action_authority.py), whatever the flags below say.
+    deployment_profile: shadow
     srm_topic: /v2x/srm
     station_id: 19
     # Trigger: horizontal distance <= 100 m, from any direction.
@@ -29,8 +36,9 @@
     trajectory_topic: /planning/scenario_planning/trajectory
     stop_service: /control/vehicle_cmd_gate/set_stop
     request_source: cuip_v2x_emergency_yield
-    # Real effect: requests and releases this package's own stop source only.
-    execute_actions: true
+    # PASSIVE: never commands anything. The node refuses to start with true here, and
+    # this process has no stop, velocity, lateral, lane, route or engage client/publisher.
+    execute_actions: false
     # SRM-timeout hold (srm_hold.py). While a yield is active and SRMs stop:
     #  - passage of the same encounter confirmed before the loss (ambulance ahead of
     #    the ego and opening faster than min_opening_mps, continuously for
@@ -182,7 +190,7 @@
       resume_accel_mps2: 0.5
       restart_speed_mps: 1.0          # a scene vehicle this fast has started moving
       hold_still_speed_mps: 0.5       # clearance hold decided only while every scene vehicle is below this
-      lane_change_enabled: true       # option a: set_preferred_lane LEFT (needs multilane.enabled)
+      lane_change_enabled: false      # longitudinal only: no set_preferred_lane (enforced)
       lane_change_timeout_s: 12.0
       encroach_opposite: false        # not implemented; must stay false
     # (b) never overtake a moving ambulance ahead; keep 152.4 m (500 ft).
@@ -198,8 +206,14 @@
     trigger_time_oncoming_s: 15.0   # meeting time gap / (v_a + v_e) for the oncoming yield (sweep 2026-12-04)
     oncoming:
       enabled: false   # per sub-stage (4c / 4d)
+      # Longitudinal only: no lateral offset for oncoming or wrong-way yields (enforced).
+      # A wrong-way vehicle still starts the in-lane stop immediately.
+      right_bias_enabled: false
       shift_lead_s: 8.0             # right bias starts this long before the meeting-time trigger
       max_undivided_gap_m: 0.5
+    # Multi-lane "move right first" (set_preferred_lane RIGHT): off (enforced).
+    multilane:
+      enabled: false
     # (e') junction conflict: stop before the entry when the arrival windows overlap.
     crossing:
       enabled: false   # per sub-stage (4c / 4d)

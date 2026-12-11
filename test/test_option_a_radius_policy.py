@@ -296,8 +296,8 @@ def confirm(node):
 def held(boundary, monkeypatch, mode, ambulance_x):
     """An own, acknowledged hold with the ambulance stationary; ego stopped at x=100."""
     boundary.overrides.update(MODES[mode])
+    boundary.overrides.update({'execute_actions': True, 'native_pull_over.dry_run': False})
     node = EmergencyYieldNode()
-    node.p.update({'execute_actions': True, 'native_pull_over.dry_run': False})
     feed(node, boundary, 1., ambulance_x=ambulance_x)
     node.adapter.observe(IsStopped(data=True, requested_sources=[node.adapter.source]))
     node.adapter.command_state = True
@@ -373,7 +373,10 @@ FAULTS = {
     'stop_outcome_unknown': lambda node: setattr(node.adapter, 'outcome_unknown', True),
     'not_autonomous': lambda node: node.on_mode(OperationModeState(
         mode=OperationModeState.STOP, is_autoware_control_enabled=True)),
-    'execute_actions_off': lambda node: node.p.update({'execute_actions': False}),
+    # The authority is fixed at construction (action_authority.py): a passive authority.
+    'execute_actions_off': lambda node: setattr(node, 'action_authority', __import__(
+        'cuip_v2x_emergency_yield.action_authority', fromlist=['ActionAuthority']).ActionAuthority(
+        node.p['deployment_profile'], False)),
     'actions_inhibited': lambda node: setattr(node, 'actions_inhibited', True),
 }
 

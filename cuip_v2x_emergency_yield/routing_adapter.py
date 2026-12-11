@@ -85,9 +85,16 @@ class Outcome:
 
 
 class RoutingAdapter:
-    def __init__(self, node, enabled=False, dry_run=True, timeout_s=5.):
+    def __init__(self, node, enabled=False, dry_run=True, timeout_s=5., authority=None):
         self.node, self.enabled, self.dry_run, self.timeout = node, enabled, dry_run, timeout_s
-        self.clients = {kind: node.create_client(service, name) for kind, (name, service) in SERVICES.items()}
+        if authority is None:   # direct construction in unit tests
+            self.clients = {kind: node.create_client(service, name) for kind, (name, service) in SERVICES.items()}
+        else:
+            # Without the route / engage grant every client is an inert stand-in
+            # (action_authority.py), whatever enabled and dry_run say.
+            from .action_authority import ENGAGE, ROUTE, create_client
+            self.clients = {kind: create_client(node, authority, ENGAGE if kind == 'engage' else ROUTE, service, name)
+                            for kind, (name, service) in SERVICES.items()}
         self.future = None
         self.outcome = None
         self.ledger = {}

@@ -3,7 +3,8 @@
 This guide is for a human reviewer of PR #2. It is merged **before** PR #1 (EV classifier),
 which builds on it. Base: `vehicle-deployment-profile`. About 2,800 lines in 23 files, mostly
 tests. Validated in the planning simulator only. It is the branch for vehicle stages 1-3
-(VEHICLE_TEST_PLAN).
+(VEHICLE_TEST_PLAN). The vehicle stages were renumbered on 2026-12-10 (A, B, B3b, C1–C3; see
+`VEHICLE_TEST_PLAN.md`).
 
 ## What changes
 
@@ -84,6 +85,26 @@ flowchart LR
 | An adopted watchdog stop is never released automatically | `test_watchdog.py::test_node_adopts_a_watchdog_stop_and_requests_its_own`, `::test_adopted_watchdog_stop_needs_the_operator_reset` |
 | Supervisor first, both respawned after 12 s, ON in every profile | `test_watchdog.py::test_launch_starts_the_supervisor_first_and_respawns_the_yield_node`, `::test_watchdog_is_on_in_every_profile` |
 | A second SIGINT cannot interrupt the supervisor's shutdown | `test_watchdog.py::test_supervisor_exits_cleanly_on_a_repeated_sigint`, `::test_supervisor_terminate_ignores_further_signals` |
+
+### Vehicle deployment hardening (2026-12-10, `feature/vehicle-deployment-hardening`)
+
+The in-lane fixes run on the vehicle only through `vehicle.launch.py`. The hardening adds a single
+fail-closed action authority (`action_authority.py`), fixed at start, that every control endpoint and
+call site uses. Reviewers should check these invariants:
+
+| Invariant | Tests |
+|---|---|
+| The vehicle launch defaults to passive shadow; missing, unknown or contradictory arguments start nothing | `test_vehicle_deployment_hardening.py::test_default_vehicle_launch_selects_passive_shadow`, `::test_invalid_or_contradictory_launch_arguments_never_activate`, `::test_only_exact_authorization_activates_and_files_must_match_their_mode` |
+| The development launch cannot activate a vehicle profile without `authorize_active` | `::test_development_launch_cannot_activate_a_vehicle_profile_without_authorization` |
+| Passive: no stop client, velocity or clear publisher, lateral publisher, preferred-lane, routing or engage client, even with every maneuver flag on | `::test_passive_with_every_maneuver_flag_enabled_creates_no_control_endpoint`, `::test_every_control_endpoint_is_created_through_the_authority` |
+| Passive: a forced command past every call-site gate reaches no DDS endpoint and is counted | `::test_passive_stand_ins_refuse_forced_commands_past_every_call_site_gate` |
+| `lane_change_gate` is gated (it was not in cf15811) and does not delay the passive trigger | `::test_lane_change_gate_is_gated_and_does_not_delay_the_passive_trigger`, `::test_active_lane_change_gate_still_requests_when_granted` |
+| Passive: startup, shutdown, operator and recovery services command nothing; the supervisor has no stop client | `::test_passive_startup_and_shutdown_are_non_actuating`, `::test_passive_recovery_and_operator_services_cannot_command`, `::test_supervisor_uses_the_same_authority_and_refuses_parameter_updates`, `::test_watchdog_passive_alarm_only_with_a_leftover_watchdog_stop` |
+| No runtime parameter change can activate a process | `::test_runtime_parameter_updates_are_refused_and_cannot_activate` |
+| Passive decisions are reported, not executed; no operator-facing STOP factor | `::test_passive_encounter_requests_nothing_and_reports_the_hypothetical_decision`, `test_planning_factors.py` |
+| In-lane: only stop and velocity limit granted; refuses to start with any lateral or routing feature | `::test_in_lane_profile_grants_only_stop_and_velocity_limit`, `::test_in_lane_profile_refuses_to_start_with_any_lateral_or_route_feature`, `::test_in_lane_wrong_way_yield_has_no_lateral_output` |
+| In-lane: stop, hold and confirmed resume unchanged | `::test_in_lane_resume_still_requires_clearance_and_operator_confirmation`, `::test_in_lane_executed_action_reports_a_dispatched_stop`, the suites above |
+| Simulator-only features and dynamic timing cannot start in a vehicle profile; native capability gate holds on every launch path | `::test_simulator_only_features_cannot_start_in_a_vehicle_profile`, `::test_dynamic_timing_stays_off_in_vehicle_profiles`, `::test_native_capability_requirements_hold_for_every_launch_path` |
 
 ## Known limitations
 
