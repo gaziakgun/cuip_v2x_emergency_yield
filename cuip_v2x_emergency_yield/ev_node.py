@@ -19,6 +19,8 @@ import time
 
 from rcl_interfaces.msg import ParameterDescriptor, ParameterType
 
+from .action_authority import (LANE_CHANGE, LATERAL, create_client as create_guarded_client,
+                               create_publisher as create_guarded_publisher)
 from .emergency_tracker import EmergencyTracker
 from .ev_classifier import ClassifierConfig
 from .ev_coordinator import CoordinatorConfig, EvCoordinator, SettleConfig
@@ -253,11 +255,14 @@ class EvNodeMixin:
         if self.p['oncoming.right_bias_enabled'] or mo:
             from tier4_planning_msgs.msg import LateralOffset
             self.lateral_msg = LateralOffset
-            self.lateral_pub = self.create_publisher(LateralOffset, LATERAL_OFFSET_TOPIC, 1)
+            # Without the lateral grant: an inert stand-in (action_authority.py).
+            self.lateral_pub = create_guarded_publisher(self, self.action_authority, LATERAL,
+                                                        LateralOffset, LATERAL_OFFSET_TOPIC, 1)
         if self.p['multilane.enabled'] or (mo and self.p['move_over.lane_change_enabled']):
             from tier4_external_api_msgs.srv import SetPreferredLane
             self.lane_change_srv = SetPreferredLane
-            self.lane_change_client = self.create_client(SetPreferredLane, PREFERRED_LANE_SERVICE)
+            self.lane_change_client = create_guarded_client(self, self.action_authority, LANE_CHANGE,
+                                                            SetPreferredLane, PREFERRED_LANE_SERVICE)
 
     def on_vector_map(self, msg):
         try:
@@ -552,6 +557,12 @@ class EvNodeMixin:
                                 self.p['multilane.min_tau_for_lane_change_s'],
                                 self.p['multilane.lane_change_timeout_s'],
                                 self.lane_change_client.service_is_ready())
+        if plan == 'request' and not self.may(LANE_CHANGE):
+            # Passive (or no lane-change grant): record the recommendation only. Nothing is
+            # requested and the in-lane trigger is not delayed for a lane change that
+            # will not happen.
+            lc.update(state='recommended_not_executed', station=self.focus_station, since=now, result=None)
+            return observation
         if plan == 'request':
             req = self.lane_change_srv.Request(lane_change_direction=self.lane_change_srv.Request.RIGHT)
             future = self.lane_change_client.call_async(req)

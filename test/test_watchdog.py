@@ -220,7 +220,16 @@ def test_supervisor_module_is_minimal():
         elif isinstance(node, ast.Import):
             imported.update(a.name for a in node.names)
     own = {m for m in imported if not m.startswith(('rclpy', 'std_', 'diagnostic_msgs', 'tier4_control_msgs'))}
-    assert own <= {'dataclasses', 'json', 'math', 'signal', 'time', 'heartbeat'}, own
+    assert own <= {'dataclasses', 'json', 'math', 'signal', 'time', 'heartbeat', 'action_authority'}, own
+    # action_authority (2026-12-10 hardening) must itself stay minimal: stdlib and rcl_interfaces.
+    tree = ast.parse((PACKAGE/'cuip_v2x_emergency_yield/action_authority.py').read_text())
+    deps = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            deps.add(node.module or '')
+        elif isinstance(node, ast.Import):
+            deps.update(a.name for a in node.names)
+    assert deps <= {'collections', 'time', 'rcl_interfaces.msg'}, deps
 
 
 # ------------------------------------------------------------------ yield node side
@@ -323,7 +332,11 @@ def launch_actions(params_file):
     from launch import LaunchContext
     module = load_launch()
     ctx = LaunchContext()
-    for key, value in dict(params_file=str(params_file), use_sim_time='false', vehicle_model='', vehicle_info_file='',
+    import yaml
+    # Active start of a named vehicle profile needs its authorization (vehicle.launch.py passes it).
+    declared = yaml.safe_load(open(params_file))['/**']['ros__parameters'].get('deployment_profile', '')
+    for key, value in dict(deployment_profile='', authorize_active=declared,
+                           params_file=str(params_file), use_sim_time='false', vehicle_model='', vehicle_info_file='',
                            planner_parameters_file='', execute_actions='true', pull_over_enabled='',
                            native_pull_over_enabled='', native_pull_over_dry_run='',
                            native_pull_over_route_actions='', start_map_observer='false').items():

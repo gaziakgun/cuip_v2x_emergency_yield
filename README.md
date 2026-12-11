@@ -13,10 +13,15 @@ colcon build --packages-select cuip_v2x_emergency_yield
 ros2 launch cuip_v2x_emergency_yield emergency_yield.launch.py vehicle_model:=<vehicle_model>
 ```
 
-[DEPLOYMENT.md](DEPLOYMENT.md) is the vehicle deployment guide: the deployable
-profile (`vehicle.launch.py profile:=in_lane_stop`), required Autoware
-interfaces, startup order, the status schema, and why native pull-over execution
-is refused on a vehicle until three Autoware-side capabilities are validated.
+[DEPLOYMENT.md](DEPLOYMENT.md) is the vehicle deployment guide: the vehicle modes
+(`vehicle.launch.py`: passive shadow by default; active in-lane stop only with
+`mode:=in_lane_stop authorize_active:=in_lane_stop`), how passive and longitudinal-only
+operation are enforced, required Autoware interfaces, startup order, the status schema,
+and why native pull-over execution is refused on a vehicle until three Autoware-side
+capabilities are validated. [VEHICLE_TEST_PLAN.md](VEHICLE_TEST_PLAN.md) is the staged
+physical-vehicle plan and [VEHICLE_COMPATIBILITY_CHECKLIST.md](VEHICLE_COMPATIBILITY_CHECKLIST.md)
+the read-only checks to run on the vehicle computer first. The simulation profiles and
+harness are for the simulator only; no vehicle mode can select them.
 
 Defaults are for a real vehicle and are non-actuating:
 
@@ -164,8 +169,11 @@ No new PlanningBehavior value is proposed.
 
 | mode | profile | inputs | trigger |
 |---|---|---|---|
-| classifier off (legacy) | `vehicle_in_lane_stop.yaml`, `vehicle_native_pull_over.yaml` | SRM only (wrapper `lat`/`lon`), no BSM subscription | distance radius (100 m trigger / 150 m release) |
-| classifier on | `vehicle_ev_classifier.yaml` (stage 4, `vehicle.launch.py profile:=ev_classifier`), `sim_ev_classifier.yaml` | BSM primary (`bsm_topic`, `/v2x/bsm`) + SRM fallback and intent (`srm_topic`) | classifier (time trigger, follow, oncoming, crossing; Move Over in the sim profile only) with the radius as backstop |
+| classifier off (legacy) | `vehicle_native_pull_over.yaml` | SRM only (wrapper `lat`/`lon`), no BSM subscription | distance radius (100 m trigger / 150 m release) |
+| classifier on | `vehicle_shadow.yaml` (passive), `vehicle_in_lane_stop.yaml` (active, longitudinal only), `sim_ev_classifier.yaml` | BSM primary (`bsm_topic`, `/v2x/bsm`) + SRM fallback and intent (`srm_topic`) | classifier (time trigger, follow, oncoming, crossing; lateral bias, multilane and Move Over in the sim profile only) with the radius as backstop |
+
+The former stage-4 file `vehicle_ev_classifier.yaml` was merged into `vehicle_in_lane_stop.yaml`
+on 2026-12-10 with every lateral and routing behaviour disabled (see DEPLOYMENT.md).
 
 Each message passes through its adapter (`bsm_adapter.py` / `srm_adapter.py`), which
 produces an `EmergencyVehicleObservation`. Each field of an observation carries a quality
@@ -260,7 +268,7 @@ flag: `measured`, `derived` or `missing`. Observations are fused per vehicle
     timing**, never fleet-synchronized. Two nearby vehicles that rotate at the same moment
     become ambiguous (split into new tracks, re-settling; see the separation sweep in
     `EV_CLASSIFIER.md`); the node warns ("simultaneous ID rotation nearby");
-  - **hard precondition for stage 4 when the measured BSM sigma (VEHICLE_TEST_PLAN stage 3b)
+  - **hard precondition for stage C3 when the measured BSM sigma (VEHICLE_TEST_PLAN stage B3b)
     is above 1 m:** stable IDs OR independently randomized rotation timing.
   The position association is a fallback only.
 - **SRM, optional fields to request:** `timeStamp`/`second`, `requestor.position.position`,

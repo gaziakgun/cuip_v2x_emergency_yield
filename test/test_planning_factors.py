@@ -275,10 +275,18 @@ def test_node_stop_factor_during_yield_then_cleared(boundary):
 
 
 def test_node_observation_only_publishes_no_stop_factor(boundary):
+    """Passive (2026-12-10 hardening): nothing on Autoware's planning-factor topic or the
+    operator's virtual-wall topic; the hypothetical STOP goes to the shadow topic, marked."""
+    from cuip_v2x_emergency_yield.action_authority import SHADOW_FACTOR_TOPIC, SHADOW_WALL_TOPIC
     node = make(boundary)                                    # execute_actions False
     for i in range(8):
         step(node, boundary, 1.+.1*i, (20., 0.))
-    assert node.policy.active and factors(boundary) == []
+    assert node.policy.active
+    assert FACTOR_TOPIC not in boundary.pubs and WALL_TOPIC not in boundary.pubs
+    shadow = boundary.pubs[SHADOW_FACTOR_TOPIC][-1].factors
+    assert shadow and all(f.detail.startswith('SHADOW, NOT EXECUTED: ') for f in shadow)
+    assert boundary.pubs[SHADOW_WALL_TOPIC]
+    assert node.factor_summary['hypothetical'] is True
 
 
 def test_node_shutdown_clears_or_keeps_held_stop(boundary):

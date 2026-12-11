@@ -634,9 +634,9 @@ def profile(name):
 
 def test_move_over_enabled_only_in_the_sim_profile():
     assert profile('sim_ev_classifier.yaml')['move_over']['enabled'] is True
-    for name in ('vehicle_ev_classifier.yaml', 'vehicle_in_lane_stop.yaml', 'vehicle_native_pull_over.yaml'):
+    for name in ('vehicle_shadow.yaml', 'vehicle_in_lane_stop.yaml', 'vehicle_native_pull_over.yaml'):
         assert profile(name)['move_over']['enabled'] is False, name
-    for name in ('sim_ev_classifier.yaml', 'vehicle_ev_classifier.yaml'):
+    for name in ('sim_ev_classifier.yaml', 'vehicle_in_lane_stop.yaml', 'vehicle_shadow.yaml'):
         p = profile(name)
         assert p['move_over']['encroach_opposite'] is False
         assert p['classify']['onscene_min_stationary_s'] == 10. and 'on_scene_dwell_s' not in p['classify']
@@ -645,7 +645,7 @@ def test_move_over_enabled_only_in_the_sim_profile():
 def test_profile_keys_are_declared_parameters():
     from cuip_v2x_emergency_yield.ev_node import ev_defaults, move_over_config
     d = ev_defaults()
-    for name in ('sim_ev_classifier.yaml', 'vehicle_ev_classifier.yaml'):
+    for name in ('sim_ev_classifier.yaml', 'vehicle_in_lane_stop.yaml', 'vehicle_shadow.yaml'):
         for key in profile(name)['move_over']:
             assert 'move_over.'+key in d, key
         for key in profile(name)['classify']:
