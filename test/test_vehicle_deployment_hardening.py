@@ -361,7 +361,7 @@ def test_supervisor_uses_the_same_authority_and_refuses_parameter_updates():
     assert "self.client = create_client(self, self.authority, STOP, SetStop" in source
     assert "self.create_client(" not in source
     assert "reject_parameter_updates(self, 'the watchdog supervisor')" in source
-    assert "self.authority.permits(STOP)))" in source
+    assert "self.authority.permits(STOP), p['watchdog.response_timeout_s']" in source
     from cuip_v2x_emergency_yield.yield_supervisor import Watchdog, WatchdogConfig
     from cuip_v2x_emergency_yield.heartbeat import encode
     w = Watchdog(WatchdogConfig(.5, 1., False))
@@ -528,5 +528,5 @@ def test_every_control_endpoint_is_created_through_the_authority():
         assert 'authority' in {a.arg for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
                                and n.name == '__init__' for a in n.args.args}
     node_source = (package/'emergency_yield_node.py').read_text()
-    assert "self.action_authority)" in node_source and 'authority=node.action_authority' in \
+    assert "self.action_authority, StopAckConfig(" in node_source and 'authority=node.action_authority' in \
         (package/'native_bridge.py').read_text()
