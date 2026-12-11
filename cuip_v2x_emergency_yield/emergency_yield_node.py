@@ -38,7 +38,8 @@ from .ev_node import EV_INPUT_QUEUE_DEPTH, EvNodeMixin
 from .pullover_node import PulloverNodeMixin
 from .ev_pullover import classifier_motion
 from . import planning_factors as pf
-from .autoware_adapter import AutowareAdapter
+from .autoware_adapter import AutowareAdapter, StopAckConfig
+from . import stop_supervision as ss
 from . import heartbeat as hb
 from types import SimpleNamespace
 from .road_geometry import project
@@ -46,7 +47,7 @@ from .shoulder_search import (
     SearchConfig, ShoulderSearch, load_limits, relative_motion, geometry_status, PLANNING_BLOCKER,
     motion_status, point_at)
 from .deployment import (native_execution_blockers, native_execution_requested, startup_refusal,
-                         deployment_profile_refusal)
+                         deployment_profile_refusal, HIL_PROFILE, hil_domain_refusal)
 from .action_authority import (ActionAuthority, VELOCITY_LIMIT, STOP, ROUTE, LATERAL, LANE_CHANGE, SHADOW_FACTOR_TOPIC, SHADOW_WALL_TOPIC,
                                create_publisher as create_guarded_publisher, is_real,
                                reject_parameter_updates)
@@ -127,6 +128,8 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         # SHADOW-only hypothetical decision evaluation (hypothetical_shadow.py); off by default
         # and refused outside the shadow profile in an isolated localhost test domain.
         defaults.update(hypothetical_shadow.DEFAULTS)
+        # Stop acknowledgment deadlines (autoware_adapter.py; HIL_VALIDATION.md).
+        defaults.update({'stop_ack.'+k: v for k, v in StopAckConfig().__dict__.items()})
         self.p = {key: self.declare_parameter(key, value).value for key, value in defaults.items()}
         # Fixed for the life of the process, before any client or publisher exists.
         self.action_authority = ActionAuthority(self.p['deployment_profile'], self.p['execute_actions'])
@@ -134,6 +137,13 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         # Emergency-vehicle classifier (ev_node.py); off by default.
         self.declare_ev_parameters()
         refusal = deployment_profile_refusal(self.p) or hypothetical_shadow.startup_refusal(self.p)
+        if not refusal and self.p['deployment_profile'] == HIL_PROFILE:
+            # Fail closed: the domain actually joined, not only the environment variable.
+            try:
+                domain = self.context.get_domain_id()
+            except Exception:     # noqa: BLE001 - unknown domain refuses
+                domain = None
+            refusal = hil_domain_refusal(domain)
         if refusal:
             raise ValueError(refusal)
         for key in ('srm_timeout_s', 'control_update_rate_hz', 'input_timeout_s'):
@@ -229,7 +239,12 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         self.native_srm_hold = self.native_yield_cleared = False
         self.release_checks_ready = False   # set by observe() every tick
         self.adapter = AutowareAdapter(self, self.p['stop_service'], self.p['request_source'],
-                                       self.action_authority)
+                                       self.action_authority, StopAckConfig(
+                                           float(self.p['stop_ack.response_timeout_s']),
+                                           float(self.p['stop_ack.ownership_timeout_s'])))
+        # Supervisor liveness and explicit fault indications (stop_supervision.py).
+        self.supervisor = ss.SupervisorMonitor(self.p['watchdog.supervisor_timeout_s'], time.monotonic())
+        self.faults, self.fault_pub_time = [], -math.inf
         self.projection = self.info = self.route = self.mode = self.route_state = None
         self.ego = self.trajectory = None
         self.ego_receipt = self.trajectory_receipt = self.srm_receipt = -math.inf
@@ -280,6 +295,9 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         sub(OperationModeState, '/api/operation_mode/state', self.on_mode)
         sub(RouteState, '/api/routing/state', self.on_route_state)
         sub(IsStopped, '/control/vehicle_cmd_gate/is_stopped', self.on_stop)
+        if self.p['watchdog.enabled']:
+            sub(String, ss.SUPERVISOR_STATUS_TOPIC,
+                lambda m: self.supervisor.receive(time.monotonic(), m.data))
         if self.ev_enabled:
             self.subscribe_ev_inputs(latched)
         if self.screening_enabled:
@@ -290,6 +308,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             sub(PredictedObjects, self.p['pull_over.objects_topic'], self.on_objects, sensor)
         self.candidate_pub = self.create_publisher(MarkerArray, '/v2x/emergency_yield/shoulder_candidates', latched)
         self.status_pub = self.create_publisher(String, '/v2x/emergency_yield/status', latched)
+        self.fault_pub = self.create_publisher(String, ss.FAULT_TOPIC, latched)
         self.heartbeat_pub = (self.create_publisher(String, self.p['watchdog.heartbeat_topic'], 10)
                               if self.p['watchdog.enabled'] else None)
         self.heartbeat_seq = 0
@@ -1060,6 +1079,9 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
     def prepare_reset(self, request, response):
         # Explicit operator recovery latches inhibition before checking pending RPC.
         self.actions_inhibited = True
+        # An unknown outcome refuses for the life of this process (a timed-out request may
+        # still apply). Recovery: restart the coordinator (the new process adopts its own
+        # leftover stop), then reset_stop (HIL_VALIDATION.md, "Recovery procedures").
         response.success = self.adapter.future is None and not self.adapter.outcome_unknown and (self.native is None or
             self.native.router.future is None and not any(o.state=='unknown' for o in self.native.router.ledger.values()))
         if self.native and self.native.policy.owns_maneuver and self.native.policy.state != 'COMPLETED':
@@ -1067,6 +1089,9 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         response.message = ('actions inhibited; no pending stop RPC; own source may now be released'
                             if response.success else
                             'actions inhibited; pending/unknown RPC or uncompleted native mission prevents release')
+        if response.success and (self.adapter.outcome_unknown or self.adapter.faults):
+            response.message += ('; stop acknowledgment faults ' + ', '.join(sorted(self.adapter.faults))
+                                 + ': verify the gate state before and after the release')
         return response
 
     def on_info(self, msg):
@@ -1295,7 +1320,8 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
                                   and sessions_ready and self.adapter.release_path_ready
                                   and not self.adapter.other_sources
                                   and self.adapter.client.service_is_ready()
-                                  and self.info is not None and self.routing_settled())
+                                  and self.info is not None and self.routing_settled()
+                                  and self.supervisor_allows_release())
             o.resume_ready = self.release_checks_ready and (self.resume_confirmed or self.auto_legacy_resume())
             if not self.release_checks_ready:
                 self.clear_resume_confirmation()
@@ -1328,6 +1354,57 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         return o
 
     # ---------------------------------------------------- planning factors
+    def supervisor_allows_release(self):
+        """A vehicle profile with the stop grant releases its stop only while a live
+        watchdog supervisor without alarm watches (HIL_VALIDATION.md, "Supervision").
+        The development configuration ('' profile) keeps the earlier behaviour."""
+        if not (self.action_authority.profile and self.action_authority.permits(STOP)
+                and self.p['watchdog.enabled']):
+            return True
+        return self.supervisor.usable_for_release(time.monotonic())
+
+    def stop_wanted(self):
+        """This process wants its own stop held now (in-lane policy active and executing)."""
+        return bool(self.policy.active and self.may(STOP) and self.policy.state != 'IDLE')
+
+    def update_faults(self, observation):
+        """Active fault indications (stop_supervision.py), published on change and at 1 Hz."""
+        mono = time.monotonic()
+        a = self.adapter
+        faults = sorted(a.faults) + ss.condition_faults(
+            stop_wanted=self.stop_wanted(), service_ready=a.client.service_is_ready(),
+            supervisor_fault=self.supervisor.fault(mono),
+            watchdog_in_gate=bool(a.seen_status and self.p['watchdog.source'] in a.other_sources),
+            own_hold=bool(a.seen_status and a.own_hold), autonomous=observation.autonomous,
+            watchdog_enabled=self.p['watchdog.enabled'])
+        for name in faults:
+            if name not in self.faults:
+                self.get_logger().error('FAULT raised: '+name+('; '+a.faults[name]['detail'] if name in a.faults else ''))
+        for name in self.faults:
+            if name not in faults:
+                self.get_logger().warn('fault cleared: '+name)
+        changed = faults != self.faults
+        self.faults = faults
+        if changed or mono-self.fault_pub_time >= 1.:
+            self.fault_pub.publish(String(data=json.dumps(dict(
+                faults=faults, automatic_release_blocked=bool(a.faults or a.outcome_unknown),
+                stop_acknowledgment_faults=a.ack_status(mono)["faults"]))))
+            self.fault_pub_time = mono
+        return faults
+
+    def stop_acknowledgment_status(self, now, observation):
+        """Service response, ownership acknowledgment and standstill, reported separately."""
+        status = self.adapter.ack_status()
+        speed = observation.ego_speed
+        since = self.policy.stopped_since
+        status['standstill'] = dict(
+            source='localization', speed_mps=round(speed, 3) if math.isfinite(speed) else None,
+            threshold_mps=.15, confirmation_s=self.policy.c.stopped_confirmation_s,
+            below_threshold=bool(math.isfinite(speed) and abs(speed) < .15),
+            confirmed_under_own_stop=bool(since is not None and now-since >= self.policy.c.stopped_confirmation_s
+                                          and self.adapter.seen_status and self.adapter.own_hold))
+        return status
+
     def own_stop_active(self):
         """This node's moderate stop is requested (executing) or observed held."""
         native_owns = bool(self.native and self.native.policy.owns_maneuver)
@@ -1386,6 +1463,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             self.heartbeat_pub.publish(String(data=hb.encode(
                 self.heartbeat_seq, mode, own_stop=self.adapter.hold_confirmed,
                 watchdog_stop_adopted=self.watchdog_stop_adopted, tracks=tracks,
+                stop_fault=(sorted(self.adapter.faults)[0] if self.adapter.faults and self.stop_wanted() else ''),
                 reason=(self.native.policy.reason if self.ev_pullover and self.native_busy() else self.policy.reason), pid=os.getpid())))
             self.heartbeat_last_mode = mode
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
@@ -1594,6 +1672,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         self.last_ros_time = now
         if self.ev_enabled:
             self.ev_update(now)
+        self.adapter.poll()
         observation = self.observe(now)
         self.last_distance = round(observation.distance, 2) if math.isfinite(observation.distance) else None
         self.apply_srm_hold(now, observation)
@@ -1727,6 +1806,9 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
                       resume_confirmed=self.resume_confirmed,
                       release_checks_ready=self.release_checks_ready,
                       stop_outcome_unknown=self.adapter.outcome_unknown,
+                      stop_acknowledgment=self.stop_acknowledgment_status(now, observation),
+                      supervisor=self.supervisor.status(time.monotonic()),
+                      faults=self.update_faults(observation),
                       distance_m=observation.distance if math.isfinite(observation.distance) else None,
                       longitudinal_m=None, relative_position='not_evaluated',
                       closing_speed_mps=None, tta_s=None,

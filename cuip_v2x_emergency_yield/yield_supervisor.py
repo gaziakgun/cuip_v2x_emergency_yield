@@ -20,16 +20,37 @@ std_srvs and diagnostic_msgs.
 - ``execute_actions`` false: alarm and diagnostics only, never a stop request.
 - A supervisor restart finds its own source in the command gate and keeps holding.
 
+Stop acknowledgment and restart state (2026-12-11; HIL_VALIDATION.md):
+
+- Every own ``set_stop`` request has a response deadline (``watchdog.response_timeout_s``)
+  and, after a successful response, an ownership deadline (``watchdog.ownership_timeout_s``:
+  ``is_stopped`` must list / no longer list the watchdog source). A miss latches an
+  acknowledgment fault; it is never taken as a stop or a release. A stop is retried; an
+  automatic release is refused while a fault is latched (operator reset clears it).
+- Automatic release of the watchdog source (``release_allowed``) only while a fresh heartbeat
+  reports the node's own stop confirmed, the gate lists the node's source and the node
+  reports no stop fault, or after the operator reset.
+- A fresh heartbeat with ``stop_fault`` in a protective mode latches the watchdog stop
+  (the node's own stop is not acknowledged).
+- ``node_state`` is ``unknown`` from supervisor start until the first heartbeat. With
+  ``watchdog.state_file`` set, the last node mode is persisted; a restarted supervisor that
+  finds a recent protective mode and then no heartbeat (or a different node process)
+  latches its stop.
+
 Not wired into Autoware's MRM (no Autoware config change); see README "Yield node
 watchdog" for a later integration.
 """
+from collections import deque
 from dataclasses import dataclass
 import json
 import math
+import os
 import time
 
 from .action_authority import STOP, ActionAuthority, create_client, reject_parameter_updates
-from .heartbeat import PROTECTIVE, PULLOVER_MODES, WATCHDOG_DEFAULTS, WATCHDOG_SOURCE, YIELD_SOURCE, decode
+from .heartbeat import MODES, PROTECTIVE, PULLOVER_MODES, WATCHDOG_DEFAULTS, WATCHDOG_SOURCE, YIELD_SOURCE, decode
+from .stop_supervision import (RELEASE_OWNERSHIP_TIMEOUT, RELEASE_RESPONSE_TIMEOUT, STOP_OUTCOME_UNKNOWN,
+                               STOP_OWNERSHIP_TIMEOUT, STOP_RESPONSE_TIMEOUT)
 
 OK, WARN, ERROR = 0, 1, 2
 LEVEL_NAMES = {OK: 'OK', WARN: 'WARN', ERROR: 'ERROR'}
@@ -41,12 +62,132 @@ class WatchdogConfig:
     timeout_s: float = .5
     adopt_hold_s: float = 1.
     execute_actions: bool = True
+    response_timeout_s: float = 1.
+    ownership_timeout_s: float = 1.
 
     def __post_init__(self):
-        for name in ('timeout_s', 'adopt_hold_s'):
+        for name in ('timeout_s', 'adopt_hold_s', 'response_timeout_s', 'ownership_timeout_s'):
             v = getattr(self, name)
-            if not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
                 raise ValueError(f'watchdog.{name} must be finite and positive')
+        for name in ('response_timeout_s', 'ownership_timeout_s'):
+            if getattr(self, name) > 10.:
+                raise ValueError(f'watchdog.{name} must be at most 10 s')
+
+
+class StopAck:
+    """Response and ownership deadlines of the supervisor's own set_stop requests (the
+    rules of autoware_adapter.py). Pure; times are monotonic seconds; ``token`` identifies
+    a request."""
+
+    def __init__(self, response_timeout_s, ownership_timeout_s):
+        self.response_timeout_s, self.ownership_timeout_s = response_timeout_s, ownership_timeout_s
+        self.pending = None                 # dict(token, stop, time, gate_version)
+        self.last = None                    # the last request (same keys)
+        self.response_state = 'none'        # none|pending|success|rejected|timeout|invalid
+        self.ownership_state = 'none'       # none|awaiting|confirmed|timeout|not_applicable
+        self.response_time = self.ownership_time = None
+        self.outcome_unknown = False
+        self.faults = {}
+        self.timed_out = {}                 # token -> request
+        self.late = deque(maxlen=5)
+        self.events = []
+
+    def _fault(self, now, name, detail):
+        if name not in self.faults:
+            self.faults[name] = dict(since=round(now, 3), detail=detail)
+            self.events.append((ERROR, f'stop acknowledgment fault {name}: {detail}'))
+
+    def begin(self, now, token, stop, gate_version):
+        self.pending = dict(token=token, stop=bool(stop), time=now, gate_version=gate_version)
+        self.last = dict(self.pending)
+        self.response_state, self.ownership_state = 'pending', 'awaiting'
+        self.response_time = self.ownership_time = None
+
+    def answered(self, now, token, success, message=''):
+        """``success``: True / False (a definitive answer) or None (exception or invalid)."""
+        if self.pending is None or token != self.pending['token']:
+            late = self.timed_out.pop(token, None)
+            if late is not None:
+                # Recorded, never trusted: the outcome stays unknown.
+                self.late.append(dict(stop=late['stop'], latency_s=round(now-late['time'], 3),
+                                      success=success, message=str(message)[:120]))
+                self.events.append((WARN, f'late set_stop response after {now-late["time"]:.2f} s recorded, '
+                                          'not trusted'))
+            return 'late' if late is not None else 'unknown'
+        stop = self.pending['stop']
+        self.pending, self.response_time = None, now
+        if success is True:
+            self.response_state = 'success'
+            return 'success'
+        self.ownership_state = 'not_applicable'
+        if success is False:
+            self.response_state = 'rejected'
+            return 'rejected'
+        self.response_state, self.outcome_unknown = 'invalid', True
+        self._fault(now, STOP_OUTCOME_UNKNOWN, f'{"stop" if stop else "release"} outcome unknown: {message}'[:200])
+        return 'invalid'
+
+    def poll(self, now, gate_own, gate_version):
+        if self.pending is not None and now-self.pending['time'] > self.response_timeout_s:
+            p, self.pending = self.pending, None
+            self.timed_out[p['token']] = p
+            self.response_state, self.ownership_state, self.outcome_unknown = 'timeout', 'not_applicable', True
+            self._fault(now, STOP_RESPONSE_TIMEOUT if p['stop'] else RELEASE_RESPONSE_TIMEOUT,
+                        f'no set_stop response within {self.response_timeout_s:g} s; the request may or may '
+                        'not have been applied')
+        if self.ownership_state == 'awaiting' and self.last is not None:
+            if gate_version > self.last['gate_version'] and gate_own is self.last['stop']:
+                self.ownership_state, self.ownership_time = 'confirmed', now
+            elif self.response_state == 'success' and gate_version > 0 and gate_own is self.last['stop']:
+                # Publish-on-change gate: a request that changes nothing gets no new message.
+                self.ownership_state, self.ownership_time = 'confirmed', now
+            elif self.response_state == 'success' and now-self.response_time > self.ownership_timeout_s:
+                stop = self.last['stop']
+                self.ownership_state = 'timeout'
+                self._fault(now, STOP_OWNERSHIP_TIMEOUT if stop else RELEASE_OWNERSHIP_TIMEOUT,
+                            ('is_stopped does not list' if stop else 'is_stopped still lists') +
+                            f' the watchdog source {self.ownership_timeout_s:g} s after a successful response')
+
+    def unanswered(self):
+        """Requests without any response yet (pending plus timed out)."""
+        return len(self.timed_out) + (self.pending is not None)
+
+    def clear(self):
+        """Operator reset. Late-response records and timed-out requests are kept."""
+        self.faults, self.outcome_unknown = {}, False
+
+    def status(self, now):
+        latency = lambda t: None if t is None or self.last is None else round(t-self.last['time'], 3)
+        return dict(response_timeout_s=self.response_timeout_s, ownership_timeout_s=self.ownership_timeout_s,
+                    request=None if self.last is None else self.last['stop'],
+                    request_age_s=None if self.last is None else round(now-self.last['time'], 3),
+                    response_state=self.response_state, response_latency_s=latency(self.response_time),
+                    ownership_state=self.ownership_state, ownership_latency_s=latency(self.ownership_time),
+                    outcome_unknown=self.outcome_unknown, unanswered_requests=self.unanswered(),
+                    faults=[dict(name=k, **v) for k, v in sorted(self.faults.items())],
+                    late_responses=list(self.late))
+
+
+def state_record(heartbeat, wall_time):
+    """Persisted node state (``watchdog.state_file``): the last heartbeat's mode and pid."""
+    return json.dumps(dict(mode=heartbeat['mode'], pid=heartbeat.get('pid'), seq=heartbeat.get('seq'),
+                           wall_time=round(wall_time, 3)))
+
+
+def load_state(text, wall_now, max_age_s):
+    """(state, note): the persisted state if valid and recent, else (None, why not)."""
+    try:
+        d = json.loads(text)
+    except (TypeError, ValueError):
+        return None, 'state file unreadable'
+    if not isinstance(d, dict) or d.get('mode') not in MODES or not isinstance(d.get('wall_time'), (int, float)):
+        return None, 'state file invalid'
+    age = wall_now-d['wall_time']
+    if not math.isfinite(age) or age < -1. or age > max_age_s:
+        return None, f'state file ignored (age {age:.1f} s, limit {max_age_s:g} s)'
+    d['age_s'] = round(age, 3)
+    return d, f'state file: node mode {d["mode"]} {age:.1f} s before supervisor start'
 
 
 class Watchdog:
@@ -68,8 +209,24 @@ class Watchdog:
         self.gate_own = False           # the watchdog source is in the command gate
         self.gate_yield = False         # the yield node's source is in the command gate
         self.gate_checked = False       # first gate observation evaluated (restart restore)
+        self.gate_version = 0           # number of gate observations (ownership acknowledgment)
         self.events = []                # (level, text)
         self.restarts = 0
+        self.ack = StopAck(self.c.response_timeout_s, self.c.ownership_timeout_s)
+        self.stop_fault_handled = None  # (pid, fault) already latched or reset by the operator
+        self.operator_release = False   # the operator reset allows one release of the own source
+        self.release_blocked = ''       # why an own source in the gate is kept
+        self.started = None
+        self.restored = None            # persisted node state (load_state), if any
+        self.restore_note = ''
+        self.restore_handled = True
+
+    def restore(self, state, note):
+        """Supervisor restart: the node's last persisted state (``load_state``)."""
+        self.restored, self.restore_note = state, note
+        self.restore_handled = state is None or state['mode'] not in PROTECTIVE
+        if state is not None:
+            self.events.append((WARN, 'supervisor start: '+note))
 
     # ---- inputs
     def heartbeat(self, now, text):
@@ -78,6 +235,12 @@ class Watchdog:
             self.malformed += 1
             return
         prev = self.last
+        if prev is None and not self.restore_handled:
+            self.restore_handled = True
+            if d.get('pid') != self.restored.get('pid') and not self.latched:
+                self._latch(now, f'yield node process changed while the supervisor was down (pid '
+                                 f'{self.restored.get("pid")} -> {d.get("pid")}); last recorded mode '
+                                 f'{self.restored["mode"]}')
         if prev is not None and d.get('pid') != prev.get('pid'):
             self.restarts += 1
             # A new process without a detected gap (faster than the timeout): the
@@ -96,6 +259,7 @@ class Watchdog:
     def gate(self, requested_sources, source=WATCHDOG_SOURCE, yield_source=YIELD_SOURCE):
         sources = list(requested_sources)
         self.gate_seen = True
+        self.gate_version += 1
         self.gate_own = source in sources
         self.gate_yield = yield_source in sources
 
@@ -108,6 +272,14 @@ class Watchdog:
         self.latch_reason = ''
         self.adopt_since = None
         self.loss_handled = True
+        self.restore_handled = True
+        self.operator_release = True
+        if self.last is not None and self.last.get('stop_fault'):
+            self.stop_fault_handled = (self.last.get('pid'), self.last['stop_fault'])
+        if self.ack.faults:
+            self.events.append((WARN, 'operator reset clears stop acknowledgment faults '
+                                      + ', '.join(sorted(self.ack.faults))))
+        self.ack.clear()
         self.events.append((WARN, 'operator reset: watchdog stop released' if was else
                             'operator reset: no watchdog stop was held'))
         return was
@@ -119,9 +291,24 @@ class Watchdog:
     def fresh(self, now):
         return self.last_rx is not None and now-self.last_rx <= self.c.timeout_s
 
+    def release_allowed(self, now):
+        """Whether the watchdog source may be released now (never on a timeout alone)."""
+        if self.operator_release:
+            return True
+        if self.ack.faults or self.ack.outcome_unknown:
+            return False
+        return bool(self.fresh(now) and self.last['own_stop'] and self.gate_yield
+                    and not self.last.get('stop_fault'))
+
+    def node_state(self, now):
+        if self.last is None:
+            return 'unknown: no heartbeat since supervisor start'
+        return 'alive' if self.fresh(now) else 'heartbeat lost'
+
     def _latch(self, now, reason):
         self.latched, self.latch_reason, self.latched_at = True, reason, now
         self.loss_handled = True
+        self.operator_release = False
         self.adopt_since = None
         self.events.append((ERROR, 'ALARM: '+reason+('; requesting a moderate stop (source '
                                                       f'{WATCHDOG_SOURCE})' if self.c.execute_actions
@@ -134,7 +321,20 @@ class Watchdog:
             if self.gate_own and not self.latched:
                 # Restart of the supervisor while its stop was held: keep holding.
                 self._latch(now, 'watchdog stop found in the command gate at supervisor start')
+        if self.started is None:
+            self.started = now
+        self.ack.poll(now, self.gate_own, self.gate_version)
+        if not self.restore_handled and self.last is None and now-self.started > self.c.timeout_s:
+            self.restore_handled = True
+            if not self.latched:
+                self._latch(now, f'supervisor restarted; {self.restore_note}; no heartbeat within '
+                                 f'{self.c.timeout_s:g} s')
         fresh = self.fresh(now)
+        fault = self.last.get('stop_fault') if fresh else ''
+        if fault and self.last['mode'] in PROTECTIVE and not self.latched \
+                and (self.last.get('pid'), fault) != self.stop_fault_handled:
+            self.stop_fault_handled = (self.last.get('pid'), fault)
+            self._latch(now, f'yield node reports stop acknowledgment fault {fault} while {self.last["mode"]}')
         if not fresh and self.last is not None and not self.loss_handled:
             mode = self.last['mode']
             if mode in PROTECTIVE:
@@ -157,11 +357,26 @@ class Watchdog:
                                               'stop released; operator recovery: check the scene, then reset_stop'))
             else:
                 self.adopt_since = None
+        self.events.extend(self.ack.events)
+        self.ack.events.clear()
         if not self.c.execute_actions:
             return None
         if self.latched:
+            self.release_blocked = ''
             return True
-        return False if self.gate_own else None
+        if not self.gate_own:
+            self.operator_release, self.release_blocked = False, ''
+            return None
+        if self.release_allowed(now):
+            self.release_blocked = ''
+            return False
+        why = ('stop acknowledgment fault: '+', '.join(sorted(self.ack.faults)) if self.ack.faults or
+               self.ack.outcome_unknown else 'release guard not met (fresh heartbeat with own stop and the '
+               "node's source in the gate)")
+        if why != self.release_blocked:
+            self.release_blocked = why
+            self.events.append((WARN, 'watchdog stop kept: '+why+'; operator recovery: reset_stop'))
+        return None
 
     def level(self, now):
         if self.latched:
@@ -187,7 +402,12 @@ class Watchdog:
                     gate_watchdog_source=self.gate_own if self.gate_seen else None,
                     gate_yield_source=self.gate_yield if self.gate_seen else None,
                     restarts_seen=self.restarts, malformed_heartbeats=self.malformed,
-                    execute_actions=self.c.execute_actions)
+                    execute_actions=self.c.execute_actions,
+                    node_state=self.node_state(now), node_stop_fault=self.last.get('stop_fault') if self.last else None,
+                    release_allowed=self.release_allowed(now) if self.gate_own else None,
+                    release_blocked=self.release_blocked or None, operator_release=self.operator_release,
+                    restored_state=self.restore_note or None,
+                    stop_acknowledgment=self.ack.status(now))
 
 
 # ------------------------------------------------------------------ ROS node
@@ -225,22 +445,38 @@ def main(args=None):
                    'watchdog.status_topic': '/v2x/emergency_yield/supervisor/status',
                    'watchdog.diagnostics_rate_hz': 2.}).items()}
             self.p = p
+            from .deployment import HIL_PROFILE, hil_domain_refusal, hil_isolation_refusal
+            if p['deployment_profile'] == HIL_PROFILE:
+                refusal = hil_isolation_refusal() or hil_domain_refusal(self.context.get_domain_id())
+                if refusal:
+                    raise ValueError(refusal)
             # Same fixed, fail-closed authority as the yield node (action_authority.py):
             # without the stop grant the watchdog raises alarms only and has no stop client.
             self.authority = ActionAuthority(p['deployment_profile'], p['execute_actions'])
             self.authority.logger = self.get_logger()
             self.logic = Watchdog(WatchdogConfig(p['watchdog.timeout_s'], p['watchdog.adopt_hold_s'],
-                                                 self.authority.permits(STOP)))
+                                                 self.authority.permits(STOP), p['watchdog.response_timeout_s'],
+                                                 p['watchdog.ownership_timeout_s']))
+            self.state_file = p['watchdog.state_file']
+            self.state_written = (None, -math.inf)
+            if self.state_file:
+                try:
+                    with open(self.state_file, encoding='utf-8') as f:
+                        state, note = load_state(f.read(), time.time(), p['watchdog.state_max_age_s'])
+                except FileNotFoundError:
+                    state, note = None, 'no state file'
+                except OSError as exc:
+                    state, note = None, 'state file unreadable: '+str(exc)
+                self.logic.restore(state, note)
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                  reliability=ReliabilityPolicy.RELIABLE)
-            self.create_subscription(String, p['watchdog.heartbeat_topic'],
-                                     lambda m: self.logic.heartbeat(time.monotonic(), m.data), 10)
+            self.create_subscription(String, p['watchdog.heartbeat_topic'], self.on_heartbeat, 10)
             self.create_subscription(IsStopped, p['watchdog.stop_status_topic'], self.on_gate, latched)
             self.status_pub = self.create_publisher(String, p['watchdog.status_topic'], latched)
             self.diag_pub = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
             self.client = create_client(self, self.authority, STOP, SetStop, p['watchdog.stop_service'])
             self.create_service(Trigger, '~/reset', self.on_reset)
-            self.future = None
+            self.token = 0
             self.last_attempt = -math.inf
             self.request_error = ''
             self.last_status = None
@@ -255,10 +491,33 @@ def main(args=None):
                 f'{p["execute_actions"]}, execution mode {self.authority.execution_mode}')
             reject_parameter_updates(self, 'the watchdog supervisor')
 
+        def on_heartbeat(self, msg):
+            self.logic.heartbeat(time.monotonic(), msg.data)
+            if self.state_file and self.logic.last is not None:
+                mode, wall = self.logic.last['mode'], time.time()
+                if mode != self.state_written[0] or wall-self.state_written[1] >= 1.:
+                    try:
+                        tmp = self.state_file+'.tmp'
+                        with open(tmp, 'w', encoding='utf-8') as f:
+                            f.write(state_record(self.logic.last, wall))
+                        os.replace(tmp, self.state_file)
+                        self.state_written = (mode, wall)
+                    except OSError as exc:
+                        self.request_error = 'state file write failed: '+str(exc)
+
         def on_gate(self, msg):
             self.logic.gate(msg.requested_sources, self.p['watchdog.source'], self.p['watchdog.yield_source'])
 
         def on_reset(self, request, response):
+            unanswered = self.logic.ack.unanswered()
+            if unanswered:
+                # A request without a response may still apply after the reset (HIL_VALIDATION.md
+                # 6.5, R2): refuse until the gate has answered it.
+                response.success = False
+                response.message = (f'{unanswered} watchdog set_stop request(s) without a response; '
+                                    'the command gate may be unresponsive. Reset refused.')
+                self.get_logger().error(response.message)
+                return response
             was = self.logic.reset(time.monotonic())
             response.success = True
             response.message = 'watchdog stop released' if was else 'no watchdog stop held'
@@ -267,25 +526,43 @@ def main(args=None):
 
         def request(self, stop):
             now = time.monotonic()
-            if self.future is not None or now-self.last_attempt < 1.:
+            ack = self.logic.ack
+            ack.poll(now, self.logic.gate_own, self.logic.gate_version)
+            if ack.pending is not None or now-self.last_attempt < 1.:
+                return
+            if not stop and not self.logic.release_allowed(now):
                 return
             if not self.client.service_is_ready():
                 self.request_error = 'moderate-stop service unavailable'
                 return
             self.last_attempt = now
+            self.token += 1
+            token = self.token
+            ack.begin(now, token, stop, self.logic.gate_version)
             req = self.Msgs[4].Request()
             req.stop, req.request_source = stop, self.p['watchdog.source']
-            self.future = self.client.call_async(req)
-            self.future.add_done_callback(lambda f: self.done(f, stop))
+            try:
+                future = self.client.call_async(req)
+                if getattr(future, 'refused', False):
+                    ack.pending, ack.response_state, ack.ownership_state = None, 'none', 'none'
+                    return
+                future.add_done_callback(lambda f: self.done(f, token, stop))
+            except Exception as exc:      # noqa: BLE001 - outcome unknown, reported and latched
+                ack.answered(now, token, None, str(exc))
 
-        def done(self, future, stop):
-            self.future = None
+        def done(self, future, token, stop):
+            now = time.monotonic()
             try:
                 result = future.result()
-                self.request_error = '' if result.status.success else \
-                    'Autoware rejected the watchdog stop request: '+result.status.message
-            except Exception as exc:      # noqa: BLE001 (transport errors are reported, then retried)
-                self.request_error = 'watchdog stop request failed: '+str(exc)
+                success = result.status.success if type(result.status.success) is bool else None
+                message = result.status.message
+            except Exception as exc:      # noqa: BLE001 (outcome unknown: latched by StopAck)
+                success, message = None, str(exc)
+            outcome = self.logic.ack.answered(now, token, success, message)
+            if outcome in ('late', 'unknown'):
+                return
+            self.request_error = {'success': '', 'rejected': 'Autoware rejected the watchdog stop request: '+message,
+                                  'invalid': 'watchdog stop request outcome unknown: '+message}[outcome]
             if self.request_error:
                 self.get_logger().error(self.request_error)
             else:
@@ -307,6 +584,10 @@ def main(args=None):
                     self.get_logger().warn(text)
             self.logic.events.clear()
             status = self.logic.status(now)
+            if self.logic.ack.faults and not self.request_error:
+                self.request_error = 'stop acknowledgment fault: '+', '.join(sorted(self.logic.ack.faults))
+            elif not self.logic.ack.faults and self.request_error.startswith('stop acknowledgment fault'):
+                self.request_error = ''
             status['stop_request_error'] = self.request_error or None
             status['stop_held_in_gate'] = self.logic.gate_own if self.logic.gate_seen else None
             status['execution_mode'] = self.authority.execution_mode

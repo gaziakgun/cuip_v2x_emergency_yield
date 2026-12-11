@@ -29,6 +29,10 @@ PROFILE_INTERFACES = {
     '': INTERFACES,
     'shadow': frozenset(),
     'in_lane_stop': frozenset((STOP, VELOCITY_LIMIT)),
+    # Isolated hardware-in-the-loop validation of the stop mechanism only (HIL_VALIDATION.md):
+    # no velocity limit, lateral, routing, pull-over or lane change. deployment.py refuses
+    # it outside an isolated HIL DDS environment.
+    'hil_stop_only': frozenset((STOP,)),
     'native_pull_over': INTERFACES,
 }
 PROFILES = tuple(PROFILE_INTERFACES)

@@ -64,7 +64,14 @@ YIELD_SOURCE = 'cuip_v2x_emergency_yield'
 # enabled / respawn_delay_s).
 WATCHDOG_DEFAULTS = {'watchdog.enabled': True, 'watchdog.timeout_s': .5, 'watchdog.adopt_hold_s': 1.,
                      'watchdog.respawn_delay_s': 12., 'watchdog.source': WATCHDOG_SOURCE,
-                     'watchdog.heartbeat_topic': HEARTBEAT_TOPIC}
+                     'watchdog.heartbeat_topic': HEARTBEAT_TOPIC,
+                     # 2026-12-11 (HIL_VALIDATION.md): the yield node watches the supervisor's
+                     # status topic; the supervisor bounds its own set_stop response and
+                     # ownership acknowledgment; an optional state file lets a restarted
+                     # supervisor know the node's last mode ('' = off).
+                     'watchdog.supervisor_timeout_s': 3., 'watchdog.response_timeout_s': 1.,
+                     'watchdog.ownership_timeout_s': 1., 'watchdog.state_file': '',
+                     'watchdog.state_max_age_s': 20.}
 
 YIELD_CLASSES = ('BEHIND_APPROACHING', 'ONCOMING', 'WRONG_WAY', 'CROSSING', 'UNKNOWN_BEHIND')
 SCENE_STATES = ('APPROACH', 'PASSING', 'STOP_ALONGSIDE', 'RESUME')
@@ -105,16 +112,18 @@ def legacy_approaching(valid, distance, closing_speed, release_radius_m, trigger
     return distance <= release_radius_m or (closing_speed is not None and closing_speed > .5)
 
 
-def encode(seq, mode, *, own_stop, watchdog_stop_adopted, tracks=None, reason='', pid=None):
+def encode(seq, mode, *, own_stop, watchdog_stop_adopted, tracks=None, reason='', pid=None, stop_fault=''):
     """Heartbeat JSON. ``own_stop``: the node's own moderate stop is confirmed by the
     command gate; ``watchdog_stop_adopted``: the node found the supervisor's stop at
     (re)start and holds its own stop in its place; ``tracks``: summary of the deciding
-    vehicle(s)."""
+    vehicle(s); ``stop_fault``: a stop acknowledgment fault (autoware_adapter.py) while the
+    node wants its stop, else '' (the supervisor then adds its own stop)."""
     if mode not in MODES:
         raise ValueError('unknown heartbeat mode '+str(mode))
     return json.dumps(dict(seq=int(seq), mode=mode, own_stop=bool(own_stop),
                            watchdog_stop_adopted=bool(watchdog_stop_adopted),
-                           tracks=tracks or [], reason=str(reason)[:200], pid=pid))
+                           tracks=tracks or [], reason=str(reason)[:200], pid=pid,
+                           stop_fault=str(stop_fault or '')[:80]))
 
 
 def decode(text):
@@ -128,4 +137,5 @@ def decode(text):
         return None
     d['own_stop'] = d.get('own_stop') is True
     d['watchdog_stop_adopted'] = d.get('watchdog_stop_adopted') is True
+    d['stop_fault'] = d.get('stop_fault') if isinstance(d.get('stop_fault'), str) else ''
     return d
