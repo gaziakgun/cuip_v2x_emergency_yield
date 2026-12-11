@@ -51,6 +51,7 @@ from .action_authority import (ActionAuthority, VELOCITY_LIMIT, STOP, ROUTE, LAT
                                create_publisher as create_guarded_publisher, is_real,
                                reject_parameter_updates)
 from .shoulder_policy import ShoulderYieldDecision
+from . import hypothetical_shadow
 from .native_bridge import NativeBridge, DEFAULTS as NATIVE_DEFAULTS
 from .native_mission import FUTURE_STAMP_TOLERANCE_S, MAX_FUTURE_STAMP_TOLERANCE_S, STAMP_ROUNDING_S
 from .safety_diagnostics import (status_fields as safety_status_fields,
@@ -123,13 +124,16 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         # Vehicle deployment profile (action_authority.py, deployment.py): '' for the
         # development/simulation configuration; set by every config/vehicle_*.yaml.
         defaults['deployment_profile'] = ''
+        # SHADOW-only hypothetical decision evaluation (hypothetical_shadow.py); off by default
+        # and refused outside the shadow profile in an isolated localhost test domain.
+        defaults.update(hypothetical_shadow.DEFAULTS)
         self.p = {key: self.declare_parameter(key, value).value for key, value in defaults.items()}
         # Fixed for the life of the process, before any client or publisher exists.
         self.action_authority = ActionAuthority(self.p['deployment_profile'], self.p['execute_actions'])
         self.action_authority.logger = self.get_logger()
         # Emergency-vehicle classifier (ev_node.py); off by default.
         self.declare_ev_parameters()
-        refusal = deployment_profile_refusal(self.p)
+        refusal = deployment_profile_refusal(self.p) or hypothetical_shadow.startup_refusal(self.p)
         if refusal:
             raise ValueError(refusal)
         for key in ('srm_timeout_s', 'control_update_rate_hz', 'input_timeout_s'):
@@ -322,6 +326,9 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         # clear at startup; a limit left by a crashed earlier process must be
         # removed by the operator (README, "Velocity limit ownership").
         self.own_velocity_limit = False
+        # Second, isolated decision instance; reads this node, never commands anything.
+        self.hypothetical = (hypothetical_shadow.HypotheticalEvaluation(self)
+                             if self.p[hypothetical_shadow.ENABLE] else None)
         self.steady = Clock(clock_type=ClockType.STEADY_TIME)
         self.timer = self.create_timer(1/self.p['control_update_rate_hz'], self.tick, clock=self.steady)
         if native_execution_requested(self.p):
@@ -1807,6 +1814,9 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             since_previous_tick_s=None if previous_start is None else round(tick_wall-previous_start, 6),
             previous_tick_duration_s=getattr(self, 'tick_duration_s', None),
             stale_inputs=self.stale_inputs)
+        if self.hypothetical is not None:
+            # After the real decision and every real field: reported, never executed.
+            status['hypothetical_evaluation'] = self.hypothetical.step(now, observation)
         self.status_pub.publish(String(data=json.dumps(status, allow_nan=False)))
         self.publish_heartbeat(observation)
         self.tick_duration_s = round(time.monotonic()-tick_wall, 6)
