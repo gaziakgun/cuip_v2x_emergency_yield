@@ -29,7 +29,7 @@ class Client:
 def boundary(monkeypatch):
     overrides={};clients={};publications={};clock=[1.];publisher_count=[1]
     monkeypatch.setattr(Node,'__init__',lambda self,*a,**kw:None)
-    monkeypatch.setattr(Node,'declare_parameter',lambda self,key,value:NS(value=overrides.get(key,value)))
+    monkeypatch.setattr(Node,'declare_parameter',lambda self,key,value=None,descriptor=None:NS(value=overrides.get(key,value)))
     def client(self,cls,name):
         value=Client();clients[name]=value;return value
     monkeypatch.setattr(Node,'create_client',client)
@@ -40,7 +40,7 @@ def boundary(monkeypatch):
         publications[name]=[]
         return NS(publish=publications[name].append)
     monkeypatch.setattr(Node,'create_publisher',publisher)
-    monkeypatch.setattr(Node,'get_logger',lambda *a:NS(info=lambda *a:None))
+    monkeypatch.setattr(Node,'get_logger',lambda *a:NS(info=lambda *a:None,warn=lambda *a:None,error=lambda *a:None))
     monkeypatch.setattr(Node,'get_clock',lambda *a:NS(now=lambda:NS(
         nanoseconds=int(clock[0]*1e9),to_msg=lambda:Time(sec=int(clock[0]),nanosec=int(clock[0]%1*1e9)))))
     monkeypatch.setattr(Node,'count_publishers',lambda *a:publisher_count[0])
@@ -453,6 +453,27 @@ def test_native_confirmation_service_only_grants_bound_permission(boundary,monke
     assert status['resume_confirmation_required'] and status['resume_confirmed']
 
 
+def test_classifier_confirmation_does_not_require_legacy_srm_tracker(boundary,monkeypatch):
+    from types import SimpleNamespace
+    from test_phase1_readiness import ready_node
+    node=ready_node(boundary)
+    node.p['execute_actions']=True
+    node.ev_pullover=True
+    node.ev_decision=SimpleNamespace(clear=True)
+    node.pullover_mode=SimpleNamespace(mode='IN_LANE')
+    node.ev_available=lambda:True
+    node.ev_release_block=lambda:False
+    node.pullover_entry=lambda:None  # BSM clearance remains after the legacy SRM timeout.
+    node.policy.active=True
+    node.policy.state='WAITING_FOR_AMBULANCE'
+    node.policy.passed=True
+    node.release_checks_ready=False
+    monkeypatch.setattr(type(node.adapter),'hold_confirmed',property(lambda self:True))
+    node.routing_settled=lambda:True
+    node.count_publishers=lambda topic:1
+    assert confirm(node).success
+
+
 @pytest.mark.parametrize('fault',['state','clearance','hold','stop_pending','stop_unknown',
     'route_pending','route_unknown','plan','route','mode','context','generation','moving','dry_run'])
 def test_native_confirmation_service_rejects_invalid_or_uncertain_context(boundary,monkeypatch,fault):
@@ -757,7 +778,9 @@ def test_approach_velocity_limit_follows_the_issued_pull_over_and_is_cleared_aft
     node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
     limits=boundary.pubs['/planning/scenario_planning/max_velocity_candidates']
     clears=boundary.pubs['/planning/scenario_planning/clear_velocity_limit']
-    assert not limits and clears[-1].sender=='cuip_v2x_emergency_yield'   # stale limit cleared at start
+    # 2026-12-02: no clear at start. On an empty selector table a clear makes
+    # Autoware's external_velocity_limit_selector publish max_velocity 0.0.
+    assert not limits and not clears and not node.own_velocity_limit
     f=node.native.policy;f.session=1
     node.native.router.ledger['1:pull_over']=Outcome('1:pull_over','pull_over','accepted',0.)
     node.update_velocity_limit(True)
@@ -765,11 +788,33 @@ def test_approach_velocity_limit_follows_the_issued_pull_over_and_is_cleared_aft
     assert limits[-1].sender=='cuip_v2x_emergency_yield' and node.velocity_limit==node.shoulder_limits['velocity']
     node.update_velocity_limit(True)
     assert len(limits)==1                                                   # published on change only
+    assert node.own_velocity_limit
     for state in ('PULLING_OVER','WAITING_FOR_AMBULANCE'):
         f.state=state;node.update_velocity_limit(True)
-    assert node.velocity_limit is None and len(clears)==2
+    assert node.velocity_limit is None and len(clears)==1 and not node.own_velocity_limit
+    assert clears[-1].sender=='cuip_v2x_emergency_yield'
     f.state='PULLING_OVER';node.update_velocity_limit(False)               # dry-run/inhibited: never
-    assert node.velocity_limit is None and len(limits)==2-1
+    assert node.velocity_limit is None and len(limits)==2-1 and len(clears)==1
+    node.release_own_velocity_limit_on_shutdown()                          # nothing owned: no clear
+    assert len(clears)==1
+
+
+def test_velocity_limit_clear_only_for_an_own_published_limit(boundary):
+    """Fix 2026-12-02: startup, repeated clears and shutdown never send a clear
+    unless this process published a limit that is still in the selector."""
+    node=EmergencyYieldNode()
+    limits=boundary.pubs['/planning/scenario_planning/max_velocity_candidates']
+    clears=boundary.pubs['/planning/scenario_planning/clear_velocity_limit']
+    assert not limits and not clears                                       # startup
+    assert node.publish_velocity_limit(None) is False and not clears       # nothing owned
+    node.release_own_velocity_limit_on_shutdown()
+    assert not clears                                                      # shutdown, nothing owned
+    assert node.publish_velocity_limit(2.5) and node.own_velocity_limit
+    assert node.publish_velocity_limit(None) and len(clears)==1 and not node.own_velocity_limit
+    assert node.publish_velocity_limit(None) is False and len(clears)==1   # second clear suppressed
+    node.publish_velocity_limit(3.)                                         # owned again
+    node.release_own_velocity_limit_on_shutdown()                          # shutdown clears own limit
+    assert len(clears)==2 and clears[-1].command and not node.own_velocity_limit
 
 
 def test_no_velocity_limit_without_an_issued_request(boundary,monkeypatch):
@@ -961,3 +1006,113 @@ def test_clear_failure_refused_in_dry_run(boundary):
     node=EmergencyYieldNode()
     result=node.clear_failure(Trigger.Request(),Trigger.Response())
     assert not result.success and 'dry-run' in result.message
+
+
+@pytest.mark.parametrize('state,contained',[('ENGAGING',True),('RETURNING',True),('PULLING_OVER',True),
+                                            ('WAITING_FOR_AMBULANCE',False),('REQUESTING_PULL_OVER',False)])
+def test_live_footprint_uses_the_sweep_margin_only_while_driving_the_maneuver(boundary,state,contained):
+    # Ego 0.25 m from the corridor edge (lane 1: |y| <= 1.5, width 2.02): inside the
+    # 0.2 m maneuver sweep margin, outside the 0.3 m parked margin (2026-12-03).
+    # Planning-simulator localization budget 0 (see the next test for the vehicle default).
+    boundary.overrides['native_pull_over.enabled']=True
+    boundary.overrides['pull_over.localization_uncertainty_m']=0.
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    import copy
+    ego=copy.deepcopy(node.ego);ego.pose.pose.position.x=60.;ego.pose.pose.position.y=.24
+    node.on_ego(ego)
+    node.native.policy.state=state
+    node.native.make_input(1.,base)
+    check=node.native.runtime_safety['safety_checks']['full_footprint']
+    record=next(v for v in [check]+check.get('validations',[])
+                if v.get('reason')=='Current ego full-footprint corridor containment')
+    assert (record['status']=='OK')==contained
+    assert record['evidence']['margin_m']==(.2 if contained else .3)
+
+
+@pytest.mark.parametrize('state,speed,expected',[('ENGAGING',0.,.3),
+    ('WAITING_FOR_AMBULANCE',0.,.4), ('REQUESTING_PULL_OVER',3.,.3), ('REQUESTING_PULL_OVER',0.,.4)])
+def test_live_footprint_margin_adds_the_localization_budget(boundary,state,speed,expected):
+    """Safety review 2026-12-03: margin = sweep (or parked) margin + localization
+    uncertainty. The 0.24 m pose inside the bare 0.2 m sweep margin is rejected
+    with the default 0.1 m budget."""
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    assert node.p['pull_over.localization_uncertainty_m']==.1
+    import copy
+    ego=copy.deepcopy(node.ego);ego.pose.pose.position.x=60.;ego.pose.pose.position.y=.24
+    node.on_ego(ego)
+    node.native.policy.state=state
+    base.ego_speed=speed
+    node.native.make_input(1.,base)
+    check=node.native.runtime_safety['safety_checks']['full_footprint']
+    record=next(v for v in [check]+check.get('validations',[])
+                if v.get('reason')=='Current ego full-footprint corridor containment')
+    assert record['status']=='REJECT'
+    assert record['evidence']['margin_m']==pytest.approx(expected)
+    assert record['evidence']['localization_uncertainty_m']==.1
+
+
+# ---- in-lane fallback after a pull-over request: restore the mission in place (2026-12-03) ----
+
+def test_fallback_restored_route_is_verified_as_the_original_mission(boundary):
+    import copy
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    f=node.native.policy
+    f.state='FALLBACK_STOP';f.inlane_resume=True;f.return_anchor=1;f.fallback_restore='set'
+    restored=copy.deepcopy(original);restored.uuid.uuid[0]=4
+    node.on_route(restored)
+    o=node.native.make_input(1.,base)
+    assert o.route_verified and not o.unexpected_route
+    moved=copy.deepcopy(restored);moved.goal_pose.position.x=140.       # not the original goal
+    node.on_route(moved)
+    assert not node.native.make_input(1.,base).route_verified
+
+
+@pytest.mark.parametrize('state,restore,changed', [
+    ('FALLBACK_STOP','clear',False), ('FALLBACK_STOP','set',False), ('FALLBACK_STOP','done',False),
+    ('ENGAGING','done',False), ('FALLBACK_STOP',None,True)])
+def test_mode_change_during_fallback_restoration_is_expected(boundary,state,restore,changed):
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    f=node.native.policy;f.state=state;f.fallback_restore=restore
+    node.context_changed=False
+    node.on_mode(OperationModeState(mode=OperationModeState.STOP))
+    assert node.context_changed is changed
+
+
+@pytest.mark.parametrize('authorized,hold,submitted', [(True,True,True),(True,False,False),(False,True,False)])
+def test_fallback_restoration_intents_reach_the_router_only_when_authorized(
+        boundary,monkeypatch,authorized,hold,submitted):
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    f=node.native.policy;f.state='FALLBACK_STOP';f.inlane_resume=True;f.return_anchor=1;f.fallback_restore='set'
+    calls=[]
+    monkeypatch.setattr(node.native.router,'submit',lambda key,kind,data,now,authorized,stop_pending:
+                        calls.append((key,kind,data,authorized)))
+    monkeypatch.setattr(f,'step',lambda now,o:Intent('set_return','1:set_return'))
+    real=node.native._make_input
+    def make(ros_now,b):
+        o=real(ros_now,b);o.stop_observed=o.stop_accepted=hold;o.context_valid=True
+        return o
+    monkeypatch.setattr(node.native,'_make_input',make)
+    node.native.tick(1.,base,authorized)
+    assert len(calls)==1
+    key,kind,data,ok=calls[0]
+    assert key=='1:set_return' and kind=='set_return' and ok is submitted
+    assert data==f.mission.remaining(1)
+
+
+@pytest.mark.parametrize('horizon,starts',[(100.,True),(80.,False)])
+def test_return_horizon_invariant_is_enforced_at_startup(boundary,monkeypatch,horizon,starts):
+    """Safety review 2026-12-03: return_check_horizon_m >= return shift (Goal Planner
+    approximate_pull_over_distance, 20 m) + stopping distance at return_speed_mps."""
+    from test_shoulder_search import limits
+    import cuip_v2x_emergency_yield.emergency_yield_node as module
+    monkeypatch.setattr(module,'load_limits',lambda *a:limits())
+    boundary.overrides.update({'native_pull_over.enabled':True,'native_pull_over.return_check_horizon_m':horizon})
+    if starts:
+        assert EmergencyYieldNode().native is not None
+    else:
+        with pytest.raises(ValueError,match='return_check_horizon_m'):
+            EmergencyYieldNode()

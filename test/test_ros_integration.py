@@ -25,6 +25,19 @@ from std_srvs.srv import Trigger
 from cuip_v2x_emergency_yield.emergency_yield_node import EmergencyYieldNode
 
 
+def wait_matched(executor, publishers, limit_s=5.):
+    """Deterministic start: spin until discovery has matched every publisher with
+    a subscription before one-shot (latched) inputs are published. Relying on
+    transient-local late-joiner delivery alone lost all latched inputs in about 1 of
+    10 colcon runs (only the volatile ego/trajectory arrived). ``limit_s`` bounds a
+    broken graph only; the condition, not the time, ends the wait."""
+    end = time.monotonic()+limit_s
+    while time.monotonic() < end and not all(p.get_subscription_count() > 0 for p in publishers):
+        executor.spin_once(timeout_sec=.02)
+    assert all(p.get_subscription_count() > 0 for p in publishers), \
+        [(p.topic_name, p.get_subscription_count()) for p in publishers]
+
+
 @pytest.fixture(scope='module', autouse=True)
 def isolated_domain():
     """Refuse shared/live graphs; never silently replace the caller's domain."""
@@ -110,6 +123,7 @@ def test_stationary_side_road_radius_entry_timeout_exit_release_and_route_guard(
     states = []
     status_sub = fixture.create_subscription(String, '/v2x/emergency_yield/status',
         lambda m: states.append(json.loads(m.data)), 10)
+    wait_matched(executor, list(pubs.values()))
     info = MapProjectorInfo(projector_type='TransverseMercator', vertical_datum='WGS84', scale_factor=1.)
     info.map_origin.latitude, info.map_origin.longitude = 35., -85.
     info_pub.publish(info)
@@ -185,9 +199,15 @@ def test_stationary_side_road_radius_entry_timeout_exit_release_and_route_guard(
         assert not stop_status.data
         assert coordinator.saved_route_id == coordinator.route_id
         assert states[-1]['radius_clearance_confirmed']
+        # The completed yield suppresses the same station: re-entry starts nothing.
+        assert coordinator.retrigger.active and coordinator.retrigger.cause == 'completed'
+        ambulance_y[0] = inside_y
+        until(lambda: states and 're-trigger suppressed' in states[-1]['reason'], 3.)
+        assert not coordinator.policy.active
+        # A new encounter (stands in for retrigger.srm_silence_s without SRM).
+        coordinator.retrigger.clear('new fixture encounter')
         # Reenter, then change the external route: radius exit cannot override it.
         coordinator.tracker.reset('new fixture encounter')
-        ambulance_y[0] = inside_y
         until(lambda: coordinator.policy.state == 'WAITING_FOR_AMBULANCE', 7.)
         route.uuid.uuid[0] = 2
         route_pub.publish(route)
@@ -278,6 +298,7 @@ def test_optional_shoulder_screening_monitoring_only_never_calls_services(monkey
     active['lanes']['1']['center'][0][0]=-500.
     active['lanes']['1']['polygon'][0][0]=-500.
     active['lanes']['1']['polygon'][3][0]=-500.
+    wait_matched(executor, [info, route, mode, state, map_pub])
     map_pub.publish(String(data=json.dumps(active)))
     info.publish(MapProjectorInfo())
     mission=LaneletRoute();mission.header.frame_id='map';mission.goal_pose.position.x=490.
@@ -357,6 +378,7 @@ def test_simulated_ros_clock_pause_and_jump_keep_active_stop_held():
     def spin(seconds):
         end = time.monotonic()+seconds
         while time.monotonic() < end: executor.spin_once(timeout_sec=.01)
+    wait_matched(executor, [info, route, mode, state, stop])
     projection = MapProjectorInfo(projector_type='TransverseMercator', vertical_datum='WGS84', scale_factor=1.)
     projection.map_origin.latitude, projection.map_origin.longitude = 35., -85.
     mission = LaneletRoute()

@@ -27,9 +27,51 @@
     request_source: cuip_v2x_emergency_yield
     # Real effect: requests and releases this package's own stop source only.
     execute_actions: true
+    # SRM-timeout hold (srm_hold.py). While a yield is active and SRMs stop:
+    #  - passage of the same encounter confirmed before the loss (ambulance ahead of
+    #    the ego and opening faster than min_opening_mps, continuously for
+    #    passage_confirmation_s): release after passed_release_grace_s;
+    #  - otherwise (behind, beside, approaching, unknown, a single "passed" sample,
+    #    or another encounter's passage): protective hold, WARN every warn_period_s.
+    #    After max_hold_s the hold ESCALATES to the operator (srm_hold.operator_required)
+    #    and the stop is KEPT. It is never released by the timer: communication loss
+    #    is not passage. max_hold_s <= 0 escalates at once.
+    # A release only replaces the clearance evidence: the own stop, route, mode and
+    # trajectory checks of the normal release path still apply. A fresh SRM cancels
+    # the hold. Operator release: ros2 service call /emergency_yield/release_yield
+    # std_srvs/srv/Trigger.
+    srm_hold:
+      passed_release_grace_s: 2.0
+      max_hold_s: 30.0
+      min_opening_mps: 0.5
+      warn_period_s: 1.0
+    # Re-trigger suppression: after a completed yield or ~/release_yield, the
+    # same station_id starts no new yield until it is seen ahead of the ego
+    # beyond yield_release_distance_m, or no SRM arrives from it for this long.
+    retrigger:
+      srm_silence_s: 10.0
     native_pull_over:
       enabled: false
       dry_run: true
       route_actions_enabled: false
+    pullover:
+      enabled: false
+      oncoming_enabled: false
+      scene_clearance_m: 30.0
     pull_over:
       enabled: false
+    # Move Over (Phase 3, EV classifier): DISABLED on the vehicle until tested.
+    move_over:
+      enabled: false
+    # Watchdog (yield_supervisor.py; README "Yield node watchdog"): the supervisor stops the
+    # ego (moderate stop, own source) when the yield node's heartbeat is missing for more than
+    # timeout_s while it was protecting (any mode except idle / monitoring / inhibited), raises
+    # the operator alarm and reports on /diagnostics; the yield node is respawned. With
+    # execute_actions false: alarm and diagnostics only.
+    watchdog:
+      enabled: true
+      timeout_s: 0.5
+      adopt_hold_s: 1.0               # the respawned node holds its own stop this long before the watchdog releases
+      respawn_delay_s: 12.0             # > the DDS participant lease (Cyclone 10 s; Fast DDS 20 s -> use 22): see README "Yield node watchdog"
+      source: cuip_v2x_emergency_yield_watchdog
+      heartbeat_topic: /v2x/emergency_yield/heartbeat

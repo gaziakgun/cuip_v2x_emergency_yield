@@ -3,6 +3,11 @@
 Entry: horizontal distance <= yield_trigger_distance_m, from any direction.
 Release: distance > yield_release_distance_m. The band between the two holds
 whatever state is current, so the boundary cannot oscillate.
+
+A release can also be granted without a fresh distance: by the SRM-timeout hold
+policy (srm_hold.py) or by the operator (~/release_yield). A grant replaces only
+the radius-clearance evidence; the own stop must be accepted and the caller's
+release checks (resume_ready) must hold, as for a distance release.
 """
 from dataclasses import dataclass
 import math
@@ -41,6 +46,18 @@ class Observation:
     released: bool = False
     ego_speed: float = math.inf
     resume_ready: bool = False
+    # Release granted without radius clearance: 'srm_timeout_grace',
+    # 'srm_timeout_max_hold' or 'manual'. Empty: no grant.
+    release_grant: str = ''
+    # Re-trigger suppression (retrigger.py): this station's yield completed or
+    # was released by the operator; do not start a new yield for it.
+    suppressed: bool = False
+    # Emergency-vehicle classifier (response_arbiter.py). None: the distance
+    # radius rule above. trigger: a relevant vehicle asks for a yield now
+    # (class + time trigger); clear: no vehicle asks for one and the focus
+    # vehicle is beyond the release distance.
+    trigger: object = None
+    clear: object = None
 
 
 class YieldDecision:
@@ -70,9 +87,18 @@ class YieldDecision:
                 self.context_changed = True
         self.last_time = now
         position_valid = o.valid and math.isfinite(o.distance) and o.distance >= 0
-        inside = position_valid and o.distance <= self.c.yield_trigger_distance_m
-        outside = position_valid and o.distance > self.c.yield_release_distance_m
+        inside = position_valid and (o.distance <= self.c.yield_trigger_distance_m if o.trigger is None
+                                     else bool(o.trigger))
+        outside = position_valid and (o.distance > self.c.yield_release_distance_m if o.clear is None
+                                      else bool(o.clear))
         if not self.active:
+            if o.suppressed:
+                self.state = 'IDLE'
+                self.trigger_since = None
+                self.reason = (o.reason if 're-trigger suppressed' in o.reason else
+                               're-trigger suppressed for this station until it is seen ahead '
+                               'beyond the release radius or its SRMs stop')
+                return self.action
             ready = position_valid and o.route_ready and o.autonomous
             self.state = 'MONITORING' if ready and inside else 'IDLE'
             if not position_valid:
@@ -82,9 +108,11 @@ class YieldDecision:
             elif not o.autonomous:
                 self.reason = 'autonomous control not active'
             elif not inside:
-                self.reason = 'ambulance outside yield radius'
+                self.reason = ('ambulance outside yield radius' if o.trigger is None else
+                               'no relevant emergency vehicle asks for a yield')
             else:
-                self.reason = 'ambulance inside yield radius; confirming presence'
+                self.reason = ('ambulance inside yield radius; confirming presence' if o.trigger is None else
+                               'emergency vehicle asks for a yield; confirming')
             if not ready or not inside:
                 self.trigger_since = None
                 return self.action
@@ -98,12 +126,13 @@ class YieldDecision:
             self.context_changed = False
             self.state = 'STOPPING'
             self.action = 'request_stop'
-            self.reason = 'ambulance inside yield radius; requesting controlled stop'
+            self.reason = ('ambulance inside yield radius; requesting controlled stop' if o.trigger is None else
+                           'emergency vehicle requires a yield; requesting controlled stop')
             return self.action
 
         self.context_changed |= o.context_changed
         if self.state == 'RESUMING':
-            still_clear = outside
+            still_clear = outside or bool(o.release_grant)
             if o.released and o.resume_ready and still_clear and not self.context_changed:
                 self.active = False
                 self.state = 'IDLE'
@@ -130,6 +159,27 @@ class YieldDecision:
         else:
             self.stopped_since = None
             self.state = 'STOPPING'
+        if o.release_grant:
+            # Clearance granted without a fresh radius measurement (SRM-timeout
+            # policy or operator). Manual release may also end a stop that is
+            # still decelerating; a timeout release waits for the standstill.
+            self.passed = True
+            self.pass_since = None
+            source = dict(srm_timeout_grace='SRM timeout after the ambulance passed',
+                          srm_timeout_max_hold='SRM timeout, maximum hold elapsed',
+                          manual='released by the operator').get(o.release_grant, o.release_grant)
+            stage_ok = self.state == 'WAITING_FOR_AMBULANCE' or o.release_grant == 'manual'
+            if self.context_changed:
+                self.reason = source+'; route/projection/control context changed; automatic release inhibited'
+            elif not o.resume_ready:
+                self.reason = source+'; awaiting valid unchanged route, mode and trajectory'
+            elif not stage_ok or not o.stop_accepted:
+                self.reason = source+'; awaiting standstill under the own accepted stop'
+            else:
+                self.state = 'RESUMING'
+                self.action = 'release_stop'
+                self.reason = source+'; releasing own moderate stop'
+            return self.action
         if not position_valid:
             self.passed = False
             self.pass_since = None
@@ -138,7 +188,8 @@ class YieldDecision:
         if not outside:
             self.passed = False
             self.pass_since = None
-            self.reason = 'ambulance inside yield radius; holding stop'
+            self.reason = ('ambulance inside yield radius; holding stop' if o.clear is None else
+                           'emergency vehicle still requires the yield; holding stop')
             return self.action
         if not math.isfinite(o.sample_time):
             self.passed = False
@@ -155,7 +206,8 @@ class YieldDecision:
         elif self.passed and self.state == 'WAITING_FOR_AMBULANCE' and o.stop_accepted:
             self.state = 'RESUMING'
             self.action = 'release_stop'
-            self.reason = 'ambulance confirmed outside yield radius; releasing own moderate stop'
+            self.reason = ('ambulance confirmed outside yield radius; releasing own moderate stop' if o.clear is None
+                           else 'clearance confirmed (classifier); releasing own moderate stop')
         else:
             self.reason = 'ambulance outside yield radius; confirming clearance'
         return self.action

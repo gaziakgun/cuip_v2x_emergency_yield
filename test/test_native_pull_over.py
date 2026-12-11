@@ -6,7 +6,7 @@ import math
 import pytest
 
 from cuip_v2x_emergency_yield.native_mission import Mission, route_id
-from cuip_v2x_emergency_yield.native_pull_over import NativeInput, NativePullOver, STATES
+from cuip_v2x_emergency_yield.native_pull_over import NativeConfig, NativeInput, NativePullOver, STATES
 from cuip_v2x_emergency_yield.native_safety import (covered, safe_path, target_pose,
                                                  path_from_ego, prearrival_stop_ready)
 
@@ -66,7 +66,7 @@ def waiting():
 
 
 def test_all_requested_states_and_full_observed_sequence():
-    assert set(STATES)==set('NORMAL EVALUATING REQUESTING_PULL_OVER PULLING_OVER WAITING_FOR_AMBULANCE REQUESTING_RETURN AWAITING_RESUME_CONFIRMATION RETURNING COMPLETED FALLBACK_STOP ERROR RESTORING_MISSION ENGAGING RECOVERING'.split())
+    assert set(STATES)==set('NORMAL EVALUATING REQUESTING_PULL_OVER PULLING_OVER WAITING_FOR_AMBULANCE REQUESTING_RETURN AWAITING_RESUME_CONFIRMATION RETURNING COMPLETED FALLBACK_STOP ERROR RESTORING_MISSION ENGAGING RECOVERING IN_LANE_DELEGATED'.split())
     f=waiting()
     stopped=observation(ego_speed=0.,inside_shoulder=True,stop_observed=True,stop_accepted=True,
         distance=220.,passed_evidence=True,route_identity='temporary',route_version=2)
@@ -480,7 +480,7 @@ def test_pulling_over_plan_loss_beyond_the_grace_still_falls_back(lost):
     assert f.state=='PULLING_OVER'
     command=f.step(.7+grace+1e-3,observation(sample_time=.8,route_identity='temporary',**lost))
     assert f.state=='FALLBACK_STOP' and command.kind=='request_stop'
-    assert f.reason=='planner/path/trajectory became unavailable or invalid'
+    assert f.reason.startswith('planner/path/trajectory became unavailable or invalid')
 
 
 def test_plan_loss_grace_never_advances_the_maneuver():
@@ -500,7 +500,7 @@ def test_critical_distance_does_not_abort_an_ongoing_pull_over():
     # Every other PULLING_OVER check still applies.
     f.step(.8,observation(sample_time=.8,route_identity='temporary',distance=40.,path_verified=False))
     f.step(1.4,observation(sample_time=.9,route_identity='temporary',distance=40.,path_verified=False))
-    assert f.state=='FALLBACK_STOP' and f.reason=='planner/path/trajectory became unavailable or invalid'
+    assert f.state=='FALLBACK_STOP' and f.reason.startswith('planner/path/trajectory became unavailable or invalid')
 
 
 def test_critical_distance_still_aborts_the_approach_before_the_refuge_path():
@@ -584,7 +584,7 @@ def test_at_the_goal_before_arrived_the_missing_forward_plan_is_not_a_fallback()
 def test_autonomy_is_still_required_before_arrival():
     f=pulling()
     f.step(.7,observation(sample_time=.7,route_identity='temporary',autonomous=False))
-    assert f.state=='ERROR' and f.reason=='autonomous mode lost; never force reengagement'
+    assert f.state=='ERROR' and f.reason.startswith('autonomous mode lost; never force reengagement')
 
 
 def test_completed_after_arrival_keeps_releasing_until_the_own_hold_is_gone():
@@ -710,52 +710,210 @@ CLEAR = dict(distance=160.,stop_observed=True,stop_accepted=True,ego_speed=0.,re
              route_identity='temporary')
 
 
-def fallen_back(auto=True):
+def fallen_back(auto=True,dwell=.3):
+    """In-lane fallback after a pull-over request. ``dwell`` shortens the
+    standstill dwell before the restoration clear so the timeline below fits
+    (the default 2 s dwell has its own tests)."""
     f=requested();f.auto_resume=auto
+    f.c=replace(f.c,fallback_restore_standstill_s=dwell)
     f.step(.6,observation(sample_time=.6,rpc_key='1:pull_over',rpc_state='pending',distance=40.))
     assert f.state=='FALLBACK_STOP' and f.route_attempted
     return f
 
 
-def test_in_lane_fallback_resumes_the_original_mission_automatically():
-    f=fallen_back()
-    assert f.step(1.,observation(sample_time=1.,**CLEAR)).kind=='request_stop' and f.state=='FALLBACK_STOP'
-    command=f.step(3.1,observation(sample_time=3.1,**CLEAR))
-    assert f.state=='RESTORING_MISSION' and command.kind=='return' and command.key=='1:return'
-    assert f.inlane_resume and f.return_anchor==1
-    command=f.step(3.2,observation(sample_time=3.2,**dict(CLEAR,rpc_key='1:return',rpc_state='accepted',
-                                                       route_identity='restored')))
-    # Still AUTONOMOUS in-lane: the hold stays until the restored plan is verified.
+def dwell(f,**obs):
+    """Standstill under the own accepted stop starts the dwell (t=0.7)."""
+    command=f.step(.7,observation(sample_time=.7,**dict(dict(HELD,distance=40.),**obs)))
+    assert command.kind=='request_stop' and f.fallback_restore is None
+
+
+HELD = dict(stop_observed=True,stop_accepted=True,ego_speed=0.,return_anchor_id=1,route_identity='temporary')
+
+
+def fallback_restored(f, distance=40.):
+    """Fallback after a pull-over request: the original mission is put back at
+    standstill under the own stop (clear, then set_return), with the ambulance
+    still close (2026-12-03: change_route is refused while the Goal Planner of
+    the pull-over route is active)."""
+    dwell(f,distance=distance)
+    command=f.step(1.,observation(sample_time=1.,**dict(HELD,distance=distance)))
+    assert f.state=='FALLBACK_STOP' and command.kind=='clear' and command.key=='1:clear'
+    assert f.fallback_restore=='clear' and f.inlane_resume and f.return_anchor==1
+    command=f.step(1.1,observation(sample_time=1.1,**dict(HELD,distance=distance,rpc_key='1:clear',
+                                                          rpc_state='accepted',route_state='UNSET')))
+    assert command.kind=='set_return' and command.key=='1:set_return' and f.fallback_restore=='set'
+    command=f.step(1.2,observation(sample_time=1.2,**dict(HELD,distance=distance,rpc_key='1:set_return',
+                                                          rpc_state='accepted',route_identity='restored')))
+    assert command.kind=='request_stop' and f.fallback_restore=='done' and f.owned_route_id=='restored'
+    assert f.state=='FALLBACK_STOP' and 'holding as an in-lane stop' in f.reason
+    return f
+
+
+RESTORED = dict(CLEAR,route_identity='restored',rpc_key='1:set_return',rpc_state='accepted')
+
+
+def test_in_lane_fallback_restores_the_mission_then_resumes_automatically():
+    f=fallback_restored(fallen_back())
+    # Ambulance outside the radius: confirmed for passed_confirmation_s first.
+    assert f.step(2.,observation(sample_time=2.,**RESTORED)).kind=='request_stop' and f.state=='FALLBACK_STOP'
+    command=f.step(4.1,observation(sample_time=4.1,**RESTORED))
+    # No reroute: the restored route is released in place. Still AUTONOMOUS:
+    # the hold stays until the plan on the restored route is verified.
     assert f.state=='ENGAGING' and command.kind=='request_stop'
-    resumed=dict(CLEAR,rpc_key='1:return',rpc_state='accepted',route_identity='restored')
-    assert f.step(3.3,observation(sample_time=3.3,**dict(resumed,path_verified=False))).kind=='request_stop'
-    assert f.step(3.4,observation(sample_time=3.4,**resumed)).kind=='release_stop'
-    assert f.step(3.5,observation(sample_time=3.5,**dict(resumed,stop_observed=False))).kind=='none'
-    f.step(6.,observation(sample_time=6.,**dict(resumed,stop_observed=False,ego_speed=3.,
+    assert f.step(4.2,observation(sample_time=4.2,**dict(RESTORED,path_verified=False))).kind=='request_stop'
+    assert f.step(4.3,observation(sample_time=4.3,**RESTORED)).kind=='release_stop'
+    assert f.step(4.4,observation(sample_time=4.4,**dict(RESTORED,stop_observed=False))).kind=='none'
+    f.step(7.,observation(sample_time=7.,**dict(RESTORED,stop_observed=False,ego_speed=3.,
                                                movement_confirmed=True,inside_return_road=True)))
     assert f.state=='COMPLETED' and 'in-lane stop' in f.reason
 
 
-@pytest.mark.parametrize('change', [dict(distance=140.), dict(return_anchor_id=None), dict(stop_observed=False),
-                                    dict(ego_speed=1.), dict(route_state='ARRIVED'), dict(fresh=False)])
-def test_in_lane_fallback_holds_until_every_resume_condition_holds(change):
+@pytest.mark.parametrize('change', [dict(ego_speed=1.), dict(stop_observed=False), dict(stop_accepted=False),
+                                    dict(return_anchor_id=None), dict(stop_pending=True), dict(routing_pending=True),
+                                    dict(other_stop=True), dict(context_valid=False), dict(route_state='ARRIVED')])
+def test_fallback_restoration_starts_only_at_standstill_under_the_own_hold(change):
     f=fallen_back()
-    f.step(1.,observation(sample_time=1.,**dict(CLEAR,**change)))
-    f.step(3.1,observation(sample_time=3.1,**dict(CLEAR,**change)))
+    f.step(.7,observation(sample_time=.7,**dict(HELD,distance=40.,**change)))
+    command=f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.,**change)))
+    assert command.kind=='request_stop' and f.fallback_restore is None and f.state=='FALLBACK_STOP'
+
+
+@pytest.mark.parametrize('step,obs,why', [
+    # Refused with the route no longer SET: not a no-op refusal, no retry.
+    ('clear', dict(rpc_key='1:clear',rpc_state='rejected'), 'clear rejected'),
+    ('clear', dict(rpc_key='1:clear',rpc_state='unknown'), 'clear unknown'),
+    ('set', dict(rpc_key='1:set_return',rpc_state='rejected'), 'set_return rejected'),
+    ('clear', dict(ego_speed=1.), 'standstill/hold lost'),
+    ('set', dict(stop_observed=False), 'standstill/hold lost'),
+    ('set', dict(routing_unknown=True), 'outcome unknown'),
+])
+def test_fallback_restoration_failures_are_errors(step,obs,why):
+    f=fallen_back()
+    dwell(f)
+    f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.)))
+    if step=='set':
+        f.step(1.1,observation(sample_time=1.1,**dict(HELD,distance=40.,rpc_key='1:clear',
+                                                      rpc_state='accepted',route_state='UNSET')))
+        assert f.fallback_restore=='set'
+    f.step(1.2,observation(sample_time=1.2,**dict(HELD,distance=40.,route_state='UNSET',**obs)))
+    assert f.state=='ERROR' and why in f.reason
+
+
+def test_fallback_restoration_times_out_into_error():
+    f=fallen_back()
+    dwell(f)
+    f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.)))
+    f.step(1.+f.c.planning_timeout_s+.1,observation(sample_time=7.,**dict(HELD,distance=40.)))
+    assert f.state=='ERROR' and 'not observed in time' in f.reason
+
+
+def test_fallback_restoration_rejects_an_unverified_route():
+    f=fallen_back()
+    dwell(f)
+    f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.)))
+    f.step(1.1,observation(sample_time=1.1,**dict(HELD,distance=40.,rpc_key='1:clear',rpc_state='accepted',
+                                                  route_state='UNSET')))
+    command=f.step(1.2,observation(sample_time=1.2,**dict(HELD,distance=40.,rpc_key='1:set_return',
+                                   rpc_state='accepted',route_identity='other',route_verified=False)))
+    assert command.kind=='request_stop' and f.fallback_restore=='set'      # never adopted
+
+
+@pytest.mark.parametrize('change', [dict(distance=140.), dict(stop_observed=False), dict(ego_speed=1.),
+                                    dict(route_state='ARRIVED'), dict(fresh=False)])
+def test_restored_fallback_holds_until_every_resume_condition_holds(change):
+    f=fallback_restored(fallen_back())
+    f.step(2.,observation(sample_time=2.,**dict(RESTORED,**change)))
+    f.step(4.1,observation(sample_time=4.1,**dict(RESTORED,**change)))
     assert f.state=='FALLBACK_STOP'
 
 
-def test_in_lane_fallback_without_auto_resume_keeps_the_hold():
-    f=fallen_back(auto=False)
-    f.step(1.,observation(sample_time=1.,**CLEAR))
-    assert f.step(3.1,observation(sample_time=3.1,**CLEAR)).kind=='request_stop' and f.state=='FALLBACK_STOP'
+def test_restored_fallback_release_needs_the_restored_route():
+    f=fallback_restored(fallen_back())
+    f.step(2.,observation(sample_time=2.,**RESTORED))
+    f.step(4.1,observation(sample_time=4.1,**dict(RESTORED,route_identity='someone_else')))
+    assert f.state=='ERROR' and 'restored original mission lost' in f.reason
+
+
+def test_in_lane_fallback_without_auto_resume_restores_and_keeps_the_hold():
+    f=fallback_restored(fallen_back(auto=False))
+    f.step(2.,observation(sample_time=2.,**RESTORED))
+    assert f.step(4.1,observation(sample_time=4.1,**RESTORED)).kind=='request_stop' and f.state=='FALLBACK_STOP'
 
 
 def test_in_lane_resume_fails_closed_when_the_ambulance_returns():
-    f=fallen_back()
-    f.step(1.,observation(sample_time=1.,**CLEAR));f.step(3.1,observation(sample_time=3.1,**CLEAR))
-    f.step(3.2,observation(sample_time=3.2,**dict(CLEAR,distance=120.)))
+    f=fallback_restored(fallen_back())
+    f.step(2.,observation(sample_time=2.,**RESTORED));f.step(4.1,observation(sample_time=4.1,**RESTORED))
+    assert f.state=='ENGAGING'
+    f.step(4.2,observation(sample_time=4.2,**dict(RESTORED,distance=120.)))
     assert f.state=='ERROR' and 'back inside the yield radius' in f.reason
+
+
+def test_fallback_restoration_waits_for_the_adapi_stop_check():
+    """2026-12-03 sim: a clear sent on the first standstill sample was refused
+    ("The route cannot be cleared while it is in use"; ADAPI needs 1 s stopped)."""
+    f=fallen_back(dwell=2.)
+    assert f.c.fallback_restore_standstill_s==NativeConfig().fallback_restore_standstill_s==2.
+    for t in (1.,2.,2.9):
+        assert f.step(t,observation(sample_time=t,**dict(HELD,distance=40.))).kind=='request_stop'
+        assert f.fallback_restore is None
+    assert 'confirming standstill' in f.reason
+    command=f.step(3.,observation(sample_time=3.,**dict(HELD,distance=40.)))
+    assert command.kind=='clear' and command.key=='1:clear'
+
+
+def test_motion_restarts_the_standstill_dwell():
+    f=fallen_back(dwell=2.)
+    f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.)))
+    f.step(2.5,observation(sample_time=2.5,**dict(HELD,distance=40.,ego_speed=.5)))
+    assert f.step(3.,observation(sample_time=3.,**dict(HELD,distance=40.))).kind=='request_stop'
+    assert f.step(4.9,observation(sample_time=4.9,**dict(HELD,distance=40.))).kind=='request_stop'
+    assert f.step(5.,observation(sample_time=5.,**dict(HELD,distance=40.))).kind=='clear'
+
+
+def test_refused_clear_is_retried_after_a_fresh_dwell_then_restores():
+    f=fallen_back()
+    dwell(f)
+    assert f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.))).key=='1:clear'
+    # Refused, route unchanged (still SET): no ERROR, wait for a new dwell.
+    command=f.step(1.1,observation(sample_time=1.1,**dict(HELD,distance=40.,rpc_key='1:clear',rpc_state='rejected')))
+    assert command.kind=='request_stop' and f.state=='FALLBACK_STOP' and f.fallback_restore is None
+    assert 'attempt 1 of 3' in f.reason
+    f.step(1.2,observation(sample_time=1.2,**dict(HELD,distance=40.,rpc_key='1:clear',rpc_state='rejected')))
+    command=f.step(1.5,observation(sample_time=1.5,**dict(HELD,distance=40.,rpc_key='1:clear',rpc_state='rejected')))
+    assert command.kind=='clear' and command.key=='1:clear#2'      # new ledger key
+    command=f.step(1.6,observation(sample_time=1.6,**dict(HELD,distance=40.,rpc_key='1:clear#2',
+                                                          rpc_state='accepted',route_state='UNSET')))
+    assert command.kind=='set_return' and f.fallback_restore=='set'
+    command=f.step(1.7,observation(sample_time=1.7,**dict(HELD,distance=40.,rpc_key='1:set_return',
+                                                          rpc_state='accepted',route_identity='restored')))
+    assert f.fallback_restore=='done' and f.state=='FALLBACK_STOP'
+
+
+def test_clear_refused_on_every_attempt_ends_in_error():
+    f=fallen_back()
+    dwell(f)
+    t=1.
+    for attempt in range(1,f.c.fallback_restore_clear_attempts+1):
+        command=f.step(t,observation(sample_time=t,**dict(HELD,distance=40.)))
+        if command.kind!='clear':
+            t+=.3;command=f.step(t,observation(sample_time=t,**dict(HELD,distance=40.)))
+        assert command.kind=='clear'
+        t+=.1;f.step(t,observation(sample_time=t,**dict(HELD,distance=40.,rpc_key=command.key,rpc_state='rejected')))
+        t+=.1
+    assert f.state=='ERROR' and 'clear rejected' in f.reason and f.fallback_clear_attempts==3
+
+
+def test_unknown_clear_outcome_is_not_retried():
+    f=fallen_back()
+    dwell(f)
+    f.step(1.,observation(sample_time=1.,**dict(HELD,distance=40.)))
+    f.step(1.1,observation(sample_time=1.1,**dict(HELD,distance=40.,rpc_key='1:clear',rpc_state='unknown')))
+    assert f.state=='ERROR' and 'clear unknown' in f.reason
+
+
+def test_clear_attempts_must_be_whole():
+    with pytest.raises(ValueError):
+        NativeConfig(fallback_restore_clear_attempts=2.5)
 
 
 def failed_in_refuge():
@@ -836,3 +994,18 @@ def test_operator_recovery_aborts_to_error_when_the_ambulance_returns():
     assert f.begin_recovery(held(),3.)[0]
     f.step(3.1,held(sample_time=3.1,fresh=True,distance=90.))
     assert f.state=='ERROR' and 'ambulance inside the yield radius' in f.reason
+
+
+def test_original_goal_orientation_survives_autoware_float32_round_trip():
+    from cuip_v2x_emergency_yield.native_mission import same_goal
+    original=pose(400.)
+    original['orientation'].update(z=.9777230185469196, w=.20989899601832035)
+    returned=copy.deepcopy(original)
+    returned['orientation'].update(z=.9777230326708072, w=.2098989929861837)
+    assert same_goal(returned, original)
+    # A coordinate change is still a changed destination, at any precision.
+    returned['position']['z'] += 1e-8
+    assert not same_goal(returned, original)
+    returned=copy.deepcopy(original)
+    returned['orientation'].update(z=math.sin(1.35),w=math.cos(1.35))
+    assert not same_goal(returned, original)

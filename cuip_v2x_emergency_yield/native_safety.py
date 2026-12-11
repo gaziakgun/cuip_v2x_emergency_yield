@@ -40,6 +40,9 @@ def covered(pose, polygon, limits, margin, road_side_margin=None):
     return region.is_valid and region.covers(footprint(pose,limits,margin,road_side_margin))
 
 
+COINCIDENT_SAMPLE_M = .01
+
+
 def path_from_ego(points, ego_pose, maximum_distance=.75, heading_tolerance=.3):
     """Validation-only forward suffix of a native path containing a history prefix.
 
@@ -75,10 +78,18 @@ def path_from_ego(points, ego_pose, maximum_distance=.75, heading_tolerance=.3):
         _,index,t,_=best
         # The next original sample is forward of the nearest projection.
         tail=points[index+1:]
+        def behind(value):
+            end=pose_tuple(value['pose'])
+            return (end[0]-ex)*math.cos(ea)+(end[1]-ey)*math.sin(ea)
+        # A sample within 1 cm behind the ego coincides with the ego pose that
+        # replaces it (Goal Planner: ego on a 0.03 m segment's vertex, offset
+        # 0.06 m, heading 0.01 rad off => the next sample reads 0.5 mm behind,
+        # 2026-12-03). Start from the following sample; never further back.
+        if tail and -COINCIDENT_SAMPLE_M <= behind(tail[0]) < -1e-6:
+            tail=tail[1:]
         if not tail:
             return []
-        end=pose_tuple(tail[0]['pose'])
-        if (end[0]-ex)*math.cos(ea)+(end[1]-ey)*math.sin(ea) < -1e-6:
+        if behind(tail[0]) < -1e-6:
             return []
         first=copy.deepcopy(points[index]);first['pose']=copy.deepcopy(ego_pose)
         return [first]+tail
@@ -138,18 +149,24 @@ def prearrival_stop_ready(points, ego_pose, goal_pose, shoulder, limits, margin,
         return finish(False, 'Native pre-arrival stopping validator rejected invalid geometry/data')
 
 
-def target_pose(candidate, shoulder):
-    target = candidate['target']
-    center = shoulder.get('center3d', [])
+def elevation_at(lane, x, y, what='native shoulder'):
+    """Native centerline elevation of a lanelet at the projection of (x, y)."""
+    center = lane.get('center3d', [])
     if len(center) < 2 or any(len(p)!=3 or not all(math.isfinite(v) for v in p) for p in center):
-        raise ValueError('native shoulder elevation unavailable')
-    station = project(shoulder['center'],target['x'],target['y'])['station']
+        raise ValueError(what+' elevation unavailable')
+    station = project(lane['center'],x,y)['station']
     z = center[-1][2]
     for a,b in zip(center,center[1:]):
         length = math.dist(a[:2],b[:2])
         if length > 0 and station <= length:
             z=a[2]+(b[2]-a[2])*station/length;break
         station-=length
+    return z
+
+
+def target_pose(candidate, shoulder):
+    target = candidate['target']
+    z = elevation_at(shoulder, target['x'], target['y'])
     yaw=target['yaw']
     return dict(position=dict(x=target['x'],y=target['y'],z=z),
                 orientation=dict(x=0.,y=0.,z=math.sin(yaw/2),w=math.cos(yaw/2)))
@@ -256,6 +273,72 @@ def truncate_by_arc(points, max_arc):
         if arc > max_arc:
             break
     return kept
+
+
+def trim_goal_connection_tail(points, goal_pose, reach, abort_goal_arc=None):
+    """Approach-phase lane path: drop a reversed goal-connection tail at the end.
+
+    Behavior Path Planner's lane-following path to a refuge goal off the lane
+    can overshoot the goal's projection and double back (edney_fhwa 2026-12-03:
+    +2.3 m, heading flipped 179 deg). Returns (prefix, trimmed_count): the path
+    before the first reversed point (heading flipped by more than 90 deg from the
+    previous point, or reached by a step against the previous heading) when it
+    and every later point lie within ``reach`` of the goal; otherwise unchanged
+    (a reversal anywhere else is still rejected by safe_path). The approach
+    ends before approach_minimum_goal_arc_m, so the tail is never driven
+    under the approach; the Goal Planner refuge path is validated in full.
+
+    ``abort_goal_arc`` (safety review 2026-12-03): the approach aborts once the ego
+    is closer than this to the goal along the path (approach_minimum_goal_arc_m).
+    The tail is trimmed only if it starts beyond that abort point, i.e. at least
+    (goal arc - abort_goal_arc) along the path; otherwise the path is validated in
+    full (a reversal the ego could still reach under the approach is never hidden)."""
+    try:
+        gx, gy, _, _ = pose_tuple(goal_pose)
+        poses = [pose_tuple(p['pose']) for p in points]
+    except (ValueError, KeyError, TypeError):
+        return list(points), 0
+    for i, (a, b) in enumerate(zip(poses, poses[1:]), 1):
+        dx, dy = b[0]-a[0], b[1]-a[1]
+        backward = math.hypot(dx, dy) > 1e-6 and dx*math.cos(a[3])+dy*math.sin(a[3]) < 0
+        if not backward and abs(math.remainder(b[3]-a[3], 2*math.pi)) <= math.pi/2:
+            continue
+        if all(math.hypot(x-gx, y-gy) <= reach for x, y, _, _ in poses[i:]):
+            if abort_goal_arc is not None:
+                start = sum(math.hypot(q[0]-p[0], q[1]-p[1]) for p, q in zip(poses[:i], poses[1:i]))
+                goal_arc = arc_to_goal(points, goal_pose, reach)
+                if not (math.isfinite(goal_arc) and start >= goal_arc-abort_goal_arc):
+                    break
+            return list(points[:i]), len(points)-i
+        break
+    return list(points), 0
+
+
+def truncate_at_stop(points, stopped_speed, min_stop_arc=0.):
+    """Approach-phase trajectory: the prefix up to and including the first stopped
+    point after the start (the ego stops there; later points are not driven by
+    this trajectory). Returns (prefix, trimmed_count); unchanged if no point
+    after the first is stopped. Goal Planner inserts such a stop while it
+    decides the refuge path (DECIDING, 1 s on edney_fhwa 2026-12-03).
+
+    ``min_stop_arc`` (safety review 2026-12-03): the cut applies only if that stop is
+    at least this far ahead along the trajectory (the ego's travel in one control
+    cycle plus the planning/communication latency). A nearer stop could be lifted
+    by Autoware before the next check while the ego is already past it, so the
+    trajectory is then validated in full."""
+    arc = 0.
+    for i in range(1, len(points)):
+        try:
+            a, b = pose_tuple(points[i-1]['pose']), pose_tuple(points[i]['pose'])
+            arc += math.hypot(b[0]-a[0], b[1]-a[1])
+        except (ValueError, KeyError, TypeError):
+            return list(points), 0
+        velocity = points[i].get('longitudinal_velocity_mps')
+        if isinstance(velocity, (int, float)) and math.isfinite(velocity) and abs(velocity) < stopped_speed:
+            if arc < min_stop_arc:
+                return list(points), 0
+            return list(points[:i+1]), len(points)-i-1
+    return list(points), 0
 
 
 def arc_to_goal(points, goal_pose, reach):
