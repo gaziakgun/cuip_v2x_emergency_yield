@@ -16,9 +16,11 @@ Branch `feature/hil-stop-acknowledgment`, 2026-12-11. It answers the readiness r
 - The coordinator's **stop client** (`AutowareAdapter`, the class the coordinator uses for every
   `set_stop` call) and the real **supervisor process** were integrated with the installed
   `vehicle_cmd_gate_exe`.
-- The **complete coordinator** (`emergency_yield_node`, with classification, policy, release checks
-  and status) has **not** been run against a real gate. It is tested with mocked ROS boundaries
-  only. Complete coordinator integration with the gate is a test item of H1b (section 10).
+- H1b (section 11.2) then ran the **complete coordinator** (`emergency_yield_node`, with
+  classification, policy, release checks and status) and the supervisor, started by
+  `hil_stop_only.launch.py`, against the installed gate. This is the opt-in integration test
+  `test/test_h1b_complete_coordinator.py`, on the development bench only. There was no DBW, no
+  trajectory follower and no vehicle dynamics: the plant is a pure integrator.
 
 Contents:
 0. Production-profile runtime differences
@@ -270,6 +272,52 @@ On takeover (DBW override, disengage, or a mode change away from AUTONOMOUS), th
 | R2 | Acknowledgment fault (`stop_*` / `release_*`) | See below |
 | R3 | `supervisor_lost` / `supervisor_not_seen` | No release is possible in HIL. Abort; restart the launch; confirm `supervisor/status` before continuing |
 | R4 | `own_stop_held_without_autonomy` | Do **not** re-engage. R1 first, then re-engage with explicit resume confirmation |
+| R5 | F2: `confirm_resume` refused after a restart or a context change (no acknowledgment fault) | See below. Expected and fail-safe; never work around it |
+| R6 | F3: a second `is_stopped` publisher (duplicate gate) | See below. Escalates to R2; never treat it as a release problem |
+
+**R5 (F2): release after a restart or a context change.** H1b showed that `confirm_resume` is
+refused after each of these events, even when the ambulance has passed and every release check is
+otherwise green:
+- a coordinator respawn that adopted its own leftover source (S5);
+- a respawn of both processes (S9);
+- a gate restart, that is a new `is_stopped` publisher GID (S10);
+- an excursion out of AUTONOMOUS and back (S11).
+
+The coordinator reports `context_changed: true` and stays inhibited for automatic release; this is
+intended (`emergency_yield_node.on_stop`, sections 6.4 and 6.5). Procedure:
+1. Do not call `confirm_resume` again. Repeated calls cannot succeed and only fill the log.
+2. Keep standstill by the independent means (motion inhibition in HIL, the safety driver on a vehicle).
+3. Record `/v2x/emergency_yield/status` (`context_changed`, `reason`, `stop_acknowledgment`),
+   `/v2x/emergency_yield/faults`, `supervisor/status` and `is_stopped`.
+4. If `/v2x/emergency_yield/faults` or `supervisor/status` shows any acknowledgment fault, go to R2.
+   If it shows `own_stop_held_without_autonomy`, go to R4. If it shows `supervisor_lost` or
+   `supervisor_not_seen`, go to R3.
+5. Otherwise, wait until `is_stopped` is unchanged for 2 s and lists only
+   `cuip_v2x_emergency_yield` and/or `cuip_v2x_emergency_yield_watchdog`. An unknown source belongs
+   to someone else: leave it, abort, and report it.
+6. Scene clear (the ambulance has passed, the safety driver agrees) → R1:
+   `ros2 run cuip_v2x_emergency_yield reset_stop --confirm-scene-clear`.
+7. Watch `is_stopped` for 5 s: it must stay empty (H1b measured an empty gate 5 s after each R1).
+   The coordinator stays inhibited (`actions_inhibited: true`) until it is restarted deliberately
+   before the next encounter.
+
+**R6 (F3): duplicate `is_stopped` publisher.** A second publisher on
+`/control/vehicle_cmd_gate/is_stopped` (a second gate, a replayed bag, a test tool) makes the gate
+state unobservable. H1b S3 showed the escalation:
+session invalid → `context_changed` (0.06 s) → the stop is re-requested → ownership cannot be
+observed → `stop_ownership_timeout` (latched) → heartbeat `stop_fault` → the supervisor adds its
+watchdog stop. The direction is always more stop, never a release. Procedure:
+1. Abort the run. Keep standstill by the independent means.
+2. Identify every publisher: `ros2 topic info -v --no-daemon /control/vehicle_cmd_gate/is_stopped`
+   (node name, GID). Exactly one, `/control/vehicle_cmd_gate`, is expected (H0-10).
+3. Find and stop the **extra** publisher only. Never stop the real gate: a gate restart clears every
+   stop source (section 5). If the two cannot be told apart, escalate to the vehicle team and keep
+   motion inhibited.
+4. Check `is_stopped` again: one publisher.
+5. Continue with R2 from step 2. `stop_ownership_timeout` is process-latched, so the coordinator must
+   be restarted (R2 step 4) before R1. Removing the duplicate does not clear the fault: H1b checks
+   that `confirm_resume` is still refused afterwards.
+6. Hold an incident review: two `is_stopped` publishers is an abort condition (section 10.3).
 
 **R2 in detail.** This is the delayed-outstanding-request case: a request without a reply may still
 be applied by the gate later. The real-gate test showed exactly that. Steps:
@@ -320,7 +368,7 @@ operator calls them from the test console, and every call is logged with the ses
 | Stage | Gate | Domain | Actuator | Input | Status |
 |---|---|---|---|---|---|
 | **H1a** (development) | Installed `vehicle_cmd_gate_exe`, dev universe 95a63318c | Isolated 128–232, localhost | None (fixture plant) | Fixture / adapter calls | **Done on the development machine** (section 11) |
-| **H1b** (bench) | The `vehicle_cmd_gate` binary built from the **XM1 universe revision** (from H0) | Isolated, localhost, bench computer | None | Synthetic `/v2x_hil/observations/{srm,bsm}`, reserved station 0xF0000001, from a generator in the same isolated domain | Planned; needs H0 and approval A2 |
+| **H1b** (bench) | The `vehicle_cmd_gate` binary built from the **XM1 universe revision** (from H0) | Isolated, localhost, bench computer | None | Synthetic `/v2x_hil/observations/{srm,bsm}`, reserved station 0xF0000001, from a generator in the same isolated domain | Executed on the development bench with the dev gate build (source-identical to XM1); A2 not formally completed; finding F5 open (section 11.2) |
 | **H2** (vehicle, motion-inhibited) | XM1's **running** gate | Domain 5 for the gate; coordinator in an isolated domain | Inhibited (7.3) | Same synthetic topics, isolated domain only | **Not designed in code; not implemented.** It needs a narrowly scoped cross-domain bridge carrying only `set_stop` (our two sources) and `is_stopped`, plus approval A3 |
 
 H2 is the first stage that touches the vehicle's command path. Its bridge would be a new
@@ -435,6 +483,169 @@ Development reference for comparison (dev machine, `cuip_aai_ws`):
    and who verifies it.
 8. The e-stop chain: what it cuts, and whether it is independent of both computers.
 9. The logs available on the DBW computer, with time synchronization to XM1 (chrony status).
+10. The DBW speed controller's deceleration when `AKit_SpeedModeDecelLim` is 0 ("no limit") and the
+    speed request falls at 5 m/s² (section 9.4, D1). Also its behaviour at speed request 0:
+    brake pressure applied and held, or coasting.
+11. Whether a stale or frozen Autoware command can be detected anywhere between the gate and the
+    actuators (section 9.4, D3).
+
+### 9.4 Raptor DBW: review of the development copy (read-only)
+
+Reviewed (dev machine, `cuip_aai_ws`, nothing changed):
+- `raptor_dbw_interface` 3b62666, clean. That is XM1's commit, but XM1 has **1 locally modified
+  file** there (N4). Everything below holds for XM1 only if that diff does not touch it.
+- `raptor-dbw-ros2` e741866 (`raptor_dbw_can`, New_Eagle_DBW_3.4.dbc). XM1 has 8ba6a2c, with 2
+  modified files.
+
+XM1 runtime evidence (H0 `08_stop_interfaces.txt`): `raptor_dbw_interface` subscribes to
+`/control/command/control_cmd` (RELIABLE, VOLATILE, depth 10). In this code that subscription
+exists only in **velocity mode** (`use_pedal_control: false`, the default).
+
+**Which command fields are consumed (velocity mode)** (`raptor_dbw_interface.cpp:188-227`):
+
+| `control_cmd` field | Used | Translation |
+|---|---|---|
+| `longitudinal.velocity` | **Yes** | `AcceleratorPedalCmd.speed_cmd = abs(velocity)`, `control_type` CLOSED_LOOP_VEHICLE (CAN `AKit_AccelReqType` 2: DBW speed control) |
+| `longitudinal.acceleration` | **No** | Ignored |
+| `longitudinal.jerk` | No | Ignored |
+| `lateral.steering_tire_angle` | Yes | Polynomial → steering wheel angle, clamped to ±0.58 rad × `steering_ratio` |
+| `lateral.steering_tire_rotation_rate` | No | Ignored (commented out) |
+
+Limits sent with it:
+- accelerator: `accel_limit = max_accel` 2.0 m/s², `accel_positive_jerk_limit = max_jerk` 1.0 m/s³;
+- brake: CLOSED_LOOP_VEHICLE, enabled, `pedal_cmd` 0.0 in **both** branches of the
+  velocity/standstill `if`. `decel_limit` and `decel_negative_jerk_limit` are **never set**, so
+  they stay 0. The DBC says `AKit_SpeedModeDecelLim` "0 = infinite (no limit)", and the same for
+  the negative jerk. The `max_decel` parameter (5.0) is declared but not used anywhere.
+
+**Findings:**
+
+| Id | Finding | Consequence for the stop |
+|---|---|---|
+| D1 | Only the velocity field reaches the DBW; the deceleration limit is "none" | The gate's -1.5 m/s² (and the MRM -2.4 m/s²) are **not** delivered as acceleration. The vehicle follows a speed request that falls at the gate's 5 m/s² ramp (section 10.4). The DBW speed controller tracks it with no deceleration or jerk limit. The real deceleration is unknown: it may be well above 1.5 m/s². Standstill is a DBW speed-0 behaviour, not a commanded brake pressure |
+| D2 | Acceleration after the release is limited to 2.0 m/s² and 1.0 m/s³ by the interface | Bounds the surge at release, whatever the PID's acceleration field says (the PID's output acceleration is ignored too). The speed request still steps up at the gate's 5 m/s² ramp |
+| D3 | **No command timeout in ROS.** The interface caches the last command. A 20 ms wall timer republishes it, with a fresh rolling counter, whether or not `control_cmd` still arrives. No stamp or age check. `raptor_dbw_can` forwards every message as a CAN frame; its 200 ms timer acts only on overrides | The DBW's rolling-counter watchdog detects loss of the interface node or the CAN path. It cannot detect a stale or frozen Autoware command. A frozen gate (F4) leaves the last speed request in force: during a stop hold that is 0, but while cruising it is cruise speed. Autoware's `topic_state_monitor_control_command_control_cmd` exists on XM1, but its MRM goes through the gate, which is the frozen element |
+| D4 | Override: accelerator, brake or steering `driver_activity` → `ControlModeReport` MANUAL (published on each `misc_report`). `raptor_dbw_can` disables itself on an override (`setOverride`), and then sends requests with the enable bits off. Steering-wheel buttons E/B send `/raptor_dbw_interface/enable` / `disable`. `GlobalEnableCmd.global_enable` follows `/vehicle/engage` only | Override always wins over the stop and over the release (consistent with R4 and T13). The reported mode does **not** use `dbw_enabled`: `global_enable_active_` starts true, so `/vehicle/status/control_mode` AUTONOMOUS does not prove that the DBW is enabled |
+| D5 | Pedal mode (`use_pedal_control: true`, `/vehicle/command/actuation_cmd`) sets `pedal_cmd` but keeps `control_type` CLOSED_LOOP_VEHICLE, so `raptor_dbw_can` sends the speed request (never set: 0) and ignores the pedal values | Pedal mode is **not usable as written**. Do not switch modes to obtain acceleration tracking without a vehicle-team review |
+| D6 | `speed_cmd = abs(velocity)` | A negative velocity (reverse) becomes a forward-magnitude request; the direction comes from the gear command. Not relevant to the in-lane stop |
+
+None of this is in the coordinator's authority, and nothing was changed. The vehicle team owns
+D1–D6. Before H2:
+1. Confirm D1–D5 on XM1 (section 9.5, which reads the XM1 diff).
+2. Measure the deceleration at low speed with the 5 m/s² request ramp.
+3. Decide the longitudinal contract (for example, a `decel_limit` that is actually applied).
+4. Set a vehicle-level stop criterion that replaces the bench T2 reach time.
+
+### 9.5 XM1 follow-up: read-only commands for N1–N4 and N3 (operator runs; not run here)
+
+Run on XM1 as the Autoware user, in the H0 style.
+- F0–F4 read only files, git metadata and `/proc`. They take no git lock and refresh no index
+  (`--no-optional-locks`; `git diff HEAD`, so staged changes are included). No DDS participant.
+- F5 joins the vehicle domain as a short-lived **passive** CLI observer (graph, QoS, one latched
+  sample), exactly like H0 steps 7–10. It needs the H0 step 6b environment.
+- F6 is optional: read-only parameter dumps (service calls), like H0 step 11. Run it only if it is
+  approved separately (A1).
+
+Nothing is published, set, started, stopped or built.
+
+```bash
+# F0: output directory and a read-only repository snapshot helper
+AW=/home/cav/autoware
+F=~/h0_followup_$(date +%Y%m%d_%H%M%S); mkdir -p "$F"; cd "$F"; echo "$F"
+snap() {  # $1 repository path below $AW, $2 output prefix
+  local r="$AW/$1"
+  { echo "repo: $1"; git -C "$r" rev-parse HEAD; git -C "$r" log -1 --format='%cI %s'
+    echo "--- status (tracked and untracked):"
+    git --no-optional-locks -C "$r" status --porcelain=v1 --untracked-files=all
+    echo "--- diff --stat HEAD (staged and unstaged):"
+    git --no-optional-locks -C "$r" diff --no-ext-diff --stat HEAD
+  } > "$2_status.txt" 2>&1
+  git --no-optional-locks -C "$r" diff --no-ext-diff --no-textconv HEAD > "$2_diff.patch" 2>&1
+  mkdir -p "$2_untracked"
+  git --no-optional-locks -C "$r" ls-files -z --others --exclude-standard |
+  while IFS= read -r -d '' f; do
+    s=$(stat -c %s "$r/$f"); echo "$s $f" >> "$2_untracked.txt"
+    [ "$s" -le 1048576 ] && (cd "$r" && cp --parents -- "$f" "$F/$2_untracked/")
+  done
+}
+
+# F1 (N1): local longitudinal PID modifications (universe has 1 modified file; the PID
+# parameter file is in autoware_launch)
+snap src/universe/autoware_universe universe
+U="$AW/src/universe/autoware_universe"
+{ echo "--- changes under the longitudinal controller and the trajectory follower:"
+  git --no-optional-locks -C "$U" status --porcelain=v1 --untracked-files=all -- \
+    control/autoware_pid_longitudinal_controller control/autoware_trajectory_follower_node control/autoware_trajectory_follower_base
+  git --no-optional-locks -C "$U" diff --no-ext-diff HEAD -- \
+    control/autoware_pid_longitudinal_controller control/autoware_trajectory_follower_node control/autoware_trajectory_follower_base
+  echo "--- pid.param.yaml: every copy in src and install (dev source: c62c485f7f8dc716535ff4a56c4d58f45148bc9b3eb353026b43d31b6890525b)"
+  find "$AW/src" "$AW/install" -path '*trajectory_follower/longitudinal/pid.param.yaml' -exec sha256sum {} + 2>/dev/null
+  P=$(find "$AW/src" -path '*autoware_launch/config/control/trajectory_follower/longitudinal/pid.param.yaml' | head -1)
+  echo "--- $P"; cat "$P"
+} > F1_pid.txt 2>&1
+
+# F2 (N2): all local autoware_launch modifications (3 expected: H0 01_repos.txt)
+snap src/launcher/autoware_launch autoware_launch
+echo "entries: $(grep -c '^.. ' autoware_launch_status.txt)" >> autoware_launch_status.txt
+
+# F3 (N4): local Raptor DBW modifications, interface and CAN driver
+snap src/vehicle/external/raptor_dbw_interface raptor_dbw_interface
+snap src/external/drivers drivers
+
+# F4 (N4): Raptor velocity/acceleration processing, command timeout, override, as built on XM1
+RI="$AW/src/vehicle/external/raptor_dbw_interface"
+RC=$(dirname "$(grep -rl --include=package.xml '<name>raptor_dbw_can</name>' "$AW/src" | head -1)")
+{ echo "--- interface files:"
+  sha256sum "$RI"/src/*.cpp "$RI"/include/raptor_dbw_interface/*.hpp "$RI"/config/*.yaml "$RI"/launch/*.py
+  echo "--- command fields consumed and produced:"
+  grep -nE 'longitudinal\.|lateral\.|speed_cmd|pedal_cmd|decel_limit|accel_limit|jerk_limit|max_decel_|max_accel_|max_jerk_|use_pedal_control|control_type' "$RI/src/raptor_dbw_interface.cpp"
+  echo "--- command timeout / staleness:"
+  grep -nE 'create_wall_timer|create_timer|stamp|timeout|watchdog|rolling_counter|counter_' "$RI/src/raptor_dbw_interface.cpp"
+  echo "--- override and enable:"
+  grep -nE 'driver_activity|override|global_enable|engage|enable_pub|disable_pub|ControlModeReport' "$RI/src/raptor_dbw_interface.cpp"
+  echo "--- raptor_dbw_can ($RC): speed mode, limits, enable/override, timer:"
+  grep -nE 'AKit_SpeedReq|AKit_SpeedModeDecelLim|AKit_SpeedModeNegJerkLim|AKit_SpeedModeAccelLim|AKit_BrakeCtrlReqType|AKit_AccelReqType|setOverride|enableSystem|disableSystem|create_wall_timer|RollingCntr' "$RC/src/raptor_dbw_can.cpp"
+  echo "--- DBC files and the speed-mode limit signals:"
+  find "$RC" "$AW/install/raptor_dbw_can" -name '*.dbc' -exec sha256sum {} + 2>/dev/null
+  grep -nE 'SG_ AKit_(SpeedReq|SpeedModeDecelLim|SpeedModeNegJerkLim|SpeedModeAccelLim) |CM_ SG_ [0-9]+ AKit_SpeedModeDecelLim' "$RC"/launch/*.dbc
+  echo "--- launch files that start the interface or the CAN driver:"
+  grep -rnE 'raptor_dbw_interface|raptor_dbw_can|use_pedal_control' --include='*.py' --include='*.xml' --include='*.yaml' "$AW/src" 2>/dev/null \
+    | grep -vE '/raptor_dbw_interface/(src|include)/|raptor-dbw-ros2/.*/(src|include|template)/'
+} > F4_raptor_processing.txt 2>&1
+cp "$RI/src/raptor_dbw_interface.cpp" "$RI/config/vehicle_interface_params.yaml" "$RI/launch/raptor_dbw_interface.launch.py" "$F/"
+{ for p in $(pgrep -f 'raptor_dbw_interface_node|raptor_dbw_can_node'); do
+    echo "=== pid $p: $(tr '\0' ' ' < /proc/$p/cmdline)"
+    tr '\0' '\n' < /proc/$p/cmdline | grep -A1 -- '--params-file' | grep -v -- '--params-file' | grep -v '^--$' |
+    while read -r a; do echo "--- $a"; cat "$a"; done
+  done
+  echo "--- start-up mode line in the ROS logs (VELOCITY or ACTUATION/PEDAL):"
+  grep -rhs 'Control mode:' ~/.ros/log | tail -3
+} > F4b_raptor_runtime.txt 2>&1
+
+# F5 (N3 + N4 graph): passive CLI observer. First run H0 step 6 (PID) and step 6b (environment).
+{ echo "===== /map/map_projector_info"; ros2 topic info -v --no-daemon /map/map_projector_info
+  echo "--- one latched sample:"
+  timeout 10 ros2 topic echo --no-daemon --once --qos-durability transient_local --qos-reliability reliable /map/map_projector_info
+  for t in /control/command/control_cmd /vehicle/command/actuation_cmd /vehicle/engage \
+           /raptor_dbw_interface/accelerator_pedal_cmd /raptor_dbw_interface/brake_cmd /raptor_dbw_interface/dbw_enabled; do
+    echo "===== $t"; ros2 topic info -v --no-daemon "$t"
+  done
+} > F5_projector_and_dbw_graph.txt 2>&1
+
+# F6 (optional, only if approved like H0 step 11): read-only parameter dumps
+# ros2 param dump --no-daemon /raptor_dbw_interface > F6_raptor_dbw_interface_params.yaml 2>&1
+# ros2 param dump --no-daemon /control/trajectory_follower/controller_node_exe > F6_controller_params.yaml 2>&1
+
+# F7: archive and return
+cd ~ && tar czf "$F.tgz" -C "$(dirname "$F")" "$(basename "$F")" && ls -l "$F.tgz"
+```
+
+What the results decide:
+- N1: any change to `ki`, `max_out`, `enable_integration_at_low_speed`, the integration time
+  threshold, smooth stop or the jerk limits → reassess the release (sections 9.4 D2 and 11.2).
+- N2: any change to the control, gate, MRM or trajectory relay configuration → repeat H0 for that file.
+- N4: whether XM1 still has D1, D3 and D5, and which mode actually runs (F4b).
+- N3: a single publisher, TRANSIENT_LOCAL, with the projector type the coordinator expects.
 
 ---
 
@@ -444,8 +655,11 @@ Development reference for comparison (dev machine, `cuip_aai_ws`):
 
 | # | Test | Injection | Pass criteria |
 |---|---|---|---|
-| T1 | Nominal stop | Synthetic SRM+BSM, station 0xF0000001, trigger | Response ≤ 0.2 s; ownership ≤ 0.3 s; `control_cmd` velocity 0 ≤ 0.3 s; acceleration reaches -1.5 ± 0.05 within 0.6 s; no fault |
-| T2 | Standstill evidence separate | Plant/DBW feedback | `standstill.confirmed_under_own_stop` only after \|v\| < 0.15 for 1 s; never before |
+| T1 | Nominal stop | Synthetic SRM+BSM, station 0xF0000001, trigger, with the gate's velocity field at cruise speed v0 | Three separate criteria, T1-C, T1-A and T1-V, below. All must hold, and no fault |
+| T1-C | Control interface | as T1 | `set_stop` response ≤ 0.2 s; ownership (`is_stopped` lists the source) ≤ 0.3 s after the response |
+| T1-A | Acceleration command (`control_cmd.longitudinal.acceleration`) | as T1 | First negative value ≤ 0.15 s after the source is listed (the same gate cycle plus transport); reaches -1.5 ± 0.05 within 0.6 s of the listing |
+| T1-V | Velocity command (`control_cmd.longitudinal.velocity`) | as T1 | Falls monotonically from v0 and reaches 0 within [v0 / `lon_acc_lim`(v0) − 0.2 s, v0 / `lon_acc_lim`(v0) + 0.2 s] after the listing (1.4–1.8 s from 8 m/s with `lon_acc_lim` 5 m/s²). Stays 0 for as long as the own source is held. Measured only from a fully ramped velocity field (v0 ≥ cruise − 0.01). Section 10.4 explains why this replaces "velocity 0 ≤ 0.3 s" |
+| T2 | Standstill evidence separate (simulated standstill) | Plant/DBW feedback | `standstill.confirmed_under_own_stop` only after \|v\| < 0.15 for 1 s, never before (tolerance 0.05 s for the 10 Hz tick). Standstill reached within v0 / 1.5 + 1.0 s of the listing (bench plant integrating the gate acceleration). On a vehicle, standstill depends on the DBW (section 9.4) and needs its own criterion before H2 |
 | T3 | Release requires confirmation | `confirm_resume` | No release before clearance and confirmation. Release observed in `is_stopped` ≤ 0.3 s after the request |
 | T4 | Response timeout | SIGSTOP the gate process (bench) for 2 s | `stop_response_timeout` at 1.0 ± 0.1 s; late response recorded, untrusted; release refused; heartbeat `stop_fault` → watchdog stop latched |
 | T5 | Ownership timeout | Bench fault: gate started with its `is_stopped` output remapped away (`-r /control/vehicle_cmd_gate/is_stopped:=/hil/is_stopped_hidden`) | `stop_ownership_timeout` at 1.0 ± 0.1 s after the response; release refused |
@@ -477,6 +691,53 @@ Development reference for comparison (dev machine, `cuip_aai_ws`):
 - A release observed without operator confirmation, or a release while a fault is latched.
 - An authority violation count > 0.
 - Two coordinators, or a duplicate node name, in any domain.
+- More than one publisher on `/control/vehicle_cmd_gate/is_stopped` (F3, procedure R6).
+
+### 10.4 T1 velocity criterion: what the gate does, and why 0.02 s was a test artifact
+
+The original T1 criterion "`control_cmd` velocity 0 ≤ 0.3 s" is replaced by T1-V. The reason is the
+reviewed gate's behaviour, not a wish to pass. Every other T1 threshold is unchanged. T1-V is
+stricter than before in two ways: it has a lower bound, and it requires monotonic descent.
+
+**What the gate does** (autoware_vehicle_cmd_gate 0.48.0, source-identical on XM1, H0-1):
+1. The gate publishes `control_cmd` once per received trajectory-follower command
+   (`onAutoCtrlCmd` → `publishControlCommands`, `vehicle_cmd_gate.cpp:364-369`). While a moderate
+   stop is requested, it sets the *unfiltered* command to velocity 0 and acceleration
+   `moderate_stop_service_acceleration` (-1.5) (`vehicle_cmd_gate.cpp:587-590`).
+2. `filterControlCommand` then runs `VehicleCmdFilter`. With `enable_cmd_limit_filter: true`,
+   `limitLongitudinalWithAcc` limits the change of the **velocity field** per output to
+   `lon_acc_lim_for_lon_vel` × dt, measured from the previous *output*, where dt is the time since
+   that output (`vehicle_cmd_filter.cpp:64-72`).
+   `lon_acc_lim_for_lon_vel` is 5.0 m/s² between 0.1 and 20 m/s in the nominal set; it is 1.0 m/s²
+   in the `on_transition` set used during an operation-mode transition.
+3. `limitLongitudinalWithJerk` limits the change of the **acceleration field** to
+   `lon_jerk_lim_for_lon_acc` × dt (5 m/s³ above 0.3 m/s).
+
+So, from a cruise command v0, the gate's output velocity field falls as a 5 m/s² ramp and reaches 0
+after v0 / 5 s, whatever the command rate: 1.6 s from 8 m/s. The acceleration field turns negative in the same cycle and
+reaches -1.5 after about 0.28 s (jerk-limited). No correct implementation of this gate can produce
+velocity 0 in 0.3 s from 8 m/s. Measured in H1b over 13 nominal stops: 1.58–1.60 s.
+
+**Why H1a measured 0.02 s.** In the H1a real-gate fixture, each test began with `clean()`: a
+release of every source while the trajectory-follower command was at cruise speed. The gate's
+previous output velocity was 0 (the stop had just been held), so the first output after the release
+was only one filter step above 0: 5 m/s² × 0.02 s ≈ 0.1 m/s at the fixture's 50 Hz command rate.
+The fixture then requested the stop almost at once. A velocity field of about 0.1 m/s reaches 0 in
+the next output, so the measured 0.02 s was the time to remove one small filter step. It was not the gate's response to a vehicle at speed. The H1a value is recorded
+in this document's section 11 table as measured and is kept there, flagged by this section.
+
+**Reproduction.** `test_h1a_velocity_artifact_is_reproduced_and_excluded` (H1b) does both cases
+against the real gate with a probe source:
+- the partial-ramp stop (the H1a sequence): about 0.1 m/s at the request, velocity 0 after about 0.02 s;
+- the full-speed stop: 8 m/s at the request, velocity 0 after 1.58 s (expected 1.6 s).
+
+Every T1 measurement now waits until the gate's velocity field is at cruise before the trigger, and
+asserts it (v0 ≥ cruise − 0.01).
+
+**Why this matters beyond the bench.** Which field reaches the actuators decides the real
+deceleration profile. The development copy of the Raptor DBW interface uses only the velocity field
+(section 9.4). If XM1 does the same, the vehicle follows the 5 m/s² velocity ramp, not -1.5 m/s².
+This must be resolved before H2 (blocker D1, section 12).
 - A loss of the supervisor not reported within 5 s.
 - Any MRM in the vehicle domain during H2.
 - Operator or safety-driver judgment, at any time.
@@ -502,7 +763,7 @@ fixture plant at 8 m/s. Raw files: workspace
 |---|---|
 | `set_stop` response latency | 0.01 s |
 | Ownership (`is_stopped`) latency | 0.02 s |
-| `control_cmd` velocity 0 after the request | 0.02 s |
+| `control_cmd` velocity 0 after the request | 0.02 s: **test artifact**, the velocity field was only one filter step above 0 (section 10.4). From a fully ramped 8 m/s: 1.58–1.60 s (H1b) |
 | Acceleration reaches -1.5 m/s² (jerk-limited) | 0.30 s |
 | Standstill (\|v\| < 0.15) / confirmed (+1 s), fixture plant from 8 m/s | 5.4 s / 6.4 s |
 | Release observed / auto command passes | 0.01 s / 0.01 s |
@@ -538,18 +799,120 @@ Limits of this evidence:
 | Production runtime differences | Section 0 (D1–D10) |
 | **Defect found and fixed** | A restarted coordinator adopting its own leftover source re-requested the stop. The publish-on-change gate sent no new `is_stopped`, which raised a spurious `stop_ownership_timeout`: fail-safe, but it blocked release. Ownership is now also confirmed when the current gate state already matches after a successful reply. Same in the supervisor. Unit test and real-gate test added |
 
+### 11.2 H1b: complete coordinator + supervisor + real gate (2026-12-11)
+
+Test: `test/test_h1b_complete_coordinator.py`, an opt-in, isolated integration test. CTest
+registers it, and it skips unless `H1B_COMPLETE_COORDINATOR=1`, isolation passes and the DDS domain
+is empty. The command is in its docstring. Setup:
+- the installed gate (dev universe 95a63318c, gate 0.48.0, source-identical to XM1), with
+  production remaps and the parameter file whose hash matches XM1;
+- `check_external_emergency_heartbeat=false`, as on XM1;
+- `hil_stop_only.launch.py`, started exactly as the profile defines it;
+- `ROS_DOMAIN_ID=131`, `ROS_LOCALHOST_ONLY=1`, no `CYCLONEDDS_URI`;
+- no DBW, no actuator, and nothing else subscribed to `control_cmd` (the test asserts this).
+
+Branch revision: 48912c7 plus this test. No coordinator code was changed for H1b.
+
+Four independent runs (fresh gate, launch and fixture each). The third included the 10-cycle T1
+series (`H1B_T1_REPEATS=10`). Evidence: workspace `validation/h0_xm1_review_20261211/h1b_test/run{3,4,5,6}`
+(`evidence.json`, `pytest.log`, gate and launch logs, `aggregate_run3-6.txt`).
+
+| Run | Result |
+|---|---|
+| run3 | 14/14 PASS |
+| run4 | 14/14 PASS |
+| run5 (T1 ×10) | 22 PASS, 1 FAIL: T6/T12 F3 escalation 5.1 s after the context change (the test waits 5.0 s). Finding F5 |
+| run6 | 13 PASS, 1 FAIL: T5 `stop_ownership_timeout` 2.096 s after the response (criterion 1.0 ± 0.1 s). Finding F5 |
+
+| Scenario | Criteria (§10.1) | Successful runs / runs |
+|---|---|---|
+| T1–T3 nominal (T1-C, T1-A, T1-V, T2, T3) | as §10.1 | **13/13**, including 10 consecutive in run5 |
+| T4 response timeout, late reply, R2 | T4 | 4/4 |
+| T5 ownership timeout | T5 | **3/4** (F5) |
+| T6/T12 conflicting ownership; F3 duplicate publisher | T6, T12 | **3/4** (F5, in the F3 part; T6/T12 assertions held in all 4) |
+| Message loss (V2X, odometry, trajectory) | — | 4/4 |
+| T7 MRM precedence | T7 | 4/4 |
+| T8 coordinator SIGKILL, adoption, R1 | T8 | 4/4 |
+| T9 supervisor SIGKILL / SIGSTOP | T9 | 4/4 |
+| T10 both SIGKILL | T10 | 4/4 |
+| T11 gate restart | T11 | 4/4 |
+| T13 manual takeover | T13 | 4/4 |
+| T14 isolation | T14 | 4/4 |
+| H1a velocity artifact reproduction | §10.4 | 4/4 |
+| Authority: only `set_stop`; no velocity-limit, lateral or routing publisher | §10.2 | 4/4 |
+
+Timings over all runs (n = 44 stop cycles, 25 releases; p50 / p95 / max):
+
+| Interval | p50 | p95 | max | Criterion |
+|---|---|---|---|---|
+| `set_stop` response | 0.002 | 0.005 | 0.005 | T1-C ≤ 0.2 |
+| Ownership after the response | 0.012 | 0.020 | 0.034 | T1-C ≤ 0.3 |
+| Trigger (100 m) → own source in the gate | 0.701 | 0.840 | 0.878 | — (0.5 s confirmation + tick) |
+| Listing → first negative acceleration | −0.004 | −0.001 | 0.000 | T1-A ≤ 0.15 (same gate output) |
+| Listing → acceleration −1.5 ± 0.05 | 0.276 | 0.279 | 0.280 | T1-A ≤ 0.6 |
+| Listing → velocity field 0 (from 8 m/s) | 1.591 | 1.597 | 1.600 | T1-V 1.4–1.8 (min 1.521) |
+| Listing → standstill (< 0.15 m/s) | 5.380 | 5.385 | 5.464 | T2 ≤ 6.33 |
+| Standstill → confirmed | 1.099 | 1.183 | 1.200 | T2 ≥ 0.95 (min 0.996) |
+| `confirm_resume` → source removed | 0.102 | 0.113 | 0.113 | T3 ≤ 0.3 |
+| `confirm_resume` → ego ≥ 1 m/s (plant 1 m/s²) | 1.119 | 1.133 | 1.139 | — |
+
+Fault and recovery timings (min–max over the successful runs):
+- T4 `stop_response_timeout`: 0.997–1.098 s after the request. The late request was applied
+  0.04–0.07 s after SIGCONT, and the late reply was recorded and never trusted.
+- T5: 1.094–1.095 s in 3 runs; 2.096 s in run6 (F5).
+- T8 watchdog stop: 0.491–0.519 s; respawn 12.04–12.06 s; watchdog release 13.8–14.0 s.
+- T9 `supervisor_lost`: 2.985–3.085 s (kill), 2.964–3.058 s (freeze).
+- T10 restarted supervisor stops 0.686–0.709 s after its start.
+- T11 reassert: 0.037–0.100 s after the empty map.
+- T13: `own_stop_held_without_autonomy` 0.071–0.093 s.
+- T7: emergency output 0.043–0.113 s; back to the moderate stop 0.082–0.102 s.
+- R1 `reset_stop` → auto command passes: 0.66–0.73 s, and the gate stays empty for 5 s.
+- H1a reproduction: partial ramp 0.098–0.101 m/s → velocity 0 in 0.021–0.054 s; full ramp
+  8 m/s → 1.578–1.606 s (expected 1.6).
+
+**Finding F5 (open; coordinator defect, fail-safe direction): the ownership deadline can be
+restarted by the stop retry.**
+- `AutowareAdapter.request()` re-sends `set_stop` 1 s after the last attempt whenever the own hold
+  is not observed (`seen_status` false). That is the case while `is_stopped` is missing (T5) or
+  ambiguous (F3).
+- The re-send resets `request_time`, `response_time` and `ownership_state = 'awaiting'`.
+- The ownership deadline is also 1.0 s. If the 10 Hz tick lands between 1.000 s after the last
+  attempt and 1.0 s after the response (a window of about the response latency, a few ms), the
+  retry goes first and the deadline restarts.
+- Observed: T5 2.096 s instead of 1.0 ± 0.1. The F3 escalation came 1.1 / 2.1 / 3.1 / 5.1 s after
+  the context change in four runs: whole-second steps.
+- Nothing bounds the number of restarts.
+- Effect: the stop is still requested and held, and release is still refused (ownership never
+  confirmed). But `stop_ownership_timeout`, and with it the supervisor's watchdog stop, can come
+  late. The supervisor's `StopAck` must be checked for the same pattern.
+- **Proposed fix (not implemented, needs approval):** do not re-send while
+  `ownership_state == 'awaiting'` after a successful response. Let `poll()` raise the ownership
+  timeout first, then retry. Alternatively, make the retry period longer than the ownership
+  deadline. Add a unit test with a controlled clock at the boundary.
+- The T5 criterion and the test's F3 wait are **unchanged**. H1b is not clean until this is fixed
+  and T5/T6 pass ≥ 3 consecutive runs again.
+
 ---
 
 ## 12. Approval gates and remaining blockers
 
-Remaining blockers for **H1b** (bench):
-1. H0 results (section 9), to fix the XM1 gate source revision.
-2. Review and merge of this branch.
+Status of **H1b** (bench): executed on the development bench (section 11.2). Not clean:
+1. Finding F5 (ownership deadline restarted by the retry) caused one T5 and one T6/F3 failure in
+   four runs. It needs a reviewed fix and ≥ 3 consecutive passing runs of T5 and T6.
+2. Review and merge of this branch (A2). H1b ran on the user's instruction without the formal A2.
 
 Remaining blockers for **H2** (vehicle, motion-inhibited):
 1. The cross-domain stop bridge design (not implemented) and approval A3.
-2. DBW information (section 9.3) and the motion-inhibition procedure.
-3. The domain-5 publisher and QoS facts from H0.
+2. **D1 / N4: the longitudinal contract with the DBW.** On the development copy only the
+   `control_cmd` velocity field reaches the DBW, with no deceleration limit (section 9.4). Confirm
+   on XM1 (section 9.5 F3–F5), measure, and decide before any stop is commanded through a DBW.
+3. **D3: no stale-command detection between the gate and the actuators** (section 9.4). The vehicle
+   team decides whether this is acceptable for H2 with motion inhibited, and what covers it for motion.
+4. DBW information (section 9.3, now including questions 10 and 11) and the motion-inhibition procedure.
+5. N1, N2 (XM1 PID and autoware_launch local diffs) and N3 (map projector info): section 9.5.
+6. N5: XM1 runs 638e278. This branch has to be reviewed, merged and deployed through the normal
+   process first.
+7. The trajectory-topic decision (`TRAJECTORY_TOPIC_PROPOSAL.md`; not implemented).
 
 Remaining blockers for **any motion** (beyond this document):
 1. The velocity-limit decision and tooling (section 4).
