@@ -5,6 +5,7 @@ source change after the named evidence exists. While any entry is False, a node
 that is asked to execute native pull-over on a vehicle clock refuses to start.
 The controlled in-lane stop does not depend on any of these.
 """
+import os
 
 # (name, satisfied, evidence or the reason it is not satisfied)
 NATIVE_EXECUTION_REQUIREMENTS = (
@@ -66,15 +67,73 @@ LONGITUDINAL_ONLY_OFF = ('native_pull_over.enabled', 'pull_over.enabled', 'move_
                          'oncoming.right_bias_enabled')
 
 
-def deployment_profile_refusal(parameters):
+# HIL stop-only profile (HIL_VALIDATION.md, "Stop-only validation profile"). It may run only
+# in an isolated development DDS environment, never in the operational domain, and it
+# consumes only synthetic HIL observation topics from the reserved test station.
+HIL_PROFILE = 'hil_stop_only'
+HIL_TOPIC_PREFIX = '/v2x_hil/'
+HIL_STATION_ID = 0xF0000001          # reserved synthetic test station (4026531841)
+HIL_DOMAIN_RANGE = (128, 232)        # operational vehicle domain 5 is outside it
+OPERATIONAL_DOMAIN = 5
+
+
+def hil_isolation_refusal(environ=None):
+    """Diagnostic text unless the process runs in an isolated HIL DDS environment, else ''."""
+    env = os.environ if environ is None else environ
+    bad = []
+    if env.get('ROS_LOCALHOST_ONLY') != '1':
+        bad.append('ROS_LOCALHOST_ONLY must be 1')
+    if env.get('CYCLONEDDS_URI', '').strip():
+        bad.append('CYCLONEDDS_URI must be unset (the vehicle configuration joins the vehicle network)')
+    if env.get('FASTRTPS_DEFAULT_PROFILES_FILE', '').strip():
+        bad.append('FASTRTPS_DEFAULT_PROFILES_FILE must be unset')
+    domain = env.get('ROS_DOMAIN_ID', '')
+    try:
+        number = int(domain)
+    except ValueError:
+        number = None
+    if number is None or number == OPERATIONAL_DOMAIN or not HIL_DOMAIN_RANGE[0] <= number <= HIL_DOMAIN_RANGE[1]:
+        bad.append(f'ROS_DOMAIN_ID must be set in [{HIL_DOMAIN_RANGE[0]}, {HIL_DOMAIN_RANGE[1]}] '
+                   f'(got {domain!r}; operational domain {OPERATIONAL_DOMAIN} is refused)')
+    if not bad:
+        return ''
+    return (f'deployment profile {HIL_PROFILE!r} refuses to start outside an isolated HIL environment: '
+            + '; '.join(bad) + '. See HIL_VALIDATION.md.')
+
+
+def hil_domain_refusal(domain_id):
+    """The DDS domain the process ACTUALLY joined (rclpy context; rclpy.init can override
+    ROS_DOMAIN_ID). Text if it is not an isolated HIL domain, else ''."""
+    if isinstance(domain_id, bool) or not isinstance(domain_id, int) or domain_id == OPERATIONAL_DOMAIN \
+            or not HIL_DOMAIN_RANGE[0] <= domain_id <= HIL_DOMAIN_RANGE[1]:
+        return (f'deployment profile {HIL_PROFILE!r} refuses to start: the process joined DDS domain '
+                f'{domain_id!r}, not an isolated HIL domain in [{HIL_DOMAIN_RANGE[0]}, {HIL_DOMAIN_RANGE[1]}].')
+    return ''
+
+
+def deployment_profile_refusal(parameters, environ=None):
     """Diagnostic text if the named deployment profile's invariants are violated, else ''."""
     profile = parameters.get('deployment_profile', '')
     if profile == '':
         return ''
     on = lambda key: parameters.get(key, False) is not False
     bad = [k for k in NO_VEHICLE_PROFILE_FLAGS if on(k)]
-    if profile == 'in_lane_stop':
+    if profile in ('in_lane_stop', HIL_PROFILE):
         bad += [k for k in LONGITUDINAL_ONLY_OFF if on(k)]
+    if profile == HIL_PROFILE:
+        isolation = hil_isolation_refusal(environ)
+        if isolation:
+            return isolation
+        wrong = [k for k in ('srm_topic', 'bsm_topic')
+                 if not str(parameters.get(k, '')).startswith(HIL_TOPIC_PREFIX)]
+        if list(parameters.get('monitored_station_ids', [])) != [HIL_STATION_ID]:
+            wrong.append(f'monitored_station_ids (must be [{HIL_STATION_ID}])')
+        if parameters.get('watchdog.enabled') is not True:
+            wrong.append('watchdog.enabled (must be true)')
+        if wrong:
+            return (f'deployment profile {HIL_PROFILE!r} refuses to start: ' + ', '.join(wrong)
+                    + f' (inputs must be synthetic {HIL_TOPIC_PREFIX}* topics from the reserved station). '
+                    'Vehicle profiles are reviewed files; do not override them.')
     if profile == 'shadow':
         if parameters['execute_actions'] is not False:
             bad.append('execute_actions')

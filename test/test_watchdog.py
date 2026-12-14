@@ -220,7 +220,13 @@ def test_supervisor_module_is_minimal():
         elif isinstance(node, ast.Import):
             imported.update(a.name for a in node.names)
     own = {m for m in imported if not m.startswith(('rclpy', 'std_', 'diagnostic_msgs', 'tier4_control_msgs'))}
-    assert own <= {'dataclasses', 'json', 'math', 'signal', 'time', 'heartbeat', 'action_authority'}, own
+    assert own <= {'collections', 'dataclasses', 'json', 'math', 'os', 'signal', 'time', 'heartbeat',
+                   'action_authority', 'stop_supervision', 'deployment'}, own
+    # stop_supervision (2026-12-11, shared fault names) is pure: json and math only.
+    tree = ast.parse((PACKAGE/'cuip_v2x_emergency_yield/stop_supervision.py').read_text())
+    deps = {n.module or '' for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | \
+        {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert deps <= {'json', 'math'}, deps
     # action_authority (2026-12-10 hardening) must itself stay minimal: stdlib and rcl_interfaces.
     tree = ast.parse((PACKAGE/'cuip_v2x_emergency_yield/action_authority.py').read_text())
     deps = set()

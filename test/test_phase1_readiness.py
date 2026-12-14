@@ -69,16 +69,30 @@ def test_restart_never_releases_without_local_stop_acceptance(adapter):
     assert adapter.own_hold and adapter.other_sources == ['safety']
 
 
-def test_pending_requests_are_serialized_and_late_result_is_observed(adapter):
+def test_pending_requests_are_serialized_and_a_result_within_the_deadline_is_observed(adapter):
     adapter.request(True)
     original = adapter.client.future
-    adapter.clock[0] += 4.
+    adapter.clock[0] += .5     # inside stop_ack.response_timeout_s (1 s)
     adapter.request(False)
     assert len(adapter.client.requests) == 1 and adapter.future is original
     assert not adapter.hold_confirmed and not adapter.released
     original.finish(success())
     adapter.observe(IsStopped(data=True, requested_sources=['ours']))
     assert adapter.hold_confirmed
+
+
+def test_a_result_after_the_response_deadline_is_recorded_but_never_trusted(adapter):
+    # Before 2026-12-11 a response 4 s late was accepted. It is now an uncertain outcome.
+    adapter.request(True)
+    original = adapter.client.future
+    adapter.clock[0] += 4.
+    adapter.request(False)
+    assert len(adapter.client.requests) == 1 and adapter.future is None
+    assert adapter.outcome_unknown and 'stop_response_timeout' in adapter.faults
+    original.finish(success())
+    adapter.observe(IsStopped(data=True, requested_sources=['ours']))
+    assert not adapter.hold_confirmed and adapter.command_state is None
+    assert adapter.late_responses[-1]['success'] is True and adapter.late_responses[-1]['latency_s'] == 4.
 
 
 @pytest.mark.parametrize('result', [None, NS(), NS(status=NS(success='yes', message='bad')), RuntimeError('lost reply')])

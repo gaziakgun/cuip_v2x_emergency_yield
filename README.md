@@ -87,7 +87,9 @@ acceleration was **-1.5 m/s²**. This is the supported gate stop, not an indepen
 computed collision-free stopping trajectory. It leaves lateral tracking to Autoware.
 No raw velocity, steering, brake, engage or CARLA vehicle command is published.
 Requests are asynchronous, idempotent, serialized and retried at most once per second;
-unknown outcomes are awaited without issuing conflicting requests.
+unknown outcomes are awaited without issuing conflicting requests. A retry never restarts an
+outstanding response or ownership deadline, and retries after a latched acknowledgment fault
+are bounded (HIL_VALIDATION.md §1.3, finding F5).
 
 The live goal planner has `goal_planner.goal_search.parking_policy=left_side`.
 `/planning/cooperate_commands/goal_planner` only approves existing RTC proposals;

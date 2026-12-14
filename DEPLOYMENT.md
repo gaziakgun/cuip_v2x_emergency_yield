@@ -12,6 +12,10 @@ deployment hardening, branch `feature/vehicle-deployment-hardening`).
 | Simulator (vehicle profiles) | see "Validation coverage" | see "Validation coverage" | not applicable |
 | Physical vehicle | **not run**; needs the read-only checklist and the real SRM/BSM evidence | **not authorized**; needs stage B and the active readiness items | **blocked** |
 
+Since 2026-12-11 the stop-acknowledgment deadlines, the supervisor release guard and the
+supervisor-liveness release condition also apply to the active production profiles. The YAML files
+are unchanged. See `HIL_VALIDATION.md` section 0.
+
 Passive deployment readiness and active readiness are separate decisions. A passing shadow stage
 authorizes nothing active.
 
@@ -33,6 +37,15 @@ simulation profiles cannot be selected. The former `profile:=` argument is refus
 The development launch `emergency_yield.launch.py` (default `execute_actions:=false`) refuses to
 activate a file that names a vehicle `deployment_profile` unless `authorize_active` equals it.
 Typing a vehicle file path into the development launch therefore cannot command the vehicle.
+
+**HIL stop-only profile (2026-12-11).** `config/hil_stop_only.yaml` and `launch/hil_stop_only.launch.py`
+validate the stop mechanism against a real command gate in an **isolated** hardware-in-the-loop setup.
+It is not a `vehicle.launch.py` mode. Its rules:
+- it grants the moderate stop only;
+- the node, the supervisor and the launch refuse it in domain 5, without `ROS_LOCALHOST_ONLY=1`, with
+  a vehicle DDS configuration, or with operational input topics.
+
+See `HIL_VALIDATION.md`.
 
 ### Vehicle configuration differences
 
@@ -149,7 +162,12 @@ ros2 service call /v2x/emergency_yield/confirm_resume std_srvs/srv/Trigger '{}'
 ros2 service call /emergency_yield/release_yield std_srvs/srv/Trigger '{}'
 # A stop that survived the node, or a watchdog stop: Autoware change_to_stop first, then with the scene clear:
 ros2 run cuip_v2x_emergency_yield reset_stop --confirm-scene-clear
+# Active faults (stop acknowledgment, supervisor, takeover with own stop held):
+ros2 topic echo --once --qos-durability transient_local /v2x/emergency_yield/faults
 ```
+A stop-acknowledgment fault blocks every automatic release for the rest of the coordinator
+process. Recovery is R2 in `HIL_VALIDATION.md` section 6.5: abort, restart the coordinator, then
+`reset_stop`. Do not re-engage while `own_stop_held_without_autonomy` is shown.
 `confirm_resume` refuses unless clearance, stop ownership, route, trajectory and mode checks all
 pass; a confirmation is valid for that encounter only. An SRM loss is never treated as passage:
 after `srm_hold.max_hold_s` the hold escalates to the operator and the stop is kept. In shadow mode
@@ -168,6 +186,26 @@ these services change status only and can command nothing. Full order of recover
 - `monitored_station_ids: [19]` is the test station; real use needs a separate reviewed change.
 - `max_srm_age_s` 1.0 is a simulator value; set it to about p99 latency + 0.3 s after measurement.
 
+## Active readiness
+
+Sign-off list for any stage that commands the vehicle (`VEHICLE_TEST_PLAN.md` C1 and later).
+**None of these is signed off.** Details and the HIL plan: `HIL_VALIDATION.md`.
+
+| # | Item | State (2026-12-11) |
+|---|---|---|
+| AR1 | Stop acknowledgment: response and ownership deadlines, latched faults, no release on uncertainty (coordinator and supervisor) | implemented; offline and real-gate (dev revision) tests pass |
+| AR2 | Explicit fault indications (`/v2x/emergency_yield/faults`) and recovery procedures R1–R4 | implemented and documented; operators not yet trained |
+| AR3 | Supervisor failure: coordinator `supervisor_lost` blocks release (all named profiles with the stop grant, including `in_lane_stop`); restart state file (HIL profile only) | implemented; production YAML unchanged, runtime differences D1–D10 in `HIL_VALIDATION.md` section 0 |
+| AR4 | Sanctioned test input: isolated HIL topics and reserved station; no synthetic data on operational topics | H1a done; H1b planned; H2 bridge **not designed in code** |
+| AR5 | H0 read-only XM1 inspection (gate revision, parameters, publishers, QoS) | commands prepared; **not run** |
+| AR6 | DBW information and independent motion inhibition | **open** (vehicle team) |
+| AR7 | H1b bench and H2 motion-inhibited HIL passed (`HIL_VALIDATION.md` 10.2) | **open** |
+| AR8 | Velocity-limit stale ownership: recovery tool or stop-only authority | **open** (decision needed) |
+| AR9 | Stop-location restriction: closed-course route without junctions or crosswalks in the stop zone | defined (`HIL_VALIDATION.md` 8.2); route not surveyed |
+| AR10 | Manual takeover and re-engage procedure; authorized callers of `Trigger` / `set_stop` | defined; not trained |
+| AR11 | Real V2X parameters (stations, `max_srm_age_s`) | **open** (blocks real-radio stages) |
+| AR12 | Pending XM1 shadow scenarios (BSM-only, SRM-only, speeds) | **pending** |
+
 ## Validation coverage
 
 | Evidence | Result |
@@ -177,6 +215,8 @@ these services change status only and can command nothing. Full order of recover
 | Simulator, shadow profile (3 runs, 15 cases) | zero control endpoints, zero velocity/clear/lateral messages, no gate stop source, no route or mode change, 0 violations |
 | Simulator, in-lane profile (2 runs, 8 cases) | only `set_stop` and velocity limit used; 0 lateral messages; route unchanged; stop, hold, confirmed resume, SRM-loss hold, watchdog, restart adoption and `reset_stop` as designed |
 | Simulator report | workspace `validation/vehicle_profile_validation_20261210/REPORT.md` (not in this repository) |
+| HIL readiness branch (2026-12-11): unit tests | 2113 passed |
+| Real `vehicle_cmd_gate` (dev universe 95a63318c), isolated domain (`test_real_gate_integration.py`): **stop client and supervisor process only, not the complete coordinator** | 10 passed, 3 runs; latencies in `HIL_VALIDATION.md` section 11 |
 | Physical vehicle | none |
 
 ## Known behavioral limitations (open, not fixed in this checkpoint)
@@ -298,12 +338,20 @@ Used only by the fake_srm_ws vehicle-shadow integration (`vehicle_shadow_hypothe
 | Key | Meaning |
 | --- | --- |
 | `execution_mode` | `shadow` (no interface granted) or `active` |
-| `deployment_profile` | `shadow`, `in_lane_stop`, `native_pull_over`, or null (development) |
+| `deployment_profile` | `shadow`, `in_lane_stop`, `native_pull_over`, `hil_stop_only` (isolated HIL only), or null (development) |
 | `recommended_action` | The decision of this cycle (`request_stop`, `release_stop`, `none`, native intents) |
 | `executed_action` | The stop command actually dispatched this cycle, else `none` |
 | `action_inhibited_reason` | Why a recommendation is not executed (shadow, inhibited, duplicate coordinator, dry-run), else null |
 | `action_authority` | Granted interfaces and refused attempts (`violation_count` must stay 0) |
 | `hypothetical_evaluation` | Present only with `shadow_evaluation.hypothetical_autonomy` (SHADOW replica only): `available`, `unavailable_reason`, `actual_operation_mode`, `actual_autonomous_ready`, `hypothetical_decision_eligible`, `eligibility_reason`, `assumed`, `state`, `reason`, `recommended_action`, `executed_action` (always `none`), `release_verified` (always `false`), `release_meaning`, focus/classifier fields and `transitions` |
+
+Stop acknowledgment and supervision fields (2026-12-11, `HIL_VALIDATION.md` sections 1 and 2):
+
+| Key | Meaning |
+| --- | --- |
+| `stop_acknowledgment` | `response_state` / `response_latency_s` (the `set_stop` reply), `ownership_state` / `ownership_latency_s` (`is_stopped` after the request), `standstill` (localization), `faults`, `outcome_unknown`, `uncertain_request`, `late_responses` (never trusted), `automatic_release_blocked`, `unanswered_requests` |
+| `supervisor` | Watchdog supervisor as seen by the coordinator: `alive`, `age_s`, `alarm`, `node_state` |
+| `faults` | Active fault names (also on `/v2x/emergency_yield/faults`) |
 
 `relative_motion` always contains exactly these keys (a value that was not evaluated is `null`/`false`):
 
