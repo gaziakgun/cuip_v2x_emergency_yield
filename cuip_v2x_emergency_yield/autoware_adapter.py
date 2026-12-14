@@ -151,7 +151,9 @@ class AutowareAdapter:
                 self.invalidate_status()
                 self.error = 'inconsistent stop ownership status'
                 return
-            held = self.seen_status and self.own_hold
+            # The last trusted observation, kept across invalidate_status(): a gate restart is
+            # usually seen first as a publisher change, then as an empty map from the new gate.
+            held = self.own_hold
             self.seen_status = True
             self.status_version += 1
             self.own_hold = self.source in sources

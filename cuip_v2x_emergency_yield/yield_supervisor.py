@@ -41,6 +41,15 @@ Stop acknowledgment and restart state (2026-12-11; HIL_VALIDATION.md):
   finds a recent protective mode and then no heartbeat (or a different node process)
   latches its stop.
 
+Trusted gate state (2026-12-14, HIL_VALIDATION.md §1.5): ``is_stopped`` is accepted only from a
+single publisher with a non-zero GID, RELIABLE and TRANSIENT_LOCAL (the coordinator's
+``state_endpoint`` rule), and only if it is consistent (``data`` matches the source list, no
+duplicates). A second publisher, the publisher disappearing or being replaced, or an inconsistent
+message makes the gate state unknown (``gate_own`` / ``gate_yield`` None): unknown state never
+confirms ownership (a running ownership deadline then latches its fault), never authorizes a
+release or the adoption, and is never reported as a held stop. It becomes known again only with
+the next consistent message from the single trusted publisher.
+
 Not wired into Autoware's MRM (no Autoware config change); see README "Yield node
 watchdog" for a later integration.
 """
@@ -197,6 +206,20 @@ class StopAck:
                     fault_retries=self.fault_retries, max_fault_retries=self.retry.max_fault_retries)
 
 
+def trusted_endpoint(endpoints, reliable, transient_local):
+    """GID of the only ``is_stopped`` publisher if it is trusted, else None: exactly one endpoint,
+    a non-zero GID, RELIABLE and TRANSIENT_LOCAL (emergency_yield_node.state_endpoint). Pure: the
+    QoS policy values are passed in."""
+    if len(endpoints) != 1:
+        return None
+    endpoint = endpoints[0]
+    gid = tuple(endpoint.endpoint_gid)
+    if (not any(gid) or endpoint.qos_profile.reliability != reliable
+            or endpoint.qos_profile.durability != transient_local):
+        return None
+    return gid
+
+
 def state_record(heartbeat, wall_time):
     """Persisted node state (``watchdog.state_file``): the last heartbeat's mode and pid."""
     return json.dumps(dict(mode=heartbeat['mode'], pid=heartbeat.get('pid'), seq=heartbeat.get('seq'),
@@ -233,9 +256,12 @@ class Watchdog:
         self.latched_at = None
         self.loss_handled = False       # this loss episode was handled (latched / warned / reset)
         self.adopt_since = None
-        self.gate_seen = False
-        self.gate_own = False           # the watchdog source is in the command gate
-        self.gate_yield = False         # the yield node's source is in the command gate
+        self.gate_seen = False          # a trusted, consistent is_stopped is the current gate state
+        self.gate_own = None            # the watchdog source is in the command gate (None: unknown)
+        self.gate_yield = None          # the yield node's source is in the command gate (None: unknown)
+        self.gate_gid = None            # the trusted is_stopped publisher of the current state
+        self.gate_own_trusted = False   # last trusted gate_own, kept across invalidation (retry re-arm)
+        self.gate_invalid = ''          # why the gate state is unknown ('' = known or never seen)
         self.gate_checked = False       # first gate observation evaluated (restart restore)
         self.gate_version = 0           # number of gate observations (ownership acknowledgment)
         self.events = []                # (level, text)
@@ -284,13 +310,48 @@ class Watchdog:
         self.last, self.last_rx = d, now
         self.loss_handled = False
 
-    def gate(self, requested_sources, source=WATCHDOG_SOURCE, yield_source=YIELD_SOURCE):
+    def gate_invalidate(self, reason):
+        """The gate state is no longer trusted: unknown until the next trusted message."""
+        if self.gate_seen or reason != self.gate_invalid:
+            self.events.append((WARN, f'command gate state unknown: {reason}; ownership cannot be confirmed '
+                                      'and no release is allowed until a trusted is_stopped arrives'))
+        self.gate_seen, self.gate_own, self.gate_yield, self.gate_gid = False, None, None, None
+        self.gate_invalid = reason
+
+    def gate_session(self, gid):
+        """Every tick: the current trusted is_stopped publisher (``trusted_endpoint``; None when there
+        is none, more than one, or an untrusted one)."""
+        if self.gate_gid is not None and gid != self.gate_gid:
+            self.gate_invalidate('is_stopped publisher disappeared, duplicated or untrusted' if gid is None
+                                 else 'is_stopped publisher replaced')
+
+    def gate_message(self, data, requested_sources, gid, source=WATCHDOG_SOURCE, yield_source=YIELD_SOURCE):
+        """A received is_stopped message; ``gid``: ``trusted_endpoint`` at receipt. Returns whether it
+        was accepted as the gate state."""
+        if gid is None:
+            self.gate_invalidate('is_stopped publisher not unique or not reliable/transient-local')
+            return False
+        if self.gate_gid is not None and gid != self.gate_gid:
+            self.gate_invalidate('is_stopped publisher replaced')
         sources = list(requested_sources)
-        was_own = self.gate_seen and self.gate_own
+        if bool(sources) != bool(data) or len(sources) != len(set(sources)):
+            self.gate_invalidate('inconsistent is_stopped message')
+            return False
+        self.gate_gid = gid
+        self.gate(sources, source, yield_source)
+        return True
+
+    def gate(self, requested_sources, source=WATCHDOG_SOURCE, yield_source=YIELD_SOURCE):
+        """Apply a trusted, consistent gate state (``gate_message`` checks it)."""
+        sources = list(requested_sources)
+        self.gate_invalid = ''
         self.gate_seen = True
         self.gate_version += 1
         self.gate_own = source in sources
-        self.ack.gate_evidence(self.gate_own, was_own)
+        # A gate restart is usually seen as a publisher change first, then as the new gate's empty
+        # map: compare with the last trusted state, not the (invalidated) current one.
+        self.ack.gate_evidence(self.gate_own, self.gate_own_trusted)
+        self.gate_own_trusted = self.gate_own
         self.gate_yield = yield_source in sources
 
     def reset(self, now):
@@ -402,6 +463,13 @@ class Watchdog:
         if self.latched:
             self.release_blocked = ''
             return True
+        if self.gate_own is None:
+            # Unknown or untrusted gate state: no release decision (an operator release waits).
+            why = 'command gate state unknown: '+(self.gate_invalid or 'no trusted is_stopped yet')
+            if self.gate_invalid and why != self.release_blocked:
+                self.events.append((WARN, 'watchdog stop kept: '+why))
+            self.release_blocked = why if self.gate_invalid else ''
+            return None
         if not self.gate_own:
             self.operator_release, self.release_blocked = False, ''
             return None
@@ -418,8 +486,16 @@ class Watchdog:
 
     def level(self, now):
         if self.latched:
-            return ERROR, ('stop held: '+self.latch_reason if self.c.execute_actions
-                           else 'ALARM (no stop, execute_actions false): '+self.latch_reason)
+            if not self.c.execute_actions:
+                return ERROR, 'ALARM (no stop, execute_actions false): '+self.latch_reason
+            if self.gate_own is True:
+                return ERROR, 'stop held: '+self.latch_reason
+            # Never reported as held unless a trusted, current is_stopped lists the watchdog source.
+            why = (self.gate_invalid or ('gate state not seen' if self.gate_own is None else
+                                         'watchdog source not in the gate'))
+            faults = ', '.join(sorted(self.ack.faults))
+            return ERROR, (f'stop requested, NOT confirmed in the command gate ({why}'
+                           + (f'; faults {faults}' if faults else '') + '): '+self.latch_reason)
         if self.last is None:
             return WARN, 'no heartbeat from the yield node yet'
         if not self.fresh(now):
@@ -438,6 +514,7 @@ class Watchdog:
                     node_pid=self.last.get('pid') if self.last else None,
                     node_own_stop=self.last['own_stop'] if self.last else None,
                     gate_watchdog_source=self.gate_own if self.gate_seen else None,
+                    gate_state_unknown=self.gate_invalid or None,
                     gate_yield_source=self.gate_yield if self.gate_seen else None,
                     restarts_seen=self.restarts, malformed_heartbeats=self.malformed,
                     execute_actions=self.c.execute_actions,
@@ -542,8 +619,13 @@ def main(args=None):
                     except OSError as exc:
                         self.request_error = 'state file write failed: '+str(exc)
 
+        def gate_endpoint(self):
+            return trusted_endpoint(self.get_publishers_info_by_topic(self.p['watchdog.stop_status_topic']),
+                                    ReliabilityPolicy.RELIABLE, DurabilityPolicy.TRANSIENT_LOCAL)
+
         def on_gate(self, msg):
-            self.logic.gate(msg.requested_sources, self.p['watchdog.source'], self.p['watchdog.yield_source'])
+            self.logic.gate_message(msg.data, msg.requested_sources, self.gate_endpoint(),
+                                    self.p['watchdog.source'], self.p['watchdog.yield_source'])
 
         def on_reset(self, request, response):
             unanswered = self.logic.ack.unanswered()
@@ -604,6 +686,7 @@ def main(args=None):
 
         def tick(self):
             now = time.monotonic()
+            self.logic.gate_session(self.gate_endpoint())
             want = self.logic.step(now)
             if want is True and not self.logic.gate_own:
                 self.request(True)

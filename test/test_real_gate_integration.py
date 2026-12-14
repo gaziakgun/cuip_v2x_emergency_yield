@@ -669,3 +669,88 @@ def test_coordinator_ownership_timeout_is_on_time_with_the_real_gate(rig):
     EVIDENCE['f5_coordinator_ownership_timeout'] = e
     assert 1. < e['response_to_ownership_fault_s'] <= 1.1, e
     assert dispatched_before_fault == 1 and e['gate_lists_source'], e
+
+
+# ------------------------------------------------------------------ supervisor gate trust (2026-12-14)
+# The supervisor accepts is_stopped only from the single trusted publisher (HIL_VALIDATION.md §1.5).
+# With a foreign publisher present this fixture's own is_stopped view is not trustworthy either, so
+# the real gate is judged by its output: the moderate-stop deceleration while a stop source is applied
+# (the velocity field ramps to 0 over ~1.6 s, the H1a artifact, so it is not used here).
+def gate_stopping(rig):
+    o = rig.output()
+    return o is not None and o.longitudinal.acceleration <= -1.4 and time.monotonic()-rig.out_rx < .3
+
+
+def test_watchdog_foreign_is_stopped_publisher_cannot_confirm_adopt_or_release(rig):
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from tier4_control_msgs.msg import IsStopped
+    clean(rig)
+    sup = Supervisor(rig.tmp)
+    foreign = None
+    try:
+        latch_supervisor(rig, sup, 8181)
+        wait(lambda: rig.supervisor_status.get('stop_held_in_gate') is True and
+             rig.supervisor_status['stop_acknowledgment']['ownership_state'] == 'confirmed', 5., 'watchdog stop held')
+        assert rig.supervisor_status['message'].startswith('stop held')
+        wait(lambda: gate_stopping(rig), 3., 'gate applies the watchdog stop')
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+        foreign = rig.node.create_publisher(IsStopped, '/control/vehicle_cmd_gate/is_stopped', latched)
+        t0 = time.monotonic()
+        # The foreign publisher claims the yield node's source; the node "is back" with its own stop.
+        foreign.publish(IsStopped(data=True, requested_sources=[WATCHDOG_SOURCE, SOURCE]))
+        rig.heartbeat = dict(mode='waiting', own_stop=True, pid=8182)
+        t_unknown = wait(lambda: rig.supervisor_status.get('gate_state_unknown'), 3., 'gate state unknown')
+        end = t0+4.                                   # adopt_hold_s is 1 s
+        while time.monotonic() < end:
+            o = rig.output()
+            assert gate_stopping(rig), ('watchdog stop released on foreign is_stopped', o.longitudinal.velocity,
+                                        o.longitudinal.acceleration, round(time.monotonic()-rig.out_rx, 3))
+            assert rig.supervisor_status['alarm'], 'adopted on foreign is_stopped'
+            assert not rig.supervisor_status['message'].startswith('stop held')
+            time.sleep(.05)
+        st = rig.supervisor_status
+        e = dict(unknown_after_s=round(t_unknown-t0, 3), gate_state_unknown=st['gate_state_unknown'],
+                 stop_held_in_gate=st['stop_held_in_gate'], message=st['message'][:120],
+                 release_blocked=st['release_blocked'],
+                 faults=[f['name'] for f in st['stop_acknowledgment']['faults']],
+                 ownership=st['stop_acknowledgment']['ownership_state'], gate_output_stopped=gate_stopping(rig))
+        EVIDENCE['gate_trust_foreign_publisher'] = e
+        assert st['stop_held_in_gate'] is None and e['gate_output_stopped'], e
+        # Ambiguous ownership is explicitly faulted, never confirmed.
+        # (a bounded protective retry may be awaiting its own deadline: never 'confirmed').
+        assert 'stop_ownership_timeout' in e['faults'] and e['ownership'] != 'confirmed', e
+    finally:
+        if foreign is not None:
+            rig.node.destroy_publisher(foreign)
+        sup.kill()
+        rig.heartbeat = None
+
+
+def test_watchdog_gate_disappearance_and_restart(rig):
+    clean(rig)
+    sup = Supervisor(rig.tmp)
+    try:
+        latch_supervisor(rig, sup, 8282)
+        wait(lambda: rig.supervisor_status.get('stop_held_in_gate') is True, 5., 'watchdog stop held')
+        t0 = time.monotonic()
+        rig.gate.stop()
+        t_unknown = wait(lambda: 'disappeared' in (rig.supervisor_status.get('gate_state_unknown') or ''), 3.,
+                         'gate state unknown after the gate is gone')
+        st = rig.supervisor_status
+        assert st['stop_held_in_gate'] is None and st['message'].startswith('stop requested, NOT confirmed'), st
+        t1 = time.monotonic()
+        rig.gate.start()
+        t_held = wait(lambda: rig.supervisor_status.get('stop_held_in_gate') is True, 20.,
+                      'watchdog stop reasserted on the restarted gate')
+        wait(lambda: gate_stopping(rig), 3., 'restarted gate applies the watchdog stop')
+        st = rig.supervisor_status
+        EVIDENCE['gate_trust_gate_restart'] = dict(
+            unknown_after_gate_stop_s=round(t_unknown-t0, 3), held_after_gate_start_s=round(t_held-t1, 3),
+            message=st['message'][:80], faults=[f['name'] for f in st['stop_acknowledgment']['faults']],
+            ownership=st['stop_acknowledgment']['ownership_state'])
+        assert st['message'].startswith('stop held')
+    finally:
+        sup.kill()
+        rig.heartbeat = None
+        clean(rig)

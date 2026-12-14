@@ -57,8 +57,9 @@ to every profile that runs this code.
 | D8 | New topic `/v2x/emergency_yield/faults` (latched), a subscription to the supervisor status, new status fields, and ERROR/WARN logs per fault | Every profile | Observation only. No new `/diagnostics` name; no Autoware interface added |
 | D9 | `prepare_reset` reply text | Every profile | Message suffix only; the decision is unchanged |
 | D10 | Restart state file | **None** of the production profiles (default `''`) | No change |
+| D11 | Supervisor trusts `is_stopped` only from a single trusted publisher (section 1.5) | Every supervisor | Before: every message on the topic set the gate state. Now: a second, missing, replaced or untrusted publisher, or an inconsistent message, makes the state unknown: no ownership confirmation, no adoption, no release, and the status is not "stop held". A latched supervisor keeps requesting its stop (F5 bounds); a running ownership deadline latches its fault |
 
-D1–D7 change what an operator sees during a fault, and they can make the vehicle hold a stop longer
+D1–D7 and D11 change what an operator sees during a fault, and they can make the vehicle hold a stop longer
 than before. None of them can release a stop earlier than before. A simulator check of the
 `in_lane_stop` profile with this branch has **not** been run. Note that a heavily loaded simulator
 can exceed the 1 s deadlines.
@@ -136,6 +137,46 @@ Consequences:
   unchanged: an acknowledgment fault while latched was already ERROR through `stop_request_error`.
 - That name is not in Autoware's diagnostic graph configuration. Wiring any of this into the
   diagnostic graph or the MRM is a separate, reviewed Autoware change (README, "Yield node watchdog").
+
+### 1.5 Trusted gate state in the supervisor (2026-12-14)
+
+Before, `YieldSupervisor.on_gate` applied every `is_stopped` message whatever its publisher. A stale
+or foreign second publisher could confirm the watchdog's ownership, and by listing the yield node's
+source it could authorize the adoption and the release of the watchdog stop (replay on 4b6b014:
+release requested 1.2 s after a foreign listing). The coordinator already had the rules below
+(`emergency_yield_node.state_endpoint` / `accept_state`); the supervisor now applies the same ones:
+
+- **Publisher identity and uniqueness.** A message is accepted only if, at receipt, the topic has
+  exactly one publisher with a non-zero GID, RELIABLE and TRANSIENT_LOCAL (`trusted_endpoint`).
+  rclpy on Humble gives no per-message publisher GID, so the graph is the evidence (same as the
+  coordinator).
+- **Consistency.** `data` must match a non-empty source list, without duplicate entries.
+- **Session.** Every tick the publisher is checked again. Disappearance, a second publisher or a
+  replacement makes the state **unknown** (`gate_own` / `gate_yield` None, status
+  `gate_state_unknown`). A stale state is never reused: only the next consistent message from the
+  single trusted publisher makes it known again (the gate publishes on change only; a latched
+  supervisor's stop request produces that change).
+- **Unknown state** never confirms ownership (a running ownership deadline latches
+  `stop_ownership_timeout`), never authorizes the adoption or a release (an operator reset waits
+  for a trusted state), and is never reported as a held stop: the ERROR message is
+  `stop requested, NOT confirmed in the command gate (<reason>)`. `stop held` only with a trusted,
+  current listing of the watchdog source.
+- **Retry budget (F5).** Exhaustion happens only with a latched fault, which stays latched (the
+  supervisor's clears only with the operator reset, the coordinator's only with a new process); an
+  exhausted writer reports `retry_blocked: fault retry budget exhausted` and is never shown as
+  confirmed. The budget re-arms when a trusted message shows the source dropped after the last
+  trusted state listed it, also across an invalidation (a gate restart is usually seen first as a
+  publisher change): coordinator `observe()` and supervisor `gate()`.
+- **Residual limitation: open safety finding F6 (section 12.1), both writers, unchanged for the
+  coordinator.** Publisher identity validation is therefore **not fully resolved**. Without a per-message GID,
+  a message already queued from a publisher that has just vanished could be attributed to its single
+  successor if it is taken after the successor is discovered. That window is short but not zero; it
+  could confirm ownership that the new gate does not hold. Closing it needs a per-message publisher
+  GID (rclpy MessageInfo, not on Humble) and is not part of this fix.
+
+Tests: `test/test_supervisor_gate_trust.py`; real gate
+`test_watchdog_foreign_is_stopped_publisher_cannot_confirm_adopt_or_release`,
+`test_watchdog_gate_disappearance_and_restart`.
 
 ---
 
@@ -382,7 +423,7 @@ operator calls them from the test console, and every call is logged with the ses
 | Stage | Gate | Domain | Actuator | Input | Status |
 |---|---|---|---|---|---|
 | **H1a** (development) | Installed `vehicle_cmd_gate_exe`, dev universe 95a63318c | Isolated 128–232, localhost | None (fixture plant) | Fixture / adapter calls | **Done on the development machine** (section 11) |
-| **H1b** (bench) | The `vehicle_cmd_gate` binary built from the **XM1 universe revision** (from H0) | Isolated, localhost, bench computer | None | Synthetic `/v2x_hil/observations/{srm,bsm}`, reserved station 0xF0000001, from a generator in the same isolated domain | Executed on the development bench with the dev gate build (source-identical to XM1); A2 not formally completed; finding F5 open (section 11.2) |
+| **H1b** (bench) | The `vehicle_cmd_gate` binary built from the **XM1 universe revision** (from H0) | Isolated, localhost, bench computer | None | Synthetic `/v2x_hil/observations/{srm,bsm}`, reserved station 0xF0000001, from a generator in the same isolated domain | Executed on the development bench with the dev gate build (source-identical to XM1); A2 not formally completed; finding F5 fixed (4b6b014); finding F6 open (section 12.1) |
 | **H2** (vehicle, motion-inhibited) | XM1's **running** gate | Domain 5 for the gate; coordinator in an isolated domain | Inhibited (7.3) | Same synthetic topics, isolated domain only | **Not designed in code; not implemented.** It needs a narrowly scoped cross-domain bridge carrying only `set_stop` (our two sources) and `is_stopped`, plus approval A3 |
 
 H2 is the first stage that touches the vehicle's command path. Its bridge would be a new
@@ -884,7 +925,7 @@ Fault and recovery timings (min–max over the successful runs):
 - H1a reproduction: partial ramp 0.098–0.101 m/s → velocity 0 in 0.021–0.054 s; full ramp
   8 m/s → 1.578–1.606 s (expected 1.6).
 
-**Finding F5 (fixed 2026-12-14, uncommitted, pending review; was: coordinator defect, fail-safe
+**Finding F5 (CLOSED, fixed in 4b6b014, 2026-12-14; was: coordinator and supervisor defect, fail-safe
 direction): the ownership deadline could be restarted by the stop retry.**
 - Root cause: `AutowareAdapter.request()` re-sent `set_stop` 1 s after the last attempt whenever the
   own hold was not observed (`is_stopped` missing, T5, or ambiguous, F3). The re-send reset
@@ -909,10 +950,56 @@ direction): the ownership deadline could be restarted by the stop retry.**
 
 ## 12. Approval gates and remaining blockers
 
-Status of **H1b** (bench): executed on the development bench (section 11.2). Not clean:
-1. Finding F5 (ownership deadline restarted by the retry): fixed in the working tree 2026-12-14
-   (§11.2); T5 and T6 10/10 each and the complete H1b 23/23 after the fix. Review and commit pending.
-2. Review and merge of this branch (A2). H1b ran on the user's instruction without the formal A2.
+Status of **H1b** (bench): executed on the development bench (section 11.2), clean within the scope
+of section 12.2 after F5 (4b6b014) and the supervisor gate-trust fix (section 1.5). Formal review and
+merge of this branch (A2) is not done; H1b ran on the user's instruction without the formal A2.
+
+The development baseline is **frozen** (2026-12-14) pending the XM1 inspections N1–N4 (section 9.5)
+and the safety review. No new features.
+
+### 12.1 Readiness matrix (2026-12-14)
+
+| # | Item | Result |
+|---|---|---|
+| H0-1…H0-19 | Gate compatibility, dev gate vs XM1 (section 9) | PASS (2026-12-11, unchanged) |
+| T1-C/A/V, T2, T3 | Stop, standstill, confirmed release | PASS: 13/13 before F5; 10/10 in each 2026-12-14 complete run |
+| T4, T7–T11, T13, T14, message loss, authority | | PASS in both 2026-12-14 complete runs (23/23 each) |
+| T5 | Ownership timeout 1.0 ± 0.1 s | PASS 10/10 series (1.095–1.097 s) + 2 complete runs (1.096 s) |
+| T6/T12 + F3 | Conflicting ownership, duplicate publisher | PASS 10/10 series (escalation 1.099–1.102 s) + 2 complete runs |
+| F5 | Retry restarted the ownership deadline | **CLOSED** (4b6b014) |
+| Supervisor gate trust | Foreign / duplicate / vanished / replaced `is_stopped` publisher, inconsistent message, stale state, retry exhaustion representation | **CLOSED within scope** (section 1.5); see F6 |
+| **F6** (finding; not the §9.5 command block F6) | **Per-message publisher identity**: rclpy on Humble gives no per-message publisher GID; both writers attribute a message to the publisher the graph shows at receipt. A message already queued from a publisher that has just vanished can be attributed to its successor and could confirm ownership that the new gate does not hold | **OPEN safety finding.** Publisher identity validation is not fully resolved. No fix in this baseline |
+| D1 | DBW consumes only the velocity field; speed-mode decel limit 0 = unlimited (dev copy) | **OPEN, H2 blocker** |
+| D3 | No stale-command timeout between the gate and the DBW (dev copy) | **OPEN, H2 blocker** |
+| D4, D5 | Raptor findings documented separately | OPEN (separate document) |
+| N1–N4 | XM1 PID, autoware_launch, projector, Raptor diffs | **NOT VERIFIED**: section 9.5, operator runs |
+| N5 | XM1 runs 638e278 | FAIL for any active stage |
+| A2 | Formal review and merge approval | Not completed |
+| Trajectory topic | `TRAJECTORY_TOPIC_PROPOSAL.md` | Proposal only, not implemented |
+| H2 | Cross-domain stop bridge, A3/A4 | Not started |
+
+### 12.2 Validated scope of the current implementation
+
+Validated (development machine, 2026-12-11 to 2026-12-14):
+- The coordinator's stop writer (`AutowareAdapter`) and the watchdog supervisor, in the
+  `hil_stop_only` profile (in-lane moderate stop only; no velocity limit, no lateral feature, no
+  pull-over), started by `hil_stop_only.launch.py`.
+- Against the **installed development** `autoware_vehicle_cmd_gate` binary (dev universe 95a63318c;
+  gate source identical to XM1 per H0) with its reviewed parameter file.
+- Isolated DDS only: CycloneDDS, `ROS_LOCALHOST_ONLY=1`, domains 128–147, single host.
+- Synthetic inputs only: reserved station 0xF0000001 on `/v2x_hil/observations/*`, a fixture for
+  MRM state, operation mode, route and trajectory, and a crude longitudinal plant (speed integrates
+  the gate's output acceleration). No vehicle interface, no DBW, no actuator.
+- Deterministic fake-clock unit tests of the acknowledgment, retry and gate-trust logic; real-gate
+  integration tests; the complete H1b suite; all package tests (2238 passed).
+
+Not validated:
+- Anything on XM1 or on a vehicle domain; any DBW / Raptor path (D1, D3–D5); real V2X.
+- Multi-host DDS, other RMWs, timing under realistic CPU load (a loaded simulator can exceed the 1 s
+  deadlines; section 0).
+- The production profiles (`in_lane_stop`, native pull-over, shadow) with this branch in a simulator.
+- Per-message publisher identity (F6).
+- Motion of any kind beyond the simulated plant.
 
 Remaining blockers for **H2** (vehicle, motion-inhibited):
 1. The cross-domain stop bridge design (not implemented) and approval A3.
