@@ -46,6 +46,69 @@ FAULT_TOPIC = '/v2x/emergency_yield/faults'
 SUPERVISOR_STATUS_TOPIC = '/v2x/emergency_yield/supervisor/status'
 
 
+class RetryPolicy:
+    """When a set_stop writer (coordinator adapter, supervisor StopAck) may send a new request.
+
+    Fixed reviewed constants, deliberately not ROS parameters. Finding F5 (HIL_VALIDATION.md
+    §11.2, §12): a 1 s retry used to restart the 1 s ownership deadline, so an ownership fault
+    could come up to a retry period late. Rules (``retry_block``):
+
+    * never while a request has no response (its response deadline runs);
+    * never while an ownership acknowledgment is outstanding after a successful response: a
+      retry must not reset or extend that deadline. Only a protective stop may supersede an
+      outstanding *release*;
+    * at most one request per ``interval_s``;
+    * at most ``max_unanswered`` requests without any response (the current one plus timed-out
+      ones), so a frozen gate does not accumulate requests;
+    * while an acknowledgment fault is latched, at most ``max_fault_retries`` consecutive
+      protective stop retries; the budget is re-armed only by new gate evidence (ownership
+      confirmed, or the source dropped from is_stopped, e.g. a gate restart). Retries never
+      clear a fault.
+    """
+    __slots__ = ('interval_s', 'max_unanswered', 'max_fault_retries')
+
+    def __init__(self, interval_s=1., max_unanswered=2, max_fault_retries=5):
+        if isinstance(interval_s, bool) or not isinstance(interval_s, (int, float)) \
+                or not math.isfinite(interval_s) or interval_s <= 0:
+            raise ValueError('retry interval must be finite and positive')
+        for value in (max_unanswered, max_fault_retries):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError('retry bounds must be positive integers')
+        object.__setattr__(self, 'interval_s', float(interval_s))
+        object.__setattr__(self, 'max_unanswered', max_unanswered)
+        object.__setattr__(self, 'max_fault_retries', max_fault_retries)
+
+    def __setattr__(self, name, value):
+        raise AttributeError('RetryPolicy is immutable')
+
+
+RETRY_POLICY = RetryPolicy()
+
+RETRY_PENDING = 'response pending'
+RETRY_OWNERSHIP = 'ownership acknowledgment pending'
+RETRY_RATE = 'retry interval'
+RETRY_UNANSWERED = 'unanswered requests'
+RETRY_EXHAUSTED = 'fault retry budget exhausted'
+
+
+def retry_block(policy, *, now, stop, pending, last_attempt, awaiting_ownership, unanswered, faulted,
+                fault_retries):
+    """Why set_stop(``stop``) must not be sent now ('' = it may). ``awaiting_ownership``: the
+    direction (True stop / False release) of a successfully answered request whose ownership
+    deadline is still running, else None."""
+    if pending:
+        return RETRY_PENDING
+    if awaiting_ownership is not None and not (stop and awaiting_ownership is False):
+        return RETRY_OWNERSHIP
+    if now-last_attempt < policy.interval_s:
+        return RETRY_RATE
+    if unanswered >= policy.max_unanswered:
+        return RETRY_UNANSWERED
+    if stop and faulted and fault_retries >= policy.max_fault_retries:
+        return RETRY_EXHAUSTED
+    return ''
+
+
 class SupervisorMonitor:
     """Liveness of the watchdog supervisor from its status topic (published >= 1 Hz)."""
 

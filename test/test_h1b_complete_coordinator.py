@@ -28,9 +28,9 @@ Run (about 8 min; add H1B_T1_REPEATS=10 for the §10.2 nominal series):
 Acceptance criteria are the constants below (HIL_VALIDATION.md §10.1). They are asserted, not just
 recorded. Measured values are written to H1B_EVIDENCE_FILE.
 
-Known open defect: finding F5 (HIL_VALIDATION.md §11.2). The 1 s stop retry can restart the 1 s
-ownership deadline, so T5 and the F3 escalation in T6 fail intermittently. Those criteria are
-deliberately NOT relaxed here.
+Finding F5 (HIL_VALIDATION.md §11.2): the 1 s stop retry could restart the 1 s ownership deadline,
+so T5 and the F3 escalation in T6 failed intermittently. Fixed 2026-12-14 (stop_supervision.RetryPolicy;
+unit tests test/test_f5_retry_deadline.py). The T5 and T6 criteria are unchanged.
 """
 import json
 import os

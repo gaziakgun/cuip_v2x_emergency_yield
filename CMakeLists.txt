@@ -50,6 +50,7 @@ if(BUILD_TESTING)
   ament_add_pytest_test(move_over test/test_move_over.py)
   ament_add_pytest_test(watchdog test/test_watchdog.py)
   ament_add_pytest_test(hil_stop_acknowledgment test/test_hil_stop_acknowledgment.py)
+  ament_add_pytest_test(f5_retry_deadline test/test_f5_retry_deadline.py)
   ament_add_pytest_test(real_gate_integration test/test_real_gate_integration.py)
   # Opt-in (H1B_COMPLETE_COORDINATOR=1) and isolated only; skipped otherwise. HIL_VALIDATION.md §11.2.
   ament_add_pytest_test(h1b_complete_coordinator test/test_h1b_complete_coordinator.py TIMEOUT 1800)

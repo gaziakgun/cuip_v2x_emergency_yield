@@ -27,6 +27,10 @@ Stop acknowledgment and restart state (2026-12-11; HIL_VALIDATION.md):
   ``is_stopped`` must list / no longer list the watchdog source). A miss latches an
   acknowledgment fault; it is never taken as a stop or a release. A stop is retried; an
   automatic release is refused while a fault is latched (operator reset clears it).
+- When a request may be sent is ``stop_supervision.RetryPolicy`` (finding F5, 2026-12-14): no
+  retry while a response or an ownership acknowledgment is outstanding, so a retry never
+  restarts a deadline; at most two unanswered requests; after a latched fault a bounded number
+  of protective stop retries (``StopAck.retry_block``, ``Watchdog.request_due``).
 - Automatic release of the watchdog source (``release_allowed``) only while a fresh heartbeat
   reports the node's own stop confirmed, the gate lists the node's source and the node
   reports no stop fault, or after the operator reset.
@@ -49,8 +53,9 @@ import time
 
 from .action_authority import STOP, ActionAuthority, create_client, reject_parameter_updates
 from .heartbeat import MODES, PROTECTIVE, PULLOVER_MODES, WATCHDOG_DEFAULTS, WATCHDOG_SOURCE, YIELD_SOURCE, decode
-from .stop_supervision import (RELEASE_OWNERSHIP_TIMEOUT, RELEASE_RESPONSE_TIMEOUT, STOP_OUTCOME_UNKNOWN,
-                               STOP_OWNERSHIP_TIMEOUT, STOP_RESPONSE_TIMEOUT)
+from .stop_supervision import (RELEASE_OWNERSHIP_TIMEOUT, RELEASE_RESPONSE_TIMEOUT, RETRY_POLICY,
+                               STOP_OUTCOME_UNKNOWN, STOP_OWNERSHIP_TIMEOUT, STOP_RESPONSE_TIMEOUT,
+                               retry_block)
 
 OK, WARN, ERROR = 0, 1, 2
 LEVEL_NAMES = {OK: 'OK', WARN: 'WARN', ERROR: 'ERROR'}
@@ -80,8 +85,12 @@ class StopAck:
     rules of autoware_adapter.py). Pure; times are monotonic seconds; ``token`` identifies
     a request."""
 
-    def __init__(self, response_timeout_s, ownership_timeout_s):
+    def __init__(self, response_timeout_s, ownership_timeout_s, retry=RETRY_POLICY):
         self.response_timeout_s, self.ownership_timeout_s = response_timeout_s, ownership_timeout_s
+        self.retry = retry
+        self.last_attempt = -math.inf
+        self.fault_retries = 0              # stop requests begun while a fault is latched, since gate evidence
+        self.blocked = ''                   # why the last wanted request was not sent
         self.pending = None                 # dict(token, stop, time, gate_version)
         self.last = None                    # the last request (same keys)
         self.response_state = 'none'        # none|pending|success|rejected|timeout|invalid
@@ -98,7 +107,25 @@ class StopAck:
             self.faults[name] = dict(since=round(now, 3), detail=detail)
             self.events.append((ERROR, f'stop acknowledgment fault {name}: {detail}'))
 
+    def retry_block(self, now, stop):
+        """Why set_stop(stop) must not be sent now ('' = it may). Call ``poll`` first."""
+        awaiting = (self.last['stop'] if self.ownership_state == 'awaiting' and self.response_state == 'success'
+                    and self.last is not None else None)
+        self.blocked = retry_block(self.retry, now=now, stop=stop, pending=self.pending is not None,
+                                   last_attempt=self.last_attempt, awaiting_ownership=awaiting,
+                                   unanswered=self.unanswered(), faulted=bool(self.faults or self.outcome_unknown),
+                                   fault_retries=self.fault_retries)
+        return self.blocked
+
+    def gate_evidence(self, gate_own, was_own):
+        """New gate evidence re-arms the fault retry budget: the source dropped from the gate."""
+        if was_own and not gate_own:
+            self.fault_retries = 0
+
     def begin(self, now, token, stop, gate_version):
+        self.last_attempt = now
+        if stop and (self.faults or self.outcome_unknown):
+            self.fault_retries += 1
         self.pending = dict(token=token, stop=bool(stop), time=now, gate_version=gate_version)
         self.last = dict(self.pending)
         self.response_state, self.ownership_state = 'pending', 'awaiting'
@@ -138,10 +165,10 @@ class StopAck:
                         'not have been applied')
         if self.ownership_state == 'awaiting' and self.last is not None:
             if gate_version > self.last['gate_version'] and gate_own is self.last['stop']:
-                self.ownership_state, self.ownership_time = 'confirmed', now
+                self.ownership_state, self.ownership_time, self.fault_retries = 'confirmed', now, 0
             elif self.response_state == 'success' and gate_version > 0 and gate_own is self.last['stop']:
                 # Publish-on-change gate: a request that changes nothing gets no new message.
-                self.ownership_state, self.ownership_time = 'confirmed', now
+                self.ownership_state, self.ownership_time, self.fault_retries = 'confirmed', now, 0
             elif self.response_state == 'success' and now-self.response_time > self.ownership_timeout_s:
                 stop = self.last['stop']
                 self.ownership_state = 'timeout'
@@ -155,7 +182,7 @@ class StopAck:
 
     def clear(self):
         """Operator reset. Late-response records and timed-out requests are kept."""
-        self.faults, self.outcome_unknown = {}, False
+        self.faults, self.outcome_unknown, self.fault_retries = {}, False, 0
 
     def status(self, now):
         latency = lambda t: None if t is None or self.last is None else round(t-self.last['time'], 3)
@@ -166,7 +193,8 @@ class StopAck:
                     ownership_state=self.ownership_state, ownership_latency_s=latency(self.ownership_time),
                     outcome_unknown=self.outcome_unknown, unanswered_requests=self.unanswered(),
                     faults=[dict(name=k, **v) for k, v in sorted(self.faults.items())],
-                    late_responses=list(self.late))
+                    late_responses=list(self.late), retry_blocked=self.blocked or None,
+                    fault_retries=self.fault_retries, max_fault_retries=self.retry.max_fault_retries)
 
 
 def state_record(heartbeat, wall_time):
@@ -258,9 +286,11 @@ class Watchdog:
 
     def gate(self, requested_sources, source=WATCHDOG_SOURCE, yield_source=YIELD_SOURCE):
         sources = list(requested_sources)
+        was_own = self.gate_seen and self.gate_own
         self.gate_seen = True
         self.gate_version += 1
         self.gate_own = source in sources
+        self.ack.gate_evidence(self.gate_own, was_own)
         self.gate_yield = yield_source in sources
 
     def reset(self, now):
@@ -299,6 +329,14 @@ class Watchdog:
             return False
         return bool(self.fresh(now) and self.last['own_stop'] and self.gate_yield
                     and not self.last.get('stop_fault'))
+
+    def request_due(self, now, stop):
+        """Whether the node may send set_stop(stop) now: deadlines are applied first, then the
+        retry policy (F5), then the release guard."""
+        self.ack.poll(now, self.gate_own, self.gate_version)
+        if self.ack.retry_block(now, stop):
+            return False
+        return bool(stop or self.release_allowed(now))
 
     def node_state(self, now):
         if self.last is None:
@@ -477,7 +515,6 @@ def main(args=None):
             self.client = create_client(self, self.authority, STOP, SetStop, p['watchdog.stop_service'])
             self.create_service(Trigger, '~/reset', self.on_reset)
             self.token = 0
-            self.last_attempt = -math.inf
             self.request_error = ''
             self.last_status = None
             self.last_status_pub = -math.inf
@@ -527,15 +564,11 @@ def main(args=None):
         def request(self, stop):
             now = time.monotonic()
             ack = self.logic.ack
-            ack.poll(now, self.logic.gate_own, self.logic.gate_version)
-            if ack.pending is not None or now-self.last_attempt < 1.:
-                return
-            if not stop and not self.logic.release_allowed(now):
+            if not self.logic.request_due(now, stop):
                 return
             if not self.client.service_is_ready():
                 self.request_error = 'moderate-stop service unavailable'
                 return
-            self.last_attempt = now
             self.token += 1
             token = self.token
             ack.begin(now, token, stop, self.logic.gate_version)

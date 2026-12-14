@@ -101,14 +101,16 @@ class Gate:
 
 
 class Supervisor:
-    def __init__(self, tmp, state_file=''):
-        self.tmp, self.state_file, self.proc = tmp, state_file, None
+    def __init__(self, tmp, state_file='', params=()):
+        self.tmp, self.state_file, self.proc, self.params = tmp, state_file, None, list(params)
 
     def start(self):
         self.log = open(os.path.join(self.tmp, 'supervisor.log'), 'ab')
         cmd = [SUPERVISOR_EXE, '--ros-args', '-p', 'execute_actions:=true']
         if self.state_file:
             cmd += ['-p', f'watchdog.state_file:={self.state_file}']
+        for param in self.params:
+            cmd += ['-p', param]
         self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=self.log)
 
     def kill(self):
@@ -149,6 +151,7 @@ class Fixture:
         self.out = None                    # last control_cmd output
         self.out_rx = 0.
         self.supervisor_status = None
+        self.sup_log = []                  # (monotonic receipt, supervisor status)
         self.speed = 8.
         self.cruise = 8.
         self.mrm_emergency = False
@@ -185,6 +188,8 @@ class Fixture:
 
     def on_sup(self, msg):
         self.supervisor_status = json.loads(msg.data)
+        with self.lock:
+            self.sup_log.append((time.monotonic(), self.supervisor_status))
 
     def step(self):
         dt = .02
@@ -521,3 +526,146 @@ def test_restarted_supervisor_with_state_file_stops_when_node_is_silent(rig):
     finally:
         sup.kill()
         clean(rig)
+
+
+# ------------------------------------------------------------------ finding F5 (2026-12-14)
+# A set_stop retry must never restart an outstanding acknowledgment deadline (HIL_VALIDATION.md
+# §11.2, §12). CLOCK_MONOTONIC is shared by this process and the supervisor process, so the
+# supervisor's fault time ('since') and this process's receipt times are comparable.
+HIDDEN_IS_STOPPED = 'watchdog.stop_status_topic:=/real_gate_test/is_stopped_hidden'
+
+
+def sup_ack_log(rig, since):
+    with rig.lock:
+        return [(t, s['stop_acknowledgment']) for t, s in rig.sup_log
+                if t >= since and s.get('stop_acknowledgment')]
+
+
+def distinct(times, tol=.1):
+    """Request times from status receipts (receipt - request_age_s); one request within tol."""
+    out = []
+    for t in sorted(times):
+        if not out or t-out[-1] > tol:
+            out.append(t)
+    return out
+
+
+def latch_supervisor(rig, sup, pid):
+    rig.supervisor_status = None
+    with rig.lock:
+        rig.sup_log = []
+    sup.start()
+    rig.heartbeat = dict(mode='waiting', own_stop=False, pid=pid)
+    wait(lambda: rig.supervisor_status and rig.supervisor_status.get('node_state') == 'alive', 20.,
+         'supervisor sees node')
+    t0 = time.monotonic()
+    rig.heartbeat = None
+    return t0
+
+
+def test_watchdog_ownership_timeout_is_on_time_and_not_restarted_by_retries(rig):
+    """The gate applies the watchdog stop, but the supervisor cannot observe is_stopped."""
+    clean(rig)
+    sup = Supervisor(rig.tmp, params=[HIDDEN_IS_STOPPED])
+    try:
+        t0 = latch_supervisor(rig, sup, 7171)
+        wait(lambda: WATCHDOG_SOURCE in (rig.sources() or []), 5., 'gate applies the watchdog stop')
+        wait(lambda: any(f['name'] == 'stop_ownership_timeout'
+                         for f in rig.supervisor_status['stop_acknowledgment']['faults']), 5., 'ownership fault')
+        log = sup_ack_log(rig, t0)
+        first = next((t, a) for t, a in log if a['response_state'] == 'success' and a['request'] is True)
+        t_req = first[0]-first[1]['request_age_s']
+        t_resp = t_req+first[1]['response_latency_s']
+        fault = next(f['since'] for f in log[-1][1]['faults'] if f['name'] == 'stop_ownership_timeout')
+        # Requests seen before the fault (request time = receipt - request_age_s).
+        requests = distinct(t-a['request_age_s'] for t, a in log if a['request_age_s'] is not None
+                            and t-a['request_age_s'] < fault-.01)
+        e = dict(request_to_response_s=round(t_resp-t_req, 3), response_to_ownership_fault_s=round(fault-t_resp, 3),
+                 requests_before_fault=len(requests), sources=rig.sources())
+        EVIDENCE['f5_watchdog_ownership_timeout'] = e
+        assert abs(e['response_to_ownership_fault_s']-1.) <= .1 and e['response_to_ownership_fault_s'] > 1., e
+        assert len(requests) == 1, (e, requests)
+        assert rig.supervisor_status['alarm'] and rig.supervisor_status['level'] == 'ERROR'
+    finally:
+        sup.kill()
+        rig.heartbeat = None
+
+
+def test_watchdog_repeated_ownership_failures_are_bounded(rig):
+    clean(rig)
+    sup = Supervisor(rig.tmp, params=[HIDDEN_IS_STOPPED])
+    try:
+        t0 = latch_supervisor(rig, sup, 7272)
+        wait(lambda: rig.supervisor_status['stop_acknowledgment'].get('retry_blocked') ==
+             'fault retry budget exhausted', 12., 'retry budget exhausted')
+        time.sleep(2.5)
+        log = sup_ack_log(rig, t0)
+        requests = distinct(t-a['request_age_s'] for t, a in log if a['request_age_s'] is not None)
+        ack = rig.supervisor_status['stop_acknowledgment']
+        gaps = [round(b-a, 3) for a, b in zip(requests, requests[1:])]
+        e = dict(requests=len(requests), gaps_s=gaps, fault_retries=ack['fault_retries'],
+                 faults=[f['name'] for f in ack['faults']], unanswered=ack['unanswered_requests'],
+                 stop_in_gate=WATCHDOG_SOURCE in rig.sources())
+        EVIDENCE['f5_watchdog_repeated_ownership_failures'] = e
+        assert ack['fault_retries'] == ack['max_fault_retries'] == 5 and len(requests) == 6, e
+        assert min(gaps) >= 1., e
+        assert e['faults'] == ['stop_ownership_timeout'] and e['stop_in_gate'] and e['unanswered'] == 0, e
+    finally:
+        sup.kill()
+        rig.heartbeat = None
+
+
+def test_watchdog_frozen_gate_bounds_unanswered_requests(rig):
+    clean(rig)
+    sup = Supervisor(rig.tmp)
+    try:
+        rig.supervisor_status = None
+        sup.start()
+        rig.heartbeat = dict(mode='waiting', own_stop=False, pid=7373)
+        wait(lambda: rig.supervisor_status and rig.supervisor_status.get('node_state') == 'alive', 20.,
+             'supervisor sees node')
+        os.kill(rig.gate.proc.pid, signal.SIGSTOP)
+        try:
+            t0 = time.monotonic()
+            rig.heartbeat = None
+            peak = 0
+            while time.monotonic()-t0 < 5.:
+                peak = max(peak, rig.supervisor_status['stop_acknowledgment']['unanswered_requests'])
+                time.sleep(.02)
+            ack = rig.supervisor_status['stop_acknowledgment']
+        finally:
+            os.kill(rig.gate.proc.pid, signal.SIGCONT)
+        wait(lambda: WATCHDOG_SOURCE in (rig.sources() or []), 5., 'stop applied after the gate resumes')
+        wait(lambda: rig.supervisor_status['stop_acknowledgment']['unanswered_requests'] == 0, 5., 'late answers')
+        late = rig.supervisor_status['stop_acknowledgment']['late_responses']
+        e = dict(peak_unanswered=peak, blocked_while_frozen=ack['retry_blocked'], late_responses=len(late),
+                 faults=[f['name'] for f in rig.supervisor_status['stop_acknowledgment']['faults']])
+        EVIDENCE['f5_watchdog_frozen_gate'] = e
+        assert peak == 2 and ack['retry_blocked'] == 'unanswered requests' and len(late) == 2, e
+        assert 'stop_response_timeout' in e['faults'], e
+    finally:
+        sup.kill()
+        rig.heartbeat = None
+
+
+def test_coordinator_ownership_timeout_is_on_time_with_the_real_gate(rig):
+    """The coordinator adapter driven like the node (poll + request every 0.1 s) while it cannot
+    observe is_stopped: the real gate answers and applies the stop."""
+    clean(rig)
+    a = rig.adapter()
+    rig.adapters = []                     # is_stopped is no longer delivered to this adapter
+    t_resp, dispatched_before_fault = None, None
+    end = time.monotonic()+4.
+    while time.monotonic() < end and 'stop_ownership_timeout' not in a.faults:
+        a.poll()
+        a.request(True)
+        if t_resp is None and a.response_state == 'success':
+            t_resp = a.response_time
+        time.sleep(.1)
+    dispatched_before_fault = a.dispatch_count - (1 if a.fault_retries else 0)
+    fault = a.faults['stop_ownership_timeout']['since']
+    e = dict(response_to_ownership_fault_s=round(fault-t_resp, 3), dispatched_before_fault=dispatched_before_fault,
+             gate_lists_source=SOURCE in rig.sources())
+    EVIDENCE['f5_coordinator_ownership_timeout'] = e
+    assert 1. < e['response_to_ownership_fault_s'] <= 1.1, e
+    assert dispatched_before_fault == 1 and e['gate_lists_source'], e

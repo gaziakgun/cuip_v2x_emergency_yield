@@ -24,6 +24,11 @@ released. It latches an acknowledgment fault. While any fault is latched:
   the operator recovery ends it (DEPLOYMENT.md, "Operator actions and recovery").
 
 A response that arrives after its deadline is recorded (``late_responses``) and never trusted.
+
+When a new request may be sent is ``stop_supervision.RetryPolicy`` (finding F5): never while a
+response or an ownership acknowledgment is outstanding (a retry must not restart a deadline), at
+most once per second, at most two requests without a response, and after a latched fault a
+bounded number of protective stop retries.
 """
 from collections import deque
 from dataclasses import dataclass
@@ -34,8 +39,9 @@ from tier4_control_msgs.srv import SetStop
 
 # Latched acknowledgment faults (status ``stop_acknowledgment.faults``, ``/v2x/emergency_yield/faults``);
 # shared with the watchdog supervisor.
-from .stop_supervision import (RELEASE_OWNERSHIP_TIMEOUT, RELEASE_RESPONSE_TIMEOUT, STOP_OUTCOME_UNKNOWN,
-                               STOP_OWNERSHIP_TIMEOUT, STOP_RESPONSE_TIMEOUT)
+from .stop_supervision import (RELEASE_OWNERSHIP_TIMEOUT, RELEASE_RESPONSE_TIMEOUT, RETRY_PENDING,
+                               RETRY_POLICY, STOP_OUTCOME_UNKNOWN, STOP_OWNERSHIP_TIMEOUT, STOP_RESPONSE_TIMEOUT,
+                               retry_block)
 
 
 @dataclass(frozen=True)
@@ -54,7 +60,7 @@ class StopAckConfig:
 
 
 class AutowareAdapter:
-    def __init__(self, node, service, source, authority=None, config=StopAckConfig()):
+    def __init__(self, node, service, source, authority=None, config=StopAckConfig(), retry=RETRY_POLICY):
         # The node passes its ActionAuthority: without the stop grant the client is an
         # inert stand-in (action_authority.py). None: direct construction in unit tests.
         if authority is None:
@@ -63,6 +69,9 @@ class AutowareAdapter:
             from .action_authority import STOP, create_client
             self.client = create_client(node, authority, STOP, SetStop, service)
         self.config = config
+        self.retry = retry
+        self.retry_blocked = ''           # why the last wanted request was not sent ('' = sent / none)
+        self.fault_retries = 0            # stop requests sent while a fault is latched, since gate evidence
         self.dispatch_count = 0
         self.last_dispatch = None
         self.source = source
@@ -126,6 +135,10 @@ class AutowareAdapter:
             self.faults[name] = dict(since=round(now, 3), detail=str(detail)[:200])
         self.error = f'{name}: {detail}'
 
+    def _confirmed(self, now, basis):
+        self.ownership_state, self.ownership_time, self.ownership_basis = 'confirmed', now, basis
+        self.fault_retries = 0            # new gate evidence re-arms the retry budget
+
     def invalidate_status(self):
         with self._lock:
             self.seen_status = False
@@ -138,16 +151,17 @@ class AutowareAdapter:
                 self.invalidate_status()
                 self.error = 'inconsistent stop ownership status'
                 return
+            held = self.seen_status and self.own_hold
             self.seen_status = True
             self.status_version += 1
             self.own_hold = self.source in sources
             self.other_sources = [s for s in sources if s != self.source]
+            if held and not self.own_hold:
+                self.fault_retries = 0    # the gate dropped the source (e.g. restarted): new evidence
             if (self.ownership_state == 'awaiting' and self.last_request is not None
                     and self.status_version > self.request_status_version
                     and self.own_hold is self.last_request['stop']):
-                self.ownership_state = 'confirmed'
-                self.ownership_time = time.monotonic()
-                self.ownership_basis = 'is_stopped_after_request'
+                self._confirmed(time.monotonic(), 'is_stopped_after_request')
 
     def poll(self, now=None):
         """Apply the response and ownership deadlines. Called every tick and before a request."""
@@ -187,6 +201,7 @@ class AutowareAdapter:
             now = time.monotonic()
             self.poll(now)
             if self.future is not None:
+                self.retry_blocked = RETRY_PENDING
                 return
             if not stop and (self.outcome_unknown or self.faults):
                 # Never release an uncertain or unconfirmed stop automatically.
@@ -196,8 +211,17 @@ class AutowareAdapter:
             if not stop and (not self.hold_confirmed or self.other_sources):
                 return
             if self.command_state is stop and self.seen_status and self.own_hold is stop:
+                self.retry_blocked = ''
                 return
-            if now-self.last_attempt < 1:
+            # F5: deadlines before retries (poll above), and no retry while a response or an
+            # ownership acknowledgment is outstanding, so a retry never restarts a deadline.
+            awaiting = (self.last_request['stop'] if self.ownership_state == 'awaiting'
+                        and self.response_state == 'success' and self.last_request is not None else None)
+            self.retry_blocked = retry_block(
+                self.retry, now=now, stop=stop, pending=self.future is not None, last_attempt=self.last_attempt,
+                awaiting_ownership=awaiting, unanswered=self.unanswered_requests,
+                faulted=bool(self.faults or self.outcome_unknown), fault_retries=self.fault_retries)
+            if self.retry_blocked:
                 return
             if not self.client.service_is_ready():
                 self.error = 'moderate-stop service unavailable'
@@ -212,6 +236,8 @@ class AutowareAdapter:
             self.request_time, self.response_time, self.ownership_time = now, None, None
             self.ownership_basis = None
             self.response_state, self.ownership_state = 'pending', 'awaiting'
+            if stop and (self.faults or self.outcome_unknown):
+                self.fault_retries += 1
             try:
                 self.future = self.client.call_async(req)
                 self.future.add_done_callback(lambda future: self._done(future, stop))
@@ -256,8 +282,7 @@ class AutowareAdapter:
                     if (self.ownership_state == 'awaiting' and self.seen_status
                             and self.own_hold is stop):
                         # The map did not change (publish-on-change gate): no new message comes.
-                        self.ownership_state, self.ownership_time = 'confirmed', now
-                        self.ownership_basis = 'unchanged_gate_state'
+                        self._confirmed(now, 'unchanged_gate_state')
                     if not self.faults and not self.outcome_unknown:
                         self.error = ''
                 else:
@@ -299,4 +324,6 @@ class AutowareAdapter:
                 faults=[dict(name=k, **v) for k, v in sorted(self.faults.items())],
                 automatic_release_blocked=bool(self.faults or self.outcome_unknown),
                 unanswered_requests=self.unanswered_requests,
-                late_responses=list(self.late_responses))
+                late_responses=list(self.late_responses),
+                retry_blocked=self.retry_blocked or None, fault_retries=self.fault_retries,
+                max_fault_retries=self.retry.max_fault_retries)

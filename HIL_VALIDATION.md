@@ -95,13 +95,27 @@ All four are bounded to (0, 10] s and fixed at start; runtime parameter changes 
 
 | Case | Fault (latched) | Stop request | Automatic release | Reported as |
 |---|---|---|---|---|
-| No stop response within the deadline | `stop_response_timeout` | **Retried** (1 s spacing; the per-source flag is idempotent) | **Refused** for the rest of the process | `outcome_unknown`, `uncertain_request` |
+| No stop response within the deadline | `stop_response_timeout` | **Retried** (bounded, see below; the per-source flag is idempotent) | **Refused** for the rest of the process | `outcome_unknown`, `uncertain_request` |
 | No release response within the deadline | `release_response_timeout` | Allowed | Refused | Same; a later `is_stopped` without our source is **not** taken as a release |
 | Transport exception or invalid response | `stop_outcome_unknown` | Allowed | Refused | Same |
-| Success, but `is_stopped` does not list us within the deadline | `stop_ownership_timeout` | Retried | Refused | `ownership_state: timeout` |
+| Success, but `is_stopped` does not list us within the deadline | `stop_ownership_timeout` | Retried after the deadline (bounded, see below) | Refused | `ownership_state: timeout` |
 | Success, but `is_stopped` still lists us after a release | `release_ownership_timeout` | Allowed | Refused | Same |
 | A response arriving after its deadline | (none added) | — | — | `late_responses`, **never trusted**: `hold_confirmed` stays false |
 | Definitive rejection (`success=false`) | none | Retried | — | `response_state: rejected` (never seen with the Autoware gate) |
+
+Retry policy (`stop_supervision.RetryPolicy`, the same in the coordinator adapter and the supervisor's
+`StopAck`; fixed constants, not ROS parameters; finding F5, §11.2):
+- No new `set_stop` while a request has no response, or while an ownership acknowledgment is
+  outstanding after a successful response. A retry therefore never resets or extends a response or
+  ownership deadline. Only a protective stop may supersede an outstanding release.
+- At most one request per 1 s, and at most 2 requests without any response (current plus timed out),
+  so a frozen gate does not accumulate requests.
+- While an acknowledgment fault is latched: at most 5 consecutive protective stop retries, each with
+  its own deadlines. New gate evidence re-arms the budget: ownership confirmed, or `is_stopped`
+  dropping the source (e.g. a gate restart). The operator reset of the supervisor also re-arms it.
+- A successful retry or a late acknowledgment never clears a latched fault.
+- Status `stop_acknowledgment`: `retry_blocked` (why the last wanted request was not sent),
+  `fault_retries`, `max_fault_retries`.
 
 Consequences:
 - `hold_confirmed` and `release_path_ready` are false while any fault is latched. The release checks
@@ -870,35 +884,34 @@ Fault and recovery timings (min–max over the successful runs):
 - H1a reproduction: partial ramp 0.098–0.101 m/s → velocity 0 in 0.021–0.054 s; full ramp
   8 m/s → 1.578–1.606 s (expected 1.6).
 
-**Finding F5 (open; coordinator defect, fail-safe direction): the ownership deadline can be
-restarted by the stop retry.**
-- `AutowareAdapter.request()` re-sends `set_stop` 1 s after the last attempt whenever the own hold
-  is not observed (`seen_status` false). That is the case while `is_stopped` is missing (T5) or
-  ambiguous (F3).
-- The re-send resets `request_time`, `response_time` and `ownership_state = 'awaiting'`.
-- The ownership deadline is also 1.0 s. If the 10 Hz tick lands between 1.000 s after the last
-  attempt and 1.0 s after the response (a window of about the response latency, a few ms), the
-  retry goes first and the deadline restarts.
-- Observed: T5 2.096 s instead of 1.0 ± 0.1. The F3 escalation came 1.1 / 2.1 / 3.1 / 5.1 s after
-  the context change in four runs: whole-second steps.
-- Nothing bounds the number of restarts.
-- Effect: the stop is still requested and held, and release is still refused (ownership never
-  confirmed). But `stop_ownership_timeout`, and with it the supervisor's watchdog stop, can come
-  late. The supervisor's `StopAck` must be checked for the same pattern.
-- **Proposed fix (not implemented, needs approval):** do not re-send while
-  `ownership_state == 'awaiting'` after a successful response. Let `poll()` raise the ownership
-  timeout first, then retry. Alternatively, make the retry period longer than the ownership
-  deadline. Add a unit test with a controlled clock at the boundary.
-- The T5 criterion and the test's F3 wait are **unchanged**. H1b is not clean until this is fixed
-  and T5/T6 pass ≥ 3 consecutive runs again.
+**Finding F5 (fixed 2026-12-14, uncommitted, pending review; was: coordinator defect, fail-safe
+direction): the ownership deadline could be restarted by the stop retry.**
+- Root cause: `AutowareAdapter.request()` re-sent `set_stop` 1 s after the last attempt whenever the
+  own hold was not observed (`is_stopped` missing, T5, or ambiguous, F3). The re-send reset
+  `request_time`, `response_time` and `ownership_state = 'awaiting'`. The retry at request + 1.0 s
+  always preceded the deadline at response + 1.0 s, so whenever the 10 Hz tick landed in that window
+  (about the response latency) the deadline restarted, without bound. Observed: T5 2.096 s; F3
+  escalation 1.1 / 2.1 / 3.1 / 5.1 s.
+- The supervisor had the same pattern: `tick()` re-requests while the gate does not list the
+  watchdog source, and `StopAck.begin()` cleared `response_time`.
+- Fix: one retry policy for both writers (`stop_supervision.RetryPolicy`, §1.3): no request while a
+  response or an ownership acknowledgment is outstanding; at most 2 unanswered requests; after a
+  latched fault at most 5 consecutive protective stop retries, re-armed only by new gate evidence.
+  Deadlines and acceptance criteria are unchanged.
+- Validation (`validation/f5_retry_deadline_20261214/`): fake-clock tests
+  `test/test_f5_retry_deadline.py` (85 pass; 76 fail on d42ed8d); 4 new real-gate tests (supervisor
+  ownership fault 1.048 s after the response with one request, 6 requests then budget exhausted,
+  frozen gate peak 2 unanswered; coordinator 1.091 s); T5 ×10: 1.095–1.097 s, 10/10; T6 ×10:
+  10/10, F3 escalation 1.099–1.102 s after the context change; complete H1b (T1 ×10) 23/23; all
+  package tests 2216 pass.
 
 ---
 
 ## 12. Approval gates and remaining blockers
 
 Status of **H1b** (bench): executed on the development bench (section 11.2). Not clean:
-1. Finding F5 (ownership deadline restarted by the retry) caused one T5 and one T6/F3 failure in
-   four runs. It needs a reviewed fix and ≥ 3 consecutive passing runs of T5 and T6.
+1. Finding F5 (ownership deadline restarted by the retry): fixed in the working tree 2026-12-14
+   (§11.2); T5 and T6 10/10 each and the complete H1b 23/23 after the fix. Review and commit pending.
 2. Review and merge of this branch (A2). H1b ran on the user's instruction without the formal A2.
 
 Remaining blockers for **H2** (vehicle, motion-inhibited):
