@@ -12,6 +12,12 @@ behaviour.
   that makes the vehicle safer: while the ego speed exceeds ``h2.max_speed_mps`` (or is unknown) a
   new stop and every release are blocked (``block``), protective stops are sent anyway
   (``protective``), and in both cases a latched operator alarm ``h2_speed_lock`` is raised.
+* ``DbwInterlock`` (2026-12-19, XM1_DBW_FINDINGS.md; same principle as the H2 lock): the DBW must be verified
+  disabled on all three Raptor reports (brake, accelerator pedal, steering: ``enabled`` false, no fault flag,
+  each report at most ``dbw_report_max_age_s`` old). Otherwise arming is refused, and while armed a new stop
+  and every release are blocked (``block``), protective stops are sent anyway (``protective``), and a latched
+  operator alarm ``dbw_not_disabled`` is raised (test card A11: abort, press B). It never disarms and never
+  removes a stop: the operator and the safety driver recover. ``/vehicle/status/control_mode`` is not used (D13).
 * ``ContextAlarm`` (Y6): a latched, operator-acknowledged alarm when localization, trajectory or
   route, once fresh, becomes stale (``context_lost_<kind>``). It does not command a stop: without
   context the coordinator cannot decide a yield, so the alarm tells the operator (and the test
@@ -27,7 +33,17 @@ H2_MAX_SPEED_LIMIT_MPS = .5          # the H2 (stationary) lock may not be set a
 CONTEXT_KINDS = ('localization', 'trajectory', 'route')
 H2_SPEED_LOCK = 'h2_speed_lock'
 CONTEXT_LOST = {kind: 'context_lost_'+kind for kind in CONTEXT_KINDS}
-OPERATOR_ALARMS = (H2_SPEED_LOCK,) + tuple(CONTEXT_LOST.values())
+DBW_NOT_DISABLED = 'dbw_not_disabled'
+OPERATOR_ALARMS = (H2_SPEED_LOCK,) + tuple(CONTEXT_LOST.values()) + (DBW_NOT_DISABLED,)
+
+# Raptor DBW reports (raptor_dbw_msgs): report key -> (message type name, fault flags in that message).
+DBW_NAMESPACE = '/raptor_dbw_interface'
+DBW_REPORTS = dict(brake=('BrakeReport', ('fault_brake_system',)),
+                   accelerator_pedal=('AcceleratorPedalReport', ('fault_accel_pedal_system', 'fault_ch1', 'fault_ch2')),
+                   steering=('SteeringReport', ('fault_steering_system',)))
+DBW_REPORT_MAX_AGE_S = 'dbw_report_max_age_s'
+DBW_REPORT_MAX_AGE_LIMIT_S = 1.0     # the vehicle profile may not accept older reports than this
+DBW_DISABLED, DBW_ENABLED, DBW_UNKNOWN = 'DBW DISABLED', 'DBW ENABLED OR FAULT: ABORT (A11)', 'DBW UNKNOWN: do not arm (P4)'
 
 HIL_TRIGGER_WITHOUT_AUTONOMOUS = 'hil_trigger_without_autonomous'
 HIL_INTEGRATION_NOTE = 'HIL integration mode: AUTONOMOUS not required; no physical effect only while the DBW is not enabled'
@@ -46,7 +62,9 @@ DEFAULTS = {'arming.enabled': False, 'arming.window_s': 300.,
             # H2 software-integration mode (decision 2026-12-19, B-A option 1): an ARMED encounter from the reserved
             # synthetic station may trigger the stop without AUTONOMOUS. Default false; only vehicle_hil_stop_only
             # sets it, any other profile refuses to start with it (deployment.py). Release rules are unchanged.
-            HIL_TRIGGER_WITHOUT_AUTONOMOUS: False}
+            HIL_TRIGGER_WITHOUT_AUTONOMOUS: False,
+            # DBW interlock (decision 2026-12-19): default off; only vehicle_hil_stop_only enables it.
+            'dbw_interlock.enabled': False, 'dbw_interlock.namespace': DBW_NAMESPACE, DBW_REPORT_MAX_AGE_S: .5}
 
 
 def _positive(value, name):
@@ -148,6 +166,79 @@ class H2Lock:
                     blocking=self.block(now, latch=False) or None, alarm=self.latched)
 
 
+class DbwInterlock:
+    """The DBW must be verified disabled (three Raptor reports). Monotonic clock. No ROS."""
+
+    def __init__(self, max_age_s, available=True):
+        self.max_age_s = _positive(max_age_s, DBW_REPORT_MAX_AGE_S)
+        self.available = available   # False: raptor_dbw_msgs not importable -> never verified (fail closed)
+        self.reports = {}            # key -> dict(enabled, faults, t)
+        self.latched = None          # dict(since, detail)
+
+    def observe(self, key, msg, now):
+        faults = [f for f in DBW_REPORTS[key][1] if bool(getattr(msg, f, False))]
+        self.reports[key] = dict(enabled=bool(getattr(msg, 'enabled', False)), faults=faults, t=now)
+
+    def problems(self, now):
+        """Every reason the DBW is not verified disabled (empty = verified disabled)."""
+        if not self.available:
+            return ['raptor_dbw_msgs not installed']
+        out = []
+        for key in DBW_REPORTS:
+            r = self.reports.get(key)
+            if r is None:
+                out.append(f'{key} report missing')
+                continue
+            if r['enabled']:
+                out.append(f'{key} ENABLED')
+            if r['faults']:
+                out.append(f'{key} fault '+','.join(r['faults']))
+            if now-r['t'] > self.max_age_s:
+                out.append(f'{key} report {now-r["t"]:.2f} s old > {DBW_REPORT_MAX_AGE_S} {self.max_age_s:g}')
+        return out
+
+    def verdict(self, now):
+        problems = self.problems(now)
+        if not problems:
+            return DBW_DISABLED
+        if any(r['enabled'] or r['faults'] for r in self.reports.values()):
+            return DBW_ENABLED
+        return DBW_UNKNOWN
+
+    def block(self, now, latch=True):
+        """Why NEW behaviour (arming, a new stop, a release) must not start ('' = DBW verified disabled).
+        Latches the alarm unless ``latch`` is False (status and arming-precondition queries never latch)."""
+        problems = self.problems(now)
+        if not problems:
+            return ''
+        detail = '; '.join(problems)
+        if latch and self.latched is None:
+            self.latched = dict(since=round(now, 3), detail=detail)
+        return detail
+
+    def protective(self, now):
+        """A protective stop is NEVER blocked; the alarm latches if the DBW is not verified disabled."""
+        why = self.block(now, latch=False)
+        if why and self.latched is None:
+            self.latched = dict(since=round(now, 3), detail='protective stop sent while '+why)
+        return why
+
+    def acknowledge(self, now):
+        """Clears the alarm only while the DBW is verified disabled again (after B)."""
+        why = self.block(now, latch=False)
+        if why:
+            return False, 'DBW not verified disabled: '+why
+        self.latched = None
+        return True, ''
+
+    def status(self, now):
+        return dict(verdict=self.verdict(now), blocking=self.block(now, latch=False) or None, alarm=self.latched,
+                    max_age_s=self.max_age_s,
+                    reports={k: None if r is None else dict(enabled=r['enabled'], faults=r['faults'],
+                                                            age_s=round(now-r['t'], 2))
+                             for k, r in ((k, self.reports.get(k)) for k in DBW_REPORTS)})
+
+
 class ContextAlarm:
     """Y6: latched alarm when a context input that was fresh becomes stale."""
 
@@ -191,15 +282,19 @@ def periodic_due(now, last, period, tick):
     return now-last >= period-tick/2.
 
 
-def dispatch_block(*, stop, armed, encounter_armed, h2_block):
+def dispatch_block(*, stop, armed, encounter_armed, h2_block, dbw_block=''):
     """Why set_stop(``stop``) must not be sent ('' = it may).
     - A stop of an encounter that already placed its stop (``encounter_armed``) is protective: it is never
-      blocked, neither by the H2 lock nor by an expired arming window (the caller raises the H2 alarm).
-    - A NEW stop and every release start new behaviour: blocked by the H2 lock, and they need an open window."""
+      blocked, neither by the H2 lock, the DBW interlock nor an expired arming window (the caller raises the
+      alarms).
+    - A NEW stop and every release start new behaviour: blocked by the H2 lock and by the DBW interlock, and
+      they need an open window."""
     if stop and encounter_armed:
         return ''
     if h2_block:
         return 'H2 lock: '+h2_block
+    if dbw_block:
+        return 'DBW interlock: '+dbw_block
     if armed:
         return ''
     return 'not armed (operator arming window closed)'

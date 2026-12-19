@@ -2,12 +2,30 @@
 
 **REQUIRES VEHICLE TEAM REVIEW — not deployable until approved. DRAFT for review; not an authorization.**
 
+Revision 2026-12-19d (DBW interlock; finding IDs renamed):
+
+- **P4, A11 and §2a are now enforced by software as well as by procedure.** The coordinator's DBW interlock
+  (`dbw_interlock`, `vehicle_hil_stop_only` only) reads the three Raptor reports (subscribe only). It follows
+  the same principle as the H2 lock: a lock blocks *starting* new behaviour and never blocks a safety action.
+  - `arm` is **refused** unless the DBW is verified disabled: all three reports present, `enabled: false`, no
+    fault flag, each at most `dbw_report_max_age_s` (0.5 s) old. The reason is shown in the reply, in the
+    status (`last_refusal`), on the station and in the observer.
+  - If the DBW becomes enabled, faulted or unknown **while armed**, the coordinator sends **no new stop and no
+    release** and latches the alarm `dbw_not_disabled`; the observer shows the A11 banner.
+  - **Protective stops are never blocked:** the coordinator re-sending its own existing stop, and every
+    supervisor stop.
+  - **No automatic disarm and no automatic stop removal.** The operator and the safety driver recover (A11).
+- The finding IDs are renamed to avoid a clash with HIL_VALIDATION.md: D4 → **D12** (no `/vehicle/engage`
+  publisher), D5 → **D13** (`control_mode` not a DBW indicator).
+- The procedure is unchanged and still required: the software lock does not replace the safety driver or the
+  B button.
+
 Revision 2026-12-19c (after the vehicle team's read-only XM1 answers, validation
 `arch_c_20261218/XM1_DBW_FINDINGS.md`):
 
 - **The precondition is now "DBW not enabled", not "MANUAL"** (P4). It is checked before arming and monitored
   for the whole session through the `enabled` flags of the three Raptor reports, shown by the station and the
-  observer. `/vehicle/status/control_mode` is **not** used for this (D5).
+  observer. `/vehicle/status/control_mode` is **not** used for this (D13).
 - **"No physical effect" is a code-verified fact, conditional on the DBW being disabled** (XM1 Q1). It is no
   longer an assumption:
   - `raptor_dbw_interface` always forwards the gate's command, whatever Autoware's operation mode;
@@ -50,13 +68,13 @@ outside an isolated bench domain. The card describes what a reviewed H2 session 
     trigger the DBW override.
   - It is also the vehicle team's procedural decision (Q4). Technically the transition manager would not block
     an engage with our stop held, and the stop would hold from the first gate cycle (bench G4).
-  - Autoware's engage does not reach the DBW at all on XM1 (D4): only the E button enables the DBW.
+  - Autoware's engage does not reach the DBW at all on XM1 (D12): only the E button enables the DBW.
 - **H2 lock principle:** the lock blocks *starting* new behaviour (a new stop, any release) while the speed is
   above 0.5 m/s or unknown. It never blocks a protective stop. Either way the alarm `h2_speed_lock` is raised and
   abort rule A2 applies.
 - **Not in scope:** any physical braking effect (H2b), moving tests and the automatic release (H3), pull-over,
   velocity limits, routes, operation-mode changes.
-- **Open:** D1, D3, D4 and D5 remain unresolved physical actuation concerns (D4 and D5 found 2026-12-19; none
+- **Open:** D1, D3, D12 and D13 remain unresolved physical actuation concerns (D12 and D13 found 2026-12-19; none
   changes H2 while the DBW stays disabled, and no Raptor change is made). F6, F7 and F11 remain open (ARCH_C.md
   §5). Publisher identity validation is not resolved.
 
@@ -65,9 +83,9 @@ outside an isolated bench domain. The card describes what a reviewed H2 session 
 | # | Precondition | Evidence |
 |---|---|---|
 | P1 | Vehicle team approval of this card, of PARTICIPANTS_DOMAIN5.md, of GATE_MANUAL_MODE.md and of the profile revision (commit id) | Signed record |
-| P2 | **D1/D3/D4/D5 disposition** by the vehicle team for H2. GATE_MANUAL_MODE.md Q1, Q2 and Q4 are **answered** (XM1_DBW_FINDINGS.md, 2026-12-19): no physical effect while the DBW is disabled (Q1); the XM1 mode values (Q2); no engage during H2 (Q4). Still needed: the vehicle team's signed disposition that D1/D3/D4/D5 are acceptable for H2 *because the DBW stays disabled*. The New Eagle answers are not needed for H2 (they are for H2b/H3) | Findings document + signed disposition |
+| P2 | **D1/D3/D12/D13 disposition** by the vehicle team for H2. GATE_MANUAL_MODE.md Q1, Q2 and Q4 are **answered** (XM1_DBW_FINDINGS.md, 2026-12-19): no physical effect while the DBW is disabled (Q1); the XM1 mode values (Q2); no engage during H2 (Q4). Still needed: the vehicle team's signed disposition that D1/D3/D12/D13 are acceptable for H2 *because the DBW stays disabled*. The New Eagle answers are not needed for H2 (they are for H2b/H3) | Findings document + signed disposition |
 | P3 | **Even though no physical effect is expected:** vehicle stationary, **in park**, parking brake applied, wheels chocked; **safety driver in the seat** for the whole session; area clear | Checklist |
-| P4 | **The DBW is not enabled, for the whole session.** Verified before `arm`, and monitored throughout, through `/raptor_dbw_interface/{brake,accelerator_pedal,steering}_report`: `enabled: false` on **all three**, no fault flag, every report fresh (station/observer: `DBW DISABLED`). **Do not rely on `/vehicle/status/control_mode`**: it can report AUTONOMOUS before the DBW is enabled, and MANUAL is no proof either (D5). Autoware not engaged (Q4). Autoware in the configuration the vehicle team approved for H2. No Autoware, Raptor, CAN or DDS configuration changed by this project | Station `status`: `dbw.verdict == "DBW DISABLED"`, recorded before `arm` and after each scenario; vehicle team |
+| P4 | **The DBW is not enabled, for the whole session.** Verified before `arm`, and monitored throughout, through `/raptor_dbw_interface/{brake,accelerator_pedal,steering}_report`: `enabled: false` on **all three**, no fault flag, every report fresh (station/observer: `DBW DISABLED`). **Do not rely on `/vehicle/status/control_mode`**: it can report AUTONOMOUS before the DBW is enabled, and MANUAL is no proof either (D13). Autoware not engaged (Q4). Autoware in the configuration the vehicle team approved for H2. No Autoware, Raptor, CAN or DDS configuration changed by this project | Station `status`: `dbw.verdict == "DBW DISABLED"`, recorded before `arm` and after each scenario; vehicle team |
 | P5 | Exactly 3 new participants planned (coordinator, supervisor, station), per PARTICIPANTS_DOMAIN5.md; the coordinator publishes the compact status only (detailed status off) | Pre-session graph snapshot |
 | P6 | Localization, trajectory and route are published and fresh (Y6 needs all three seen fresh before arming) | `status`: `context_stale == []` |
 | P7 | `vehicle_cmd_gate` `is_stopped` comes from a single trusted publisher and lists no source | `status`: `gate_sources == []` |
@@ -76,7 +94,7 @@ outside an isolated bench domain. The card describes what a reviewed H2 session 
 | P10 | Rehearsed on the bench with the same commit, profile and station, with the plant **not** in AUTONOMOUS (`ARCH_C_PLANT_MODE=STOP`; validation `h2_bench_integ/`) | Bench log |
 | P11 | Decided 2026-12-19: option (a), no automatic release in H2 | This card |
 | P12 | **HIL integration mode visible:** after `arm`, `status` shows the integration note (station and observer) | Station output |
-| P13 | **DBW monitor live:** the station shows the three Raptor reports (topic namespace confirmed by the vehicle team; `--dbw-namespace` if not `/raptor_dbw_interface`), each with an age < 1 s. `raptor_dbw_msgs` is installed where the station runs (otherwise the station shows `raptor_dbw_msgs not installed` and UNKNOWN: the session does not start) | Station output |
+| P13 | **DBW monitor and interlock live:** the station and the coordinator both show the three Raptor reports (topic namespace confirmed by the vehicle team: profile `dbw_interlock.namespace`, station `--dbw-namespace`, default `/raptor_dbw_interface`), each at most 0.5 s old, and the coordinator's interlock verdict `DBW DISABLED`. `raptor_dbw_msgs` is installed where both run. Without it the coordinator refuses every `arm` ("raptor_dbw_msgs not installed") and the session does not start | Station output (`dbw` block and `coordinator.dbw_interlock`) |
 
 ## 2. Start and arming
 
@@ -87,8 +105,9 @@ outside an isolated bench domain. The card describes what a reviewed H2 session 
    - Do not pass `bench_h2_override_mps` or `bench_status_detail`: both are bench-only and refused outside an
      isolated domain.
 2. Start the station (third process): `ros2 run cuip_v2x_emergency_yield hil_test_station --status-socket <path>`.
-   - It subscribes (best effort, publishes nothing) to the three Raptor reports for the DBW monitor. The monitor
-     is display only: it does not block `arm` or any other command. The operator checks it.
+   - It subscribes (best effort, publishes nothing) to the three Raptor reports for the DBW monitor (display).
+     The enforcement is in the coordinator (DBW interlock); the station also shows the coordinator's verdict and
+     its last arming refusal.
    - Optionally, start the observer GUI on the same machine: `vehicle_test_arch_c_observer --status-socket <path>`.
      It is read-only and not a participant.
 3. `status`. Check all of the following:
@@ -99,19 +118,27 @@ outside an isolated bench domain. The card describes what a reviewed H2 session 
    - gate sources `[]`;
    - the integration note shown (Autoware not AUTONOMOUS);
    - **`dbw`: verdict `DBW DISABLED`; brake, accelerator_pedal and steering each `enabled false`, `faults []`,
-     age < 1 s; `seen_this_session []`** (P4). If it shows UNKNOWN or ENABLED: do not arm.
-4. `arm`. Expect `armed for 300 s`. If it is refused, the message names the failing precondition: fix it or end
+     age ≤ 0.5 s; `seen_this_session []`; `coordinator.dbw_interlock` verdict `DBW DISABLED`** (P4). If it shows UNKNOWN or ENABLED: do not arm (the coordinator would refuse anyway).
+4. `arm`. Expect `armed for 300 s`. A DBW that is not verified disabled refuses it, for example
+   `arming refused: DBW not verified disabled: steering report missing`. If it is refused, the message names the
+   failing precondition: fix it or end
    the session. Do not work around it.
 5. The window closes by itself after 300 s, or with `disarm`. Re-arm only after `status` is clean.
 
 ## 2a. DBW (E/B button) procedure
 
 - **Nobody presses the E (enable) button during H2.** On XM1 the E button is the only way the DBW is enabled
-  (D4): Autoware's engage never reaches the DBW.
+  (D12): Autoware's engage never reaches the DBW.
 - **The safety driver keeps a hand near the B (disable) button** for the whole session.
 - Before `arm` and after every scenario, the operator reads the station's `dbw` block aloud: "DBW disabled, three
   reports, no faults".
 - If the DBW becomes enabled for any reason, or any report shows a fault: **A11**.
+- **Software enforcement (rev. 2026-12-19d):** the coordinator refuses `arm` unless the DBW is verified disabled.
+  While armed, a DBW that becomes enabled, faulted or unknown blocks new stops and releases, raises
+  `dbw_not_disabled` and makes the observer show the A11 banner. Protective stops still go out, and nothing is
+  disarmed or removed automatically.
+  - On the vehicle only the accept path can be shown, because the DBW is never enabled in H2.
+  - The refuse and block paths are bench evidence: `h2_bench` H2-9 to H2-12 with fake Raptor reports.
 
 ## 3. Scenarios (vehicle in park, DBW not enabled, Autoware not engaged; no automatic release)
 
@@ -151,7 +178,7 @@ Both are recorded, not treated as failures.
 | A8 | Any own source removed without R1/R2 (an unexpected release) | ABORT; record as a finding |
 | **A9** | **Autoware engaged (AUTONOMOUS) during the session for any reason** | ABORT. If our stop is held, **do not run R1**: on the bench, the release lets the plan move the vehicle at once (GATE_MANUAL_MODE.md G3c). The vehicle team disengages first, then R1 |
 | A10 | The integration note is missing while Autoware is not in AUTONOMOUS, or present while it is | ABORT; investigate (status/mode mismatch). The note is about Autoware's mode only; it says nothing about the DBW state, which is P4/A11 |
-| **A11** | **Any of the three Raptor reports shows `enabled: true`, or any DBW fault flag** (station/observer banner `DBW ENABLED OR FAULT: ABORT`). Also: the DBW state becomes UNKNOWN during the session (a report missing or older than 1 s) | ABORT; the safety driver presses **B** and takes control. The code-verified "no physical effect" (Q1) no longer holds while the DBW is enabled. **Do not run R1 until the DBW is disabled again** and the station shows `DBW DISABLED` on all three reports (a release while enabled could let a command through). If the state is only UNKNOWN: hold, inject stop, disarm, and run R1 only after the reports are back and disabled. Record as a finding; the station keeps a per-session record (`seen_this_session`) |
+| **A11** | **Any of the three Raptor reports shows `enabled: true`, or any DBW fault flag** (station/observer banner `DBW ENABLED OR FAULT: ABORT`; while armed also the coordinator alarm `dbw_not_disabled` and the observer's A11 banner). Also: the DBW state becomes UNKNOWN during the session (a report missing or older than 0.5 s) | ABORT. The coordinator already sends no new stop or release; its protective stops and the supervisor's continue, and it stays armed (no automatic disarm) until the operator disarms; the safety driver presses **B** and takes control. The code-verified "no physical effect" (Q1) no longer holds while the DBW is enabled. **Do not run R1 until the DBW is disabled again** and the station shows `DBW DISABLED` on all three reports (a release while enabled could let a command through). If the state is only UNKNOWN: hold, inject stop, disarm, and run R1 only after the reports are back and disabled. After B, `ack` clears `dbw_not_disabled` (refused while the DBW is not verified disabled). Record as a finding; the station keeps a per-session record (`seen_this_session`) |
 
 ## 5. Operator recovery
 

@@ -61,6 +61,13 @@ The pre-split figures are in `participants_after_fix/`.
 | `/v2x/emergency_yield/supervisor/status` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 |
 | `/v2x/emergency_yield/supervisor/heartbeat` | std_msgs/String | RELIABLE, VOLATILE, 10 |
 | `/v2x_hil/observations/bsm`, `/v2x_hil/observations/srm` | std_msgs/String | BEST_EFFORT, VOLATILE, 20 |
+| `/raptor_dbw_interface/brake_report`, `/accelerator_pedal_report`, `/steering_report` (namespace `dbw_interlock.namespace`) | raptor_dbw_msgs/BrakeReport, AcceleratorPedalReport, SteeringReport | BEST_EFFORT, VOLATILE, 1 (**added 2026-12-19, the DBW interlock: subscribe only**) |
+
+**DBW interlock (2026-12-19).** The coordinator reads only `enabled` and the fault flags of the three reports,
+to refuse arming and block new stops while the DBW is not verified disabled (H2_TEST_CARD.md P4/A11). It
+publishes nothing to any Raptor topic. It adds a second reader (after the station's) to each of three existing
+Raptor topics; the participant count is unchanged. Received bandwidth is not measured; at an assumed 50 Hz per
+report it is about 10–15 KB/s (vehicle team to confirm the rates).
 
 **The operational OBU SRM/BSM topics are not subscribed.** Start is refused unless both inputs are under
 `/v2x_hil/` and the only station is `0xF0000001`. The probe found no operational `/v2x` topic.
@@ -118,7 +125,7 @@ The pre-split figures are in `participants_after_fix/`.
     GUI show them, with the verdict `DBW DISABLED` only when all three reports are fresh (< 1 s), not enabled
     and fault-free; otherwise `DBW UNKNOWN: do not arm` or `DBW ENABLED OR FAULT: ABORT (A11)`. It keeps a
     per-session record of any enabled/fault report.
-  - It does not use `/vehicle/status/control_mode` (D5). It is display only: it gates no command.
+  - It does not use `/vehicle/status/control_mode` (D13). It is display only: it gates no command.
   - Namespace `--dbw-namespace` (default `/raptor_dbw_interface`; the vehicle team confirms the topic names).
   - Best effort, depth 1: compatible with Raptor's reliable publishers. A best-effort reader sends no
     acknowledgments, so Raptor's writers do no resends for it. It adds one reader to each of three existing

@@ -101,7 +101,7 @@ Answers: `validation/arch_c_20261218/XM1_DBW_FINDINGS.md` §1 (vehicle team, rea
        `is_autonomous_mode_available: false`;
      - `/control/current_gate_mode` 0 (AUTO): the gate's source selection, not vehicle autonomy;
      - `/autoware/engage`: no message within 3 s (event-driven);
-     - `/vehicle/engage`: **0 publishers** (finding D4).
+     - `/vehicle/engage`: **0 publishers** (finding D12).
    - This matches the bench set-up of §1 (STOP, control disabled), so G1–G5 apply to that vehicle state.
 3. **Q3:** on a MANUAL→AUTONOMOUS transition with our stop held, does the DBW hold the vehicle with the gate's
    transition-filtered command (velocity 0, deceleration limited to about 1.0 m/s²)? This is part of D1.
@@ -118,7 +118,7 @@ Answers: `validation/arch_c_20261218/XM1_DBW_FINDINGS.md` §1 (vehicle team, rea
 
 New findings from the same inspection (no Raptor change; ARCH_C.md §5):
 
-- **D4:** `/vehicle/engage` has no publisher, so Autoware's engage/disengage never reaches the DBW; only the
+- **D12:** `/vehicle/engage` has no publisher, so Autoware's engage/disengage never reaches the DBW; only the
   E/B buttons and driver override enable or disable it.
-- **D5:** `/vehicle/status/control_mode` can report AUTONOMOUS before the DBW is enabled, so it is not a
+- **D13:** `/vehicle/status/control_mode` can report AUTONOMOUS before the DBW is enabled, so it is not a
   reliable "DBW disabled" indicator.

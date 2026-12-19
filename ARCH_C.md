@@ -69,6 +69,23 @@ existing profile was changed; `test_existing_profiles_are_unchanged` checks this
   - It makes H2 a software-integration test with the DBW not enabled (formerly worded "in MANUAL"; see
     XM1_DBW_FINDINGS.md and H2_TEST_CARD.md P4). GATE_MANUAL_MODE.md records the bench
     behaviour of the real gate in that mode.
+- **DBW interlock** (decided 2026-12-19, after XM1_DBW_FINDINGS.md; `hil_safety.DbwInterlock`, `dbw_interlock.*`,
+  `dbw_report_max_age_s` 0.5 s). Default off; only this profile enables it, and its invariants refuse to start
+  without it or with a max age outside (0, 1] s.
+  - **Input:** the coordinator subscribes (best effort, nothing published) to
+    `/raptor_dbw_interface/{brake,accelerator_pedal,steering}_report`. "Verified disabled" means all three
+    present, `enabled: false`, no fault flag, each at most 0.5 s old. `control_mode` is not used (D13).
+  - **Principle (as the H2 lock):** a lock blocks *starting* new behaviour and never blocks a safety action.
+    - `arm` is refused unless the DBW is verified disabled; the reason is in the reply and in the status
+      `last_refusal`.
+    - While armed, a DBW that becomes enabled, faulted or unknown blocks a new stop and every release, and
+      latches the operator alarm `dbw_not_disabled` (shown by the supervisor and the observer as A11).
+    - Protective stops are never blocked: the coordinator re-sending its own existing stop, and every
+      supervisor stop. The supervisor does not read the interlock at all.
+    - No automatic disarm, no automatic stop removal. `acknowledge_alarms` clears the alarm only once the DBW is
+      verified disabled again.
+  - Without `raptor_dbw_msgs` the interlock never verifies, so every `arm` is refused (fail closed).
+  - Bench evidence: `h2_bench` H2-9 to H2-12 with fake Raptor reports (`validation/arch_c_20261218/fake_raptor.py`).
 - **Status split** (`status_split.py`; publishing only, no decision reads it; decided 2026-12-19):
   - `/v2x/emergency_yield/status` carries the **compact** status at 10 Hz, bounded to 1 KB (~0.85 KB
     nominal). It holds state, reason, the deciding track and τ, stop ownership, arming, alarms, faults, the
@@ -106,19 +123,17 @@ station is specific to the in-lane stop, except the H2 lock, which is stage-spec
 |---|---|
 | **D1** | Unresolved **physical actuation** concern. **Confirmed in the code on XM1** (XM1_DBW_FINDINGS.md, 2026-12-19): in velocity mode `raptor_dbw_interface` sends only `speed_cmd` (plus `accel_limit` 2.0 and the jerk limit); `longitudinal.acceleration` is never read; `decel_limit` and `decel_negative_jerk_limit` are never set, so CAN gets `SpeedModeDecelLim = 0` and `SpeedModeNegJerkLim = 0`; `max_decel` (5.0) is unused. **The gate's −1.5 m/s² never reaches the DBW**: the vehicle stops with the DBW's own speed-controller profile. Every −1.5 m/s² stopping-distance assumption is unvalidated. Needs New Eagle question (a) and the H2b measurement. |
 | **D3** | Unresolved. **Confirmed on the ROS side:** `raptor_dbw_interface` republishes the **last stored** command every 20 ms and increments the rolling counter every cycle; no command-age check exists on the ROS side, and `raptor_dbw_can`'s fault watchdog watches DBW faults, not command freshness. If Autoware or the gate dies while the DBW is enabled, the last speed request persists. Whether the ECU has its own timeout is unknown: New Eagle question (b). |
-| **D4** (new 2026-12-19) | Unresolved. **`/vehicle/engage` has no publisher on XM1**, so `global_enable` stays `true` and Autoware's engage/disengage **never reaches the DBW** (Autoware publishes `/autoware/engage`; looks like a remap mismatch). The DBW is enabled/disabled only by the E/B buttons and by driver override. There is no software path from Autoware to release the DBW. **No Raptor change** (out of scope). |
-| **D5** (new 2026-12-19) | Unresolved. `global_enable_active_` starts `true`, so `/vehicle/status/control_mode` can report AUTONOMOUS right after the node starts, before the DBW is enabled (not observed, possible by construction). **`control_mode` is not a reliable "DBW disabled" indicator**; H2 uses the three Raptor reports' `enabled` flags instead (H2_TEST_CARD.md P4/A11). No Raptor change. |
-| **D3 + D4 together** | **Hard blocker for H3 beyond creep speed.** While the DBW is enabled, no software component can make the DBW release, and nothing times out a stale command. F8 (gate down) or any Autoware crash during motion leaves only the safety driver. |
+| **D12** (new 2026-12-19) | Unresolved. **`/vehicle/engage` has no publisher on XM1**, so `global_enable` stays `true` and Autoware's engage/disengage **never reaches the DBW** (Autoware publishes `/autoware/engage`; looks like a remap mismatch). The DBW is enabled/disabled only by the E/B buttons and by driver override. There is no software path from Autoware to release the DBW. **No Raptor change** (out of scope). |
+| **D13** (new 2026-12-19) | Unresolved. `global_enable_active_` starts `true`, so `/vehicle/status/control_mode` can report AUTONOMOUS right after the node starts, before the DBW is enabled (not observed, possible by construction). **`control_mode` is not a reliable "DBW disabled" indicator**; H2 uses the three Raptor reports' `enabled` flags instead (H2_TEST_CARD.md P4/A11). No Raptor change. |
+| **D3 + D12 together** | **Hard blocker for H3 beyond creep speed.** While the DBW is enabled, no software component can make the DBW release, and nothing times out a stale command. F8 (gate down) or any Autoware crash during motion leaves only the safety driver. |
 | New Eagle questions | **(a)** What do `SpeedModeDecelLim = 0` and `SpeedModeNegJerkLim = 0` mean to the ECU (default, unlimited, or something else)? **(b)** Does the ECU have a command timeout independent of the rolling counter? Both open; to be asked by the vehicle team. |
 | **F6** | Open (gate restart identity / R1 recovery; see the H0 review). |
 | **F7** | Open. |
 | **F11** | For any **moving** test, see section 6. Not implemented. |
 | Publisher identity | Gate trust (7bccd21) checks the single trusted `is_stopped` publisher. Publisher identity validation is **not** fully resolved. |
 
-Source for D1, D3, D4 and D5: `validation/arch_c_20261218/XM1_DBW_FINDINGS.md` (vehicle team, read-only on XM1,
-2026-12-19). **Naming caution:** that document's D4/D5 are new items. `HIL_VALIDATION.md` §9.4 and the H0 review
-already use D4 (override, E/B buttons) and D5 (pedal mode not usable) for different development-copy findings;
-those stay as they are. In this document D4/D5 mean the XM1 findings.
+Source for D1, D3, D12 and D13: `validation/arch_c_20261218/XM1_DBW_FINDINGS.md` (vehicle team, read-only on
+XM1, 2026-12-19).
 
 ## 6. F11: release-validity options for moving tests (none implemented)
 
@@ -137,6 +152,23 @@ resumes, so a short motion remains possible. A real fix needs a validity check w
 | R-e | Operations | No moving test without a safety driver ready to brake. Speed-limited (H3) test card. | Procedural |
 
 ## 7. Validation (bench only; full matrix in `validation/arch_c_20261218/MATRIX.md`)
+
+- **DBW interlock (2026-12-19d), bench with fake Raptor reports** (`validation/arch_c_20261218/fake_raptor.py`):
+  - `h2_bench`, all checks, real profile, fixed build: **14/14 with the plant in AUTONOMOUS** and **14/14 in
+    STOP** (integration mode). Evidence: `h2_bench_dbw_fixed_auto/`, `h2_bench_dbw_fixed_stop/`. The existing
+    H2-1 to H2-8 are unchanged with the interlock on.
+  - H2-9: `arm` refused for all 8 conditions (each report enabled, a fault on each, a stale report, a missing
+    report), with the reason in the reply, the status and the station; accepted again after "B"; no refusal
+    latched an alarm.
+  - H2-10: DBW enabled while armed → alarm 0.06–0.08 s, no new stop, still armed, A11 banner in the observer.
+  - H2-11: stop held, DBW enabled → the stop is not removed; after a gate restart the coordinator re-sends its
+    own stop in 0.07–0.09 s.
+  - H2-12: stop held, DBW faulted, coordinator SIGSTOP → the supervisor's stop in 0.51–0.53 s.
+  - **Bench finding, fixed:** the first runs (`h2_bench_dbw_auto/`, `h2_bench_dbw_stop/`, 13/14) **crashed the
+    coordinator** when one process refused and then accepted `arm`. rclpy raises "Logger severity cannot be
+    changed between calls" when one call site logs at two severities; `on_arm` and `acknowledge_alarms` did
+    that since 989be2c. Fixed with one call site per severity, plus a regression test with the real rclpy
+    logger. The interlock only made the refuse-then-accept sequence common.
 
 - **Unit tests:** `test/test_arch_c.py` (92 after 2026-12-19). Full suite: 2332 passed, 1 skipped (11e72a6;
   2319 passed, 1 skipped on 3258337).
@@ -191,11 +223,11 @@ Nothing here authorizes a vehicle test.
 
 | Stage | What | Physical effect | Status |
 |---|---|---|---|
-| H0 | Read-only XM1 review | none | Done; baseline frozen 2026-12-14 (F6, D1/D3 open). 2026-12-19 follow-up (XM1_DBW_FINDINGS.md): GATE_MANUAL_MODE.md Q1, Q2, Q4 answered, Q3 partly (H2b); N3 resolved; D1 and D3 confirmed in the code; D4 and D5 found |
+| H0 | Read-only XM1 review | none | Done; baseline frozen 2026-12-14 (F6, D1/D3 open). 2026-12-19 follow-up (XM1_DBW_FINDINGS.md): GATE_MANUAL_MODE.md Q1, Q2, Q4 answered, Q3 partly (H2b); N3 resolved; D1 and D3 confirmed in the code; D12 and D13 found |
 | H1 / H1b | Bench validation on the development machine (real gate, simulated plant); C campaign and MATRIX.md | none | Done on the bench |
-| **H2** | **Software integration** on the real gate in domain 5. The vehicle is in park with **the DBW not enabled** (three Raptor report `enabled` flags, monitored by the station) and Autoware not engaged; HIL integration mode (`hil_trigger_without_autonomous`); every stop cleared by R1/R2 | **none, code-verified while the DBW is disabled (Q1)** | Card H2_TEST_CARD.md (draft, rev 2026-12-19c); not approved |
+| **H2** | **Software integration** on the real gate in domain 5. The vehicle is in park with **the DBW not enabled** (three Raptor report `enabled` flags; arming refused and new stops blocked otherwise by the coordinator's DBW interlock; shown by the station and observer) and Autoware not engaged; HIL integration mode (`hil_trigger_without_autonomous`); every stop cleared by R1/R2 | **none, code-verified while the DBW is disabled (Q1)** | Card H2_TEST_CARD.md (draft, rev 2026-12-19d); not approved |
 | **H2b** | **Physical brake effect** of a stop: closed area, very low speed, safety driver, coordinated with the vehicle team. Part 1: a normal Autoware stop (D1 reference). Part 2: our stop | yes: creep speed only | Outline below. Documentation only; nothing implemented |
-| H3 | First controlled physical encounter (ambulance from behind) at low speed on a closed course, including the operator-confirmed automatic release path | yes | Not started. **Hard blocker beyond creep speed: D3 + D4** (§8.2). Also needs a separate moving profile (not made), F11 (§6) and trigger margins re-derived from the H2b deceleration measurement (D1) |
+| H3 | First controlled physical encounter (ambulance from behind) at low speed on a closed course, including the operator-confirmed automatic release path | yes | Not started. **Hard blocker beyond creep speed: D3 + D12** (§8.2). Also needs a separate moving profile (not made), F11 (§6) and trigger margins re-derived from the H2b deceleration measurement (D1) |
 
 ### 8.1 H2b: physical brake effect (outline for the vehicle team; documentation only)
 
@@ -210,7 +242,7 @@ H2 showed only that the software integrates. H2b is the first stage where our st
 **Entry criteria (all):**
 
 1. H2 passed on the vehicle (H2_TEST_CARD.md §6, all criteria, signed). No open H2 finding.
-2. **D1/D3/D4/D5 disposition** in writing from the vehicle team. The code facts are known (XM1_DBW_FINDINGS.md,
+2. **D1/D3/D12/D13 disposition** in writing from the vehicle team. The code facts are known (XM1_DBW_FINDINGS.md,
    2026-12-19); the disposition is what is still needed:
    - **D1:** the gate's deceleration (−1.5 m/s², or ~−1.0 during the transition filter) **does not reach the
      DBW**. The DBW receives only a target speed and stops with its own closed-loop profile, with
@@ -219,10 +251,10 @@ H2 showed only that the software integrates. H2b is the first stage where our st
    - **D3:** the last command is republished with an advancing rolling counter; no staleness check on the ROS
      side. New Eagle question (b) answered, or the vehicle team accepts that at creep speed the safety driver is
      the only fallback (MATRIX.md F8).
-   - **D4:** Autoware's engage/disengage does not reach the DBW; only E/B and driver override do. The H2b card
+   - **D12:** Autoware's engage/disengage does not reach the DBW; only E/B and driver override do. The H2b card
      must say who presses E and when, and that **B (DBW disabled, all three reports `enabled: false`) comes
      before any R1**, because disengaging Autoware alone does not disable the DBW.
-   - **D5:** the DBW state is read from the three Raptor reports, never from `/vehicle/status/control_mode`.
+   - **D13:** the DBW state is read from the three Raptor reports, never from `/vehicle/status/control_mode`.
    - GATE_MANUAL_MODE.md Q1, Q2 and Q4 are answered; Q3 (standstill hold through a MANUAL→AUTONOMOUS
      transition) is measured here.
 3. Vehicle-team approval of an H2b card and of the **H2b profile file**, a separate reviewed file that does not
@@ -248,7 +280,7 @@ synthetic encounter from the station, armed. The coordinator places its stop thr
 
 - Before any R1, the safety driver presses **B** (DBW disabled, confirmed on all three reports) and Autoware is
   disengaged. R1 while engaged releases the vehicle to the plan (GATE_MANUAL_MODE.md G3c), and disengaging
-  Autoware alone does not disable the DBW (D4).
+  Autoware alone does not disable the DBW (D12).
 - Optional sub-case, only if the vehicle team agrees: the supervisor's protective stop, with the coordinator
   frozen at standstill.
 
@@ -276,7 +308,7 @@ synthetic encounter from the station, armed. The coordinator places its stop thr
   agreed time after the gate's stop output;
 - deceleration or jerk outside the agreed envelope, in either direction (too weak or too harsh);
 - any DBW fault or override, or any unexpected mode transition (DBW state from the three Raptor reports, not
-  from `control_mode`, D5);
+  from `control_mode`, D13);
 - motion after standstill while our stop is listed;
 - any coordinator or supervisor alarm or fault not caused by the run: speed lock, Y6, supervisor, stop path;
 - loss of localization;
@@ -286,16 +318,16 @@ synthetic encounter from the station, armed. The coordinator places its stop thr
 **Exit:** a written H2b report (measurements against the envelope, every abort explained, and the re-derived
 trigger margins), plus the vehicle team's decision whether H3 may be planned, and at what speed cap.
 
-### 8.2 H3: hard blocker D3 + D4
+### 8.2 H3: hard blocker D3 + D12
 
 While the DBW is enabled:
 
-- nothing in software can make the DBW release: Autoware's disengage never reaches it (D4);
+- nothing in software can make the DBW release: Autoware's disengage never reaches it (D12);
 - nothing times out a stale command: the last request is republished with an advancing rolling counter (D3),
   unless the ECU has its own timeout (New Eagle question (b)).
 
 So a gate failure (MATRIX.md F8) or an Autoware crash during motion leaves **only the safety driver**. **H3 beyond
-creep speed is blocked** until the vehicle team resolves D3 and D4: for example an ECU command timeout confirmed
+creep speed is blocked** until the vehicle team resolves D3 and D12: for example an ECU command timeout confirmed
 by New Eagle, or a reviewed Raptor/launch change that gives software a release path. This project makes no Raptor
 change. The findings limit this blocker to H3 beyond creep speed: in creep-speed H2b the safety driver is the
 planned fallback, which the vehicle team accepts or not in the H2b disposition (§8.1, entry 2).

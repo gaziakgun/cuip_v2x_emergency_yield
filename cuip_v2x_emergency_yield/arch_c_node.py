@@ -1,8 +1,14 @@
 """Architecture C additions to the yield node (ARCH_C.md). EXPERIMENTAL, branch feature/arch-c-native.
 
 REQUIRES VEHICLE TEAM REVIEW — not deployable until approved. Everything here is inactive unless the
-profile enables it (arming.enabled, h2.max_speed_mps > 0, context_alarm.enabled,
+profile enables it (arming.enabled, h2.max_speed_mps > 0, context_alarm.enabled, dbw_interlock.enabled,
 watchdog.supervisor_heartbeat_window_s > 0); only config/vehicle_hil_stop_only.yaml does.
+
+DBW interlock (dbw_interlock.enabled): the coordinator SUBSCRIBES (best effort, depth 1; it publishes nothing
+there) to the three Raptor reports {brake,accelerator_pedal,steering}_report under dbw_interlock.namespace.
+Arming is refused unless the DBW is verified disabled; while armed, a DBW that becomes enabled, faulted or
+unknown blocks new stops and releases (never a protective stop) and latches the alarm dbw_not_disabled. It
+never disarms and never removes a stop.
 
 Operator services (std_srvs/Trigger), created only with arming enabled:
   /v2x/emergency_yield/arm                 open the arming window (preconditions below)
@@ -24,13 +30,16 @@ class ArchCNodeMixin:
         self.arming = hs.Arming(p['arming.window_s']) if p['arming.enabled'] else None
         self.h2 = hs.H2Lock(p['h2.max_speed_mps'], p['h2.speed_timeout_s']) if p['h2.max_speed_mps'] > 0 else None
         self.context_alarm = hs.ContextAlarm() if p['context_alarm.enabled'] else None
+        self.dbw = None
+        if p.get('dbw_interlock.enabled', False) is True:
+            self.setup_dbw_interlock(p.get('dbw_interlock.namespace', hs.DBW_NAMESPACE), p[hs.DBW_REPORT_MAX_AGE_S])
         self.encounter_armed = False
         self.arch_c_events = []
         self.hil_integration_logged = False
         if p.get(hs.HIL_TRIGGER_WITHOUT_AUTONOMOUS, False) is True:
             self.get_logger().warn(hs.HIL_INTEGRATION_NOTE+': an ARMED encounter from the reserved station 0xF0000001 '
                                    'may trigger the stop while Autoware is not in AUTONOMOUS; release rules unchanged')
-        if self.arming is not None or self.h2 is not None:
+        if self.arming is not None or self.h2 is not None or getattr(self, 'dbw', None) is not None:
             self.adapter.dispatch_gate = self.arch_c_dispatch_block
         if self.arming is not None:
             from std_srvs.srv import Trigger
@@ -39,9 +48,30 @@ class ArchCNodeMixin:
             self.ack_alarm_service = self.create_service(Trigger, '/v2x/emergency_yield/acknowledge_alarms',
                                                          self.on_acknowledge_alarms)
 
+    def setup_dbw_interlock(self, namespace, max_age_s):
+        """Subscriptions only. Without raptor_dbw_msgs the interlock stays unverified (arming always refused)."""
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
+        try:
+            from raptor_dbw_msgs import msg as raptor
+        except ImportError:
+            raptor = None
+        self.dbw = hs.DbwInterlock(max_age_s, available=raptor is not None)
+        self.dbw_alarm_logged = False
+        if raptor is None:
+            self.get_logger().error('DBW interlock: raptor_dbw_msgs not installed; arming will always be refused')
+            return
+        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        base = namespace.rstrip('/')
+        for key, (name, _) in hs.DBW_REPORTS.items():
+            self.create_subscription(getattr(raptor, name), f'{base}/{key}_report',
+                                     lambda m, key=key: self.dbw.observe(key, m, time.monotonic()), qos)
+        self.get_logger().warn(f'DBW interlock on: {base}/{{brake,accelerator_pedal,steering}}_report, '
+                               f'max age {max_age_s:g} s (subscribe only)')
+
     @property
     def arch_c_enabled(self):
-        return self.arming is not None or self.h2 is not None or self.context_alarm is not None
+        return (self.arming is not None or self.h2 is not None or self.context_alarm is not None
+                or getattr(self, 'dbw', None) is not None)
 
     # ------------------------------------------------------------ inputs per tick
     def context_freshness(self, now):
@@ -62,6 +92,12 @@ class ArchCNodeMixin:
             self.h2.observe(mono, math.hypot(v.x, v.y))
         if self.h2 is not None and self.arming_active(mono):
             self.h2.block(mono)      # latches the alarm while armed: overspeed or unknown speed (abort rule)
+        if getattr(self, 'dbw', None) is not None and self.arming_active(mono):
+            was = self.dbw.latched
+            why = self.dbw.block(mono)   # latches while armed: DBW enabled, faulted or unknown (abort rule A11)
+            if why and was is None:
+                self.get_logger().error(f'ALARM {hs.DBW_NOT_DISABLED}: {why}. A11: abort, safety driver presses B; '
+                                        'no new stop or release is sent, protective stops still are; still armed')
         if self.context_alarm is not None:
             for name in self.context_alarm.update(mono, fresh):
                 self.get_logger().error(f'ALARM {name}: the coordinator can no longer decide a yield; '
@@ -98,7 +134,14 @@ class ArchCNodeMixin:
         mono = time.monotonic()
         armed = self.arming.armed(mono) if self.arming else True
         protective = bool(stop and self.encounter_armed)
-        h2 = ''
+        h2, dbw = '', ''
+        if getattr(self, 'dbw', None) is not None:
+            if protective:
+                lock = self.dbw.protective(mono)
+                if lock:
+                    self.get_logger().error(f'DBW ALARM: protective stop sent while {lock}; A11 applies')
+            else:
+                dbw = self.dbw.block(mono, latch=armed)
         if self.h2 is not None:
             if protective:
                 # Reasserting a stop already placed: never blocked; alarm if the lock condition holds.
@@ -109,7 +152,8 @@ class ArchCNodeMixin:
                 # New behaviour (a new stop or a release): blocked; the alarm latches only if the request
                 # would otherwise have been sent (armed).
                 h2 = self.h2.block(mono, latch=armed)
-        why = hs.dispatch_block(stop=stop, armed=armed, encounter_armed=self.encounter_armed, h2_block=h2)
+        why = hs.dispatch_block(stop=stop, armed=armed, encounter_armed=self.encounter_armed, h2_block=h2,
+                                dbw_block=dbw)
         if not why and stop and self.arming is not None:
             self.encounter_armed = True
         return why
@@ -121,6 +165,8 @@ class ArchCNodeMixin:
             names += sorted(self.context_alarm.latched)
         if self.h2 is not None and self.h2.latched is not None:
             names.append(hs.H2_SPEED_LOCK)
+        if getattr(self, 'dbw', None) is not None and self.dbw.latched is not None:
+            names.append(hs.DBW_NOT_DISABLED)
         return names
 
     def arch_c_release_ok(self):
@@ -160,6 +206,7 @@ class ArchCNodeMixin:
                     context=self.context_alarm.status() if self.context_alarm else None,
                     alarms=self.arch_c_alarms(), dispatch_blocked=self.adapter.dispatch_blocked or None,
                     supervisor_heartbeat_fresh=self.supervisor.heartbeat_fresh(mono),
+                    dbw=self.dbw.status(mono) if getattr(self, 'dbw', None) is not None else None,
                     integration=self.hil_integration_status())
 
     # ------------------------------------------------------------ operator services
@@ -176,6 +223,9 @@ class ArchCNodeMixin:
         h2 = self.h2.block(mono, latch=False) if self.h2 is not None else ''
         if h2:
             why.append('H2 lock: '+h2)
+        dbw = self.dbw.block(mono, latch=False) if getattr(self, 'dbw', None) is not None else ''
+        if dbw:
+            why.append('DBW not verified disabled: '+dbw)
         if self.p['watchdog.enabled'] and not self.supervisor.usable_for_release(mono):
             why.append('supervisor not usable (alive, no alarm, fresh heartbeat)')
         if self.adapter.outcome_unknown:
@@ -185,7 +235,12 @@ class ArchCNodeMixin:
     def on_arm(self, request, response):
         mono = time.monotonic()
         response.success, response.message = self.arming.arm(mono, self.arm_refusal(mono))
-        (self.get_logger().warn if response.success else self.get_logger().error)('arm: '+response.message)
+        # One call site per severity: rclpy raises 'Logger severity cannot be changed between calls' if a single
+        # call site logs with different severities (a refused, then an accepted arm crashed the node on the bench).
+        if response.success:
+            self.get_logger().warn('arm: '+response.message)
+        else:
+            self.get_logger().error('arm: '+response.message)
         return response
 
     def on_disarm(self, request, response):
@@ -207,7 +262,14 @@ class ArchCNodeMixin:
             done, why = self.h2.acknowledge(mono)
             ok &= done
             notes.append('H2 alarm cleared' if done else why)
+        if getattr(self, 'dbw', None) is not None and self.dbw.latched is not None:
+            done, why = self.dbw.acknowledge(mono)
+            ok &= done
+            notes.append('DBW alarm cleared' if done else why)
         response.success = ok
         response.message = '; '.join(notes) or 'no latched alarm'
-        (self.get_logger().warn if ok else self.get_logger().error)('acknowledge_alarms: '+response.message)
+        if ok:                                       # one call site per severity (see on_arm)
+            self.get_logger().warn('acknowledge_alarms: '+response.message)
+        else:
+            self.get_logger().error('acknowledge_alarms: '+response.message)
         return response

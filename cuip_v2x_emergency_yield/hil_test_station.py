@@ -22,8 +22,10 @@ publisher exists on that topic. It never touches operational /v2x topics.
 DBW monitor (XM1_DBW_FINDINGS.md §4, test card P4/A11): the station SUBSCRIBES (best effort, nothing is
 published) to the three Raptor reports {brake,accelerator_pedal,steering}_report under --dbw-namespace
 (default /raptor_dbw_interface) and shows each report's `enabled` flag and fault flags. "DBW DISABLED" needs all
-three reports fresh with enabled false and no fault; /vehicle/status/control_mode is deliberately not used (D5).
-Display only: it does not gate any command. Without raptor_dbw_msgs installed (the bench) it reports UNKNOWN.
+three reports fresh (<= 0.5 s, the coordinator's default dbw_report_max_age_s) with enabled false and no fault;
+/vehicle/status/control_mode is deliberately not used (D13). The station's view is for display; the
+enforcement is the COORDINATOR's DBW interlock (arming refused, new stops blocked: hil_safety.DbwInterlock),
+whose verdict and the last arming refusal the station also shows. Without raptor_dbw_msgs: UNKNOWN.
 
 --status-socket PATH: a read-only status stream (JSON lines, 2 Hz) for an observer GUI; anything a client
 sends is ignored. The GUI therefore needs no DDS participant of its own.
@@ -49,6 +51,7 @@ from std_srvs.srv import Trigger
 from .deployment import HIL_STATION_ID, HIL_TOPIC_PREFIX, VEHICLE_HIL_REVIEW_NOTE
 from .reset_stop import SOURCE, WATCHDOG_SOURCE, StopReset
 from . import status_split
+from .hil_safety import DBW_DISABLED, DBW_ENABLED, DBW_NAMESPACE, DBW_REPORTS, DBW_UNKNOWN  # noqa: F401
 
 BSM_TOPIC = HIL_TOPIC_PREFIX + 'observations/bsm'
 STATION_HEX = '%08X' % HIL_STATION_ID
@@ -121,13 +124,7 @@ class Injector:
 
 NODE_NAME = 'cuip_emergency_yield_hil_test_station'
 
-DBW_NAMESPACE = '/raptor_dbw_interface'
-# report key -> (raptor_dbw_msgs type name, fault flags in that message)
-DBW_REPORTS = dict(brake=('BrakeReport', ('fault_brake_system',)),
-                   accelerator_pedal=('AcceleratorPedalReport', ('fault_accel_pedal_system', 'fault_ch1', 'fault_ch2')),
-                   steering=('SteeringReport', ('fault_steering_system',)))
-DBW_FRESH_S = 1.0
-DBW_DISABLED, DBW_ENABLED, DBW_UNKNOWN = 'DBW DISABLED', 'DBW ENABLED OR FAULT: ABORT (A11)', 'DBW UNKNOWN: do not arm (P4)'
+DBW_FRESH_S = .5                    # = hil_safety.DEFAULTS[dbw_report_max_age_s]
 
 
 class DbwMonitor:
@@ -267,6 +264,7 @@ class Station(StopReset):
                                      own_source_in_gate=ack.get('own_source_in_gate'),
                                      passed=c.get('ambulance_has_passed'), release_blockers=c.get('release_blockers'),
                                      compact=c.get('schema') == status_split.COMPACT_SCHEMA,
+                                     dbw_interlock=hs.get('dbw'), arm_refusal=(hs.get('arming') or {}).get('last_refusal'),
                                      detail_age_s=None if dt is None else round(now-dt, 1),
                                      detail_tracks=None if dt is None else (d.get('ev_classifier') or {}).get('track_count')),
                     supervisor=dict(age_s=None if st is None else round(now-st, 2), node_state=s.get('node_state'),

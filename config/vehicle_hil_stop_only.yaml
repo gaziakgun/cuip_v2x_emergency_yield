@@ -295,6 +295,15 @@
     # unchanged (a release still needs AUTONOMOUS; in H2 the operator clears with R1/R2). Every other
     # profile refuses to start with it (deployment.py). Fixed after start (parameter lock).
     hil_trigger_without_autonomous: true
+    # DBW interlock (decision 2026-12-19, XM1_DBW_FINDINGS.md): arming is refused unless the three Raptor reports
+    # {brake,accelerator_pedal,steering}_report show enabled false, no fault, each at most dbw_report_max_age_s
+    # old. While armed, a DBW that becomes enabled / faulted / unknown blocks new stops and releases (never a
+    # protective stop) and latches the alarm dbw_not_disabled (card A11). No auto-disarm, no stop removal.
+    # Subscriptions only. control_mode is not used (D13).
+    dbw_interlock:
+      enabled: true
+      namespace: /raptor_dbw_interface
+    dbw_report_max_age_s: 0.5
     # Status split (status_split.py; publishing only): compact status (< 1 KB) on
     # /v2x/emergency_yield/status at 10 Hz; the detailed status (/v2x/emergency_yield/status_detail,
     # 1 Hz or on change) is OFF on the vehicle and may be enabled only on an isolated bench.

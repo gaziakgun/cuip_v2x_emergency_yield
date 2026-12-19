@@ -141,7 +141,7 @@ def vehicle_hil_domain_refusal(domain_id):
 
 def vehicle_hil_refusal(parameters, environ=None):
     """Invariants of vehicle_hil_stop_only (ARCH_C.md), else ''. ``parameters``: flat dotted keys."""
-    from .hil_safety import ARMING_MAX_WINDOW_S, H2_MAX_SPEED_LIMIT_MPS
+    from .hil_safety import ARMING_MAX_WINDOW_S, H2_MAX_SPEED_LIMIT_MPS, DBW_REPORT_MAX_AGE_S, DBW_REPORT_MAX_AGE_LIMIT_S
     isolation = vehicle_hil_isolation_refusal(environ)
     if isolation:
         return isolation
@@ -184,6 +184,14 @@ def vehicle_hil_refusal(parameters, environ=None):
         wrong.append('context_alarm.enabled (Y6, must be true)')
     if get('status.compact') is not True:
         wrong.append('status.compact (must be true: domain-5 bandwidth budget, PARTICIPANTS_DOMAIN5.md)')
+    if get('dbw_interlock.enabled') is not True:
+        wrong.append('dbw_interlock.enabled (must be true: H2_TEST_CARD.md P4/A11)')
+    age = get(DBW_REPORT_MAX_AGE_S)
+    if isinstance(age, bool) or not isinstance(age, (int, float)) or not 0 < age <= DBW_REPORT_MAX_AGE_LIMIT_S:
+        wrong.append(f'{DBW_REPORT_MAX_AGE_S} (must be in (0, {DBW_REPORT_MAX_AGE_LIMIT_S:g}] s)')
+    ns = get('dbw_interlock.namespace')
+    if not isinstance(ns, str) or not ns.startswith('/') or len(ns) < 2:
+        wrong.append('dbw_interlock.namespace (an absolute ROS namespace)')
     if get('status.detail_enabled') is True and hil_isolation_refusal(environ):
         wrong.append('status.detail_enabled (isolated bench domains only)')
     if wrong:

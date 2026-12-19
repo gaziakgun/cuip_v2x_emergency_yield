@@ -99,7 +99,8 @@ def compact_status(full, detail_enabled=False, detail_topic=DETAIL_TOPIC):
     if hs is not None:
         arming = hs.get('arming') or {}
         h2 = hs.get('h2') or {}
-        out_hs = dict(arming=dict(armed=arming.get('armed'), remaining_s=_num(arming.get('remaining_s'), 0)),
+        out_hs = dict(arming=dict(armed=arming.get('armed'), remaining_s=_num(arming.get('remaining_s'), 0),
+                                  last_refusal=_text(arming.get('last_refusal'), 160)),
                       encounter_armed=hs.get('encounter_armed'), alarms=list(hs.get('alarms') or []),
                       dispatch_blocked=_text(hs.get('dispatch_blocked'), 64),
                       h2=dict(speed_mps=_num(h2.get('speed_mps')),
@@ -107,7 +108,9 @@ def compact_status(full, detail_enabled=False, detail_topic=DETAIL_TOPIC):
                       context=dict(stale=sorted(k for k, v in ((hs.get('context') or {}).get('fresh') or {}).items()
                                                 if not v)),
                       supervisor_heartbeat_fresh=hs.get('supervisor_heartbeat_fresh'),
-                      integration=_text((hs.get('integration') or {}).get('note'), 100))
+                      integration=_text((hs.get('integration') or {}).get('note'), 100),
+                      dbw=dict(verdict=(hs.get('dbw') or {}).get('verdict'),
+                               blocking=_text((hs.get('dbw') or {}).get('blocking'), 96)) if hs.get('dbw') else None)
     hold = full.get('srm_hold')
     watchdog = full.get('watchdog') or {}
     out = dict(schema=COMPACT_SCHEMA, stamp_s=_num((full.get('timing') or {}).get('ros_now_s'), 3),
@@ -149,7 +152,7 @@ def encode_compact(full, detail_enabled=False, detail_topic=DETAIL_TOPIC):
         ack = out.get('stop_acknowledgment') or {}
         out['stop_acknowledgment'] = {k: ack[k] for k in ('ownership_state', 'own_source_in_gate') if k in ack}
         if 'hil_safety' in out:
-            out['hil_safety'] = {k: out['hil_safety'][k] for k in ('arming', 'encounter_armed', 'alarms')
+            out['hil_safety'] = {k: out['hil_safety'][k] for k in ('arming', 'encounter_armed', 'alarms', 'dbw')
                                  if k in out['hil_safety']}
         text = json.dumps(out, allow_nan=False, separators=(',', ':'))
     return text

@@ -358,6 +358,251 @@ def test_coordinator_stationary_dispatch_unaffected_by_h2():
     assert c.arch_c_dispatch_block(False) == ''
 
 
+# ================================================================ DBW interlock (decision 2026-12-19)
+def _dbw_ok(il, now, **override):
+    """Feed all three reports (disabled, fault-free) at ``now``; ``override``: key -> dict of message fields."""
+    for key, (_, faults) in hs.DBW_REPORTS.items():
+        fields = dict(enabled=False, **{f: False for f in faults})
+        fields.update(override.get(key, {}))
+        il.observe(key, NS(**fields), now)
+
+
+class _DbwCoord(ArchCNodeMixin):
+    """The coordinator's arming/dispatch logic with the DBW interlock (no H2 lock, no Y6)."""
+
+    def __init__(self, encounter_armed=False, armed=True):
+        self.arming = hs.Arming(300.)
+        self.h2 = None
+        self.context_alarm = None
+        self.dbw = hs.DbwInterlock(.5)
+        _dbw_ok(self.dbw, time.monotonic())
+        self.encounter_armed = encounter_armed
+        self.log = _FakeLog()
+        self.adapter = NS(released=False, outcome_unknown=False, dispatch_blocked=None)
+        self.actions_inhibited = False
+        self.faults = []
+        self.p = {'watchdog.enabled': False}
+        if armed:
+            assert self.arming.arm(time.monotonic(), self.arm_refusal(time.monotonic()))[0]
+
+    def get_logger(self):
+        return self.log
+
+
+def _arm(c):
+    resp = NS(success=None, message='')
+    c.on_arm(None, resp)
+    return resp
+
+
+def test_dbw_interlock_verified_disabled_allows_arming_and_new_stops():
+    c = _DbwCoord(armed=False)
+    assert c.dbw.verdict(time.monotonic()) == hs.DBW_DISABLED and c.arm_refusal(time.monotonic()) == ''
+    assert _arm(c).success is True
+    assert c.arch_c_dispatch_block(True) == '' and c.encounter_armed and c.dbw.latched is None
+
+
+@pytest.mark.parametrize('key', list(hs.DBW_REPORTS))
+def test_dbw_arm_refused_when_any_report_is_enabled(key):
+    c = _DbwCoord(armed=False)
+    _dbw_ok(c.dbw, time.monotonic(), **{key: dict(enabled=True)})
+    r = _arm(c)
+    assert r.success is False and f'{key} ENABLED' in r.message and 'DBW not verified disabled' in r.message
+    assert c.arming.status(time.monotonic())['last_refusal'].endswith(f'{key} ENABLED')
+    assert c.dbw.latched is None                    # a refused arm query never latches the alarm
+
+
+@pytest.mark.parametrize('key,flag', [(k, f) for k, (_, fs) in hs.DBW_REPORTS.items() for f in fs])
+def test_dbw_arm_refused_on_any_dbw_fault_flag(key, flag):
+    c = _DbwCoord(armed=False)
+    _dbw_ok(c.dbw, time.monotonic(), **{key: {flag: True}})
+    r = _arm(c)
+    assert r.success is False and f'{key} fault {flag}' in r.message
+    assert c.dbw.verdict(time.monotonic()) == hs.DBW_ENABLED
+
+
+@pytest.mark.parametrize('key', list(hs.DBW_REPORTS))
+def test_dbw_arm_refused_when_a_report_is_missing(key):
+    il = hs.DbwInterlock(.5)
+    for k, (_, faults) in hs.DBW_REPORTS.items():
+        if k != key:
+            il.observe(k, NS(enabled=False, **{f: False for f in faults}), 10.)
+    assert il.block(10., latch=False) == f'{key} report missing' and il.verdict(10.) == hs.DBW_UNKNOWN
+
+
+@pytest.mark.parametrize('key', list(hs.DBW_REPORTS))
+def test_dbw_arm_refused_when_a_report_is_stale(key):
+    il = hs.DbwInterlock(.5)
+    _dbw_ok(il, 10.)
+    _dbw_ok(il, 10.6, **{})                         # all fresh again at 10.6 ...
+    il.reports[key]['t'] = 10.                      # ... except this one: 0.6 s old > 0.5
+    why = il.block(10.6, latch=False)
+    assert why.startswith(f'{key} report 0.60 s old > dbw_report_max_age_s 0.5') and il.verdict(10.6) == hs.DBW_UNKNOWN
+    il.reports[key]['t'] = 10.1                     # exactly 0.5 s old: still fresh
+    assert il.block(10.6, latch=False) == ''
+
+
+def test_dbw_without_raptor_messages_never_verifies():
+    il = hs.DbwInterlock(.5, available=False)
+    _dbw_ok(il, 0.)
+    assert il.block(0., latch=False) == 'raptor_dbw_msgs not installed'
+
+
+@pytest.mark.parametrize('bad', [0., -1., math.nan, math.inf, True])
+def test_dbw_max_age_must_be_positive_and_finite(bad):
+    with pytest.raises(ValueError):
+        hs.DbwInterlock(bad)
+
+
+@pytest.mark.parametrize('change', [dict(enabled=True), dict(fault_steering_system=True), 'stale'])
+def test_dbw_mid_session_no_new_stop_or_release_alarm_and_still_armed(change):
+    c = _DbwCoord()
+    now = time.monotonic()
+    if change == 'stale':
+        for r in c.dbw.reports.values():
+            r['t'] = now - 1.
+    else:
+        _dbw_ok(c.dbw, now, steering=change)
+    c.arch_c_tick(now)                              # alarm latches while armed
+    assert c.dbw.latched is not None and hs.DBW_NOT_DISABLED in c.arch_c_alarms()
+    assert any('ALARM dbw_not_disabled' in line and 'A11' in line for line in c.log.lines)
+    assert 'DBW interlock' in c.arch_c_dispatch_block(True)          # no new test-initiated stop
+    assert not c.encounter_armed
+    assert 'DBW interlock' in c.arch_c_dispatch_block(False)         # no release either
+    assert c.arming.armed(time.monotonic())                         # NO automatic disarm
+    status = c.dbw.status(time.monotonic())
+    assert status['verdict'] in (hs.DBW_ENABLED, hs.DBW_UNKNOWN) and status['blocking']
+
+
+@pytest.mark.parametrize('armed', [True, False])
+def test_dbw_protective_stop_is_never_blocked_and_raises_the_alarm(armed):
+    c = _DbwCoord(encounter_armed=True, armed=armed)  # our stop already placed (also after the window closed)
+    _dbw_ok(c.dbw, time.monotonic(), brake=dict(enabled=True))
+    assert c.arch_c_dispatch_block(True) == ''        # re-sending our own existing stop: sent
+    assert c.dbw.latched is not None and 'protective stop sent while brake ENABLED' in c.dbw.latched['detail']
+    assert any('DBW ALARM: protective stop sent' in line for line in c.log.lines)
+    assert c.encounter_armed                          # nothing removed, nothing disarmed
+
+
+def test_dbw_interlock_never_removes_a_stop_or_disarms():
+    """Structural: the interlock is pure (no ROS, no arming, no adapter) and only answers questions."""
+    import ast
+    import inspect
+    import textwrap
+    tree = ast.parse(textwrap.dedent(inspect.getsource(hs.DbwInterlock)))
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | \
+        {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    for forbidden in ('disarm', 'release', 'set_stop', 'adapter', 'arming', 'publish', 'call', 'call_async'):
+        assert forbidden not in names, forbidden
+
+
+def test_dbw_supervisor_is_unaffected():
+    """The supervisor's stops do not read the DBW interlock at all (protective stops never blocked)."""
+    src = open(os.path.join(PACKAGE, 'cuip_v2x_emergency_yield', 'yield_supervisor.py')).read()
+    assert 'DbwInterlock' not in src and 'dbw' not in src.lower().replace('dbw_interlock.', '')
+
+
+def test_dbw_alarm_acknowledged_only_after_the_dbw_is_disabled_again():
+    c = _DbwCoord()
+    now = time.monotonic()
+    _dbw_ok(c.dbw, now, accelerator_pedal=dict(enabled=True))
+    c.arch_c_tick(now)
+    resp = NS(success=None, message='')
+    c.on_acknowledge_alarms(None, resp)
+    assert resp.success is False and 'DBW not verified disabled' in resp.message
+    _dbw_ok(c.dbw, time.monotonic())                 # B pressed: all three disabled again
+    c.on_acknowledge_alarms(None, resp)
+    assert resp.success is True and 'DBW alarm cleared' in resp.message and c.arch_c_alarms() == []
+
+
+def test_refused_then_accepted_arm_and_ack_do_not_crash_the_real_rclpy_logger():
+    """Bench finding 2026-12-19 (h2_bench H2-9): one call site logging first ERROR (refused arm) then WARN
+    (accepted arm) raised 'Logger severity cannot be changed between calls' and killed the coordinator."""
+    from rclpy.logging import get_logger
+    c = _DbwCoord(armed=False)
+    logger = get_logger('test_arch_c_severity_%d' % os.getpid())
+    c.get_logger = lambda: logger
+    _dbw_ok(c.dbw, time.monotonic(), brake=dict(enabled=True))
+    assert _arm(c).success is False
+    _dbw_ok(c.dbw, time.monotonic())
+    assert _arm(c).success is True                   # raised ValueError before the fix
+    assert _arm(c).success is True
+    c2 = _DbwCoord()
+    c2.get_logger = lambda: logger
+    _dbw_ok(c2.dbw, time.monotonic(), brake=dict(enabled=True))
+    c2.arch_c_tick(time.monotonic())
+    resp = NS(success=None, message='')
+    c2.on_acknowledge_alarms(None, resp)
+    assert resp.success is False
+    _dbw_ok(c2.dbw, time.monotonic())
+    c2.on_acknowledge_alarms(None, resp)            # raised ValueError before the fix
+    assert resp.success is True
+
+
+def test_dbw_interlock_default_off_and_only_the_vehicle_profile_enables_it():
+    assert hs.DEFAULTS['dbw_interlock.enabled'] is False and hs.DEFAULTS[hs.DBW_REPORT_MAX_AGE_S] == .5
+    params, flat = profile_params()
+    assert params['dbw_interlock'] == dict(enabled=True, namespace='/raptor_dbw_interface')
+    assert params['dbw_report_max_age_s'] == .5
+    for name in os.listdir(os.path.join(PACKAGE, 'config')):
+        if name != 'vehicle_hil_stop_only.yaml' and name.endswith('.yaml'):
+            assert 'dbw_interlock' not in open(os.path.join(PACKAGE, 'config', name)).read(), name
+
+
+def test_compact_status_carries_the_dbw_verdict_and_the_arm_refusal():
+    full = full_status()
+    il = hs.DbwInterlock(.5)
+    full['hil_safety']['dbw'] = il.status(0.)
+    full['hil_safety']['arming']['last_refusal'] = 'DBW not verified disabled: ' + il.block(0., latch=False)
+    c = json.loads(split.encode_compact(full))
+    assert c['hil_safety']['dbw']['verdict'] == hs.DBW_UNKNOWN
+    assert 'brake report missing' in c['hil_safety']['dbw']['blocking']
+    assert c['hil_safety']['arming']['last_refusal'].startswith('DBW not verified disabled')
+    assert len(split.encode_compact(full).encode()) <= split.COMPACT_MAX_BYTES
+
+
+def test_coordinator_dbw_subscriptions_only_and_live_reports():
+    """Live (domain 128): the coordinator's interlock subscribes to the three reports, publishes nothing there,
+    refuses while a report is enabled and verifies once all three are disabled."""
+    raptor = pytest.importorskip('raptor_dbw_msgs.msg')
+    import rclpy
+    from rclpy.node import Node
+    ns = '/test_coord_dbw_%d' % os.getpid()
+
+    class Live(ArchCNodeMixin, Node):
+        def __init__(self):
+            Node.__init__(self, 'coord_dbw_%d' % os.getpid())
+            self.setup_dbw_interlock(ns, .5)
+
+    rclpy.init()
+    try:
+        node = Live()
+        fake = rclpy.create_node('fake_raptor_c_%d' % os.getpid())
+        pubs = {k: fake.create_publisher(getattr(raptor, n), f'{ns}/{k}_report', 20)
+                for k, (n, _) in hs.DBW_REPORTS.items()}
+
+        def spin_until(pred, steering_enabled):
+            end = time.monotonic() + 5.
+            while time.monotonic() < end and not pred():
+                for k, p in pubs.items():
+                    m = p.msg_type()
+                    m.enabled = steering_enabled and k == 'steering'
+                    p.publish(m)
+                for n in (node, fake):
+                    rclpy.spin_once(n, timeout_sec=.02)
+            return pred()
+        assert spin_until(lambda: node.dbw.block(time.monotonic(), latch=False) == 'steering ENABLED', True)
+        assert spin_until(lambda: node.dbw.block(time.monotonic(), latch=False) == '', False)
+        own = [t for t, _ in node.get_publisher_names_and_types_by_node(node.get_name(), '/')]
+        assert not [t for t in own if t.startswith(ns)]
+        subs = {t for t, _ in node.get_subscriber_names_and_types_by_node(node.get_name(), '/')}
+        assert {f'{ns}/{k}_report' for k in hs.DBW_REPORTS} <= subs
+        fake.destroy_node()
+        node.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
 # ================================================================ heartbeat fields
 def test_heartbeat_arch_c_fields_round_trip_and_are_optional():
     d = hb.decode(node_hb(3, stop_faults=['stop_response_timeout'], alarms=['h2_speed_lock'], encounter=True))
@@ -404,7 +649,7 @@ def profile_params():
         params = yaml.safe_load(f)['/**']['ros__parameters']
     flat = dict(params)
     for group in ('watchdog', 'arming', 'h2', 'context_alarm', 'native_pull_over', 'pull_over', 'move_over',
-                  'multilane', 'oncoming', 'pullover', 'status'):
+                  'multilane', 'oncoming', 'pullover', 'status', 'dbw_interlock'):
         for k, v in (params.get(group) or {}).items():
             flat[f'{group}.{k}'] = v
     # The supervisor's own declared default (yield_supervisor.py; not a profile key).
@@ -457,6 +702,10 @@ def test_profile_inputs_are_only_the_hil_topics_and_reserved_station():
     ('stop_service', '/other/set_stop', 'stop_service'),
     ('pull_over.enabled', True, ''),
     ('native_pull_over.enabled', True, ''),
+    ('dbw_interlock.enabled', False, 'dbw_interlock.enabled'),
+    ('dbw_report_max_age_s', 0., 'dbw_report_max_age_s'),
+    ('dbw_report_max_age_s', 1.5, 'dbw_report_max_age_s'),
+    ('dbw_interlock.namespace', '', 'dbw_interlock.namespace'),
 ])
 def test_profile_refuses_weakened_settings(key, value, expect):
     _, flat = profile_params()

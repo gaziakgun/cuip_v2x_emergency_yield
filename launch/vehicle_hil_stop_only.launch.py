@@ -34,7 +34,7 @@ import yaml
 PROFILE = 'vehicle_hil_stop_only'
 CONFIG = 'vehicle_hil_stop_only.yaml'
 GROUPS = ('watchdog', 'native_pull_over', 'pull_over', 'move_over', 'multilane', 'oncoming', 'pullover',
-          'arming', 'h2', 'context_alarm', 'status')
+          'arming', 'h2', 'context_alarm', 'status', 'dbw_interlock')
 
 
 def flatten(params):
