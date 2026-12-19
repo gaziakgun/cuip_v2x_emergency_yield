@@ -114,7 +114,8 @@ resumes, so a short motion remains possible. A real fix needs a validity check w
 
 ## 7. Validation (bench only; full matrix in `validation/arch_c_20261218/MATRIX.md`)
 
-- **Unit tests:** `test/test_arch_c.py` (66). Full suite: 2306 passed, 1 skipped.
+- **Unit tests:** `test/test_arch_c.py` (92 after 2026-12-19). Full suite: 2332 passed, 1 skipped (11e72a6;
+  2319 passed, 1 skipped on 3258337).
 - **Fault campaign:** 10 offsets per fault, same harness functions and motion metric as the native review; 0
   harness errors in 267 runs. Results:
   - **F8 (gate restart while held):** our stop is reasserted to the restarted gate in 10/10 runs at every downtime.
@@ -130,6 +131,19 @@ resumes, so a short motion remains possible. A real fix needs a validity check w
   - **F10 (supervisor lost before the confirm):** released with the supervisor missing 0/10 (native-unfixed 3/10;
     native window sweep 10/10). No release at any Δ ≥ 0.05 s.
   - **F11:** F11a 0/10. F11b 3/10, ≤ 0.081 m / 0.22 m/s (the double-fault residual, as native).
-- **H2-locked checks** (real 0.5 m/s lock; test card rehearsal): 9/9 pass.
-- **Bench finding (H2 test card P11):** a stationary vehicle with a 0 m/s plan cannot release (the existing release
-  rule needs AUTONOMOUS and a forward trajectory).
+- **H2-locked checks** (real 0.5 m/s lock; test card rehearsal):
+  - Before 2026-12-19: 9/9 (with bench-only releases at a 0.3 m/s plan; `h2_bench_v1.py`).
+  - Revised to the card's option (a), with no release in H2 and every stop cleared by R1/R2: **10/10** on
+    3258337 (`h2_bench_v2/`, H2-7 rerun in `h2_bench_v2_h27/`) and **10/10** on 11e72a6 (`h2_bench_split/`).
+  - The 10 checks are the 9 card checks plus H2-8: a protective stop is never blocked. In H2-8 the speed was
+    unknown and the coordinator frozen; the supervisor's stop was in the gate 0.50 s later, with
+    `h2_protective_override`.
+- **Bench finding (P11, 2026-12-18):** a stationary vehicle with a 0 m/s plan cannot release. The existing
+  release rule needs AUTONOMOUS and a forward trajectory. Decided 2026-12-19: option (a), no automatic release
+  in H2; the release path moves to H3.
+- **Bench finding H2-0 (2026-12-19), blocker B-A of the H2 test card:** the coordinator's *trigger* also needs
+  AUTONOMOUS (`yield_decision.py`). With the plant in STOP mode, armed, and an ambulance injected, no stop was
+  placed: state `IDLE`, reason `autonomous control not active`. Option (a) therefore cannot place a stop on
+  the vehicle until this is decided. Nothing was changed for it.
+- **Status split (11e72a6):** coordinator payload 11.9 / 29.3 KB/s (idle-armed / encounter), was 135.4 / 196.8.
+  The compact message is 656–821 B. Domain-5 total 19.7 / 83.5 KB/s (PARTICIPANTS_DOMAIN5.md).

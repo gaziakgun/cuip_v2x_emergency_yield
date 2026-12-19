@@ -4,6 +4,9 @@
 All figures were measured on the development bench, in isolated localhost domain 146, with
 `vehicle_hil_stop_only` (yield `feature/arch-c-native`), by
 `validation/arch_c_20261218/participants_probe.py` (rclpy graph API, raw-byte subscriptions, 10 s windows).
+Figures revised 2026-12-19 after the status split (11e72a6): `validation/arch_c_20261218/participants_split/`
+(the profile as reviewed: detailed status off) and `participants_split_detail/` (bench-only detailed status on).
+The pre-split figures are in `participants_after_fix/`.
 
 - **Target: 3 participants.** Each process is one ROS 2 node and one DDS participant.
 - **Nothing else joins domain 5.** The observer GUI is not a participant; it reads the station's local,
@@ -21,7 +24,8 @@ All figures were measured on the development bench, in isolated localhost domain
 
 | Topic | Type | QoS | Rate (bench) | Payload | Bandwidth |
 |---|---|---|---|---|---|
-| `/v2x/emergency_yield/status` | std_msgs/String (JSON) | RELIABLE, TRANSIENT_LOCAL, depth 1 | 10 Hz (every tick) | 13–18 KB | **130–176 KB/s**, the largest item |
+| `/v2x/emergency_yield/status` (**compact**) | std_msgs/String (JSON) | RELIABLE, TRANSIENT_LOCAL, depth 1 | 10 Hz (every tick) | 656–821 B (bound 1 KB) | **6.5–8.2 KB/s** (was 130–176 KB/s with the full status) |
+| `/v2x/emergency_yield/status_detail` (full status) | std_msgs/String (JSON) | RELIABLE, TRANSIENT_LOCAL, depth 1 | **off in this profile**; bench only: 1 Hz or on change | 12.9–17.6 KB | 0 (bench only: 12.9–17.6 KB/s) |
 | `/v2x/emergency_yield/heartbeat` | std_msgs/String | RELIABLE, VOLATILE, 10 | 10 Hz | 260–406 B | 2.6–4.0 KB/s |
 | `/v2x/emergency_yield/faults` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | 1 Hz + on change | 96 B | 0.1 KB/s |
 | `/planning/planning_factors/v2x_emergency_yield` | autoware_internal_planning_msgs/PlanningFactorArray | RELIABLE, VOLATILE, 1 | 10 Hz | 24–332 B | 0.2–3.3 KB/s |
@@ -33,8 +37,14 @@ All figures were measured on the development bench, in isolated localhost domain
 
 - **The planning-factors topic is Autoware-facing.** It is existing `hil_stop_only` behaviour while the stop
   authority is active, and it is visible to Autoware's planning-factor consumers (API, RViz).
-- **The status rate and size are the largest load.** Throttling or slimming the status is a candidate change if
-  the vehicle team asks for it; it is not made.
+- **Status split (2026-12-19).** The status is now compact: the essentials at 10 Hz, at most 1 KB. The full
+  status (all tracks, source quality flags, clusters, latency statistics) is a separate topic, off in this
+  profile. The profile refuses to start with `status.compact` false, and with `status.detail_enabled` true
+  outside an isolated bench. It is publishing only: no decision changed, and the single-publisher check on
+  `/status` is unchanged.
+- **Largest remaining items (not changed):**
+  - the supervisor's `/diagnostics` (≤ 27 KB/s in an encounter) and its status on change (≤ 22 KB/s);
+  - the coordinator's `virtual_wall` (≤ 13.7 KB/s).
 
 ### Subscribes
 
@@ -89,7 +99,8 @@ All figures were measured on the development bench, in isolated localhost domain
 |---|---|---|---|---|---|---|
 | pub | `/v2x_hil/observations/bsm` | std_msgs/String (J2735-shaped JSON, station `0xF0000001`, emergency, siren + lights) | BEST_EFFORT, VOLATILE, 1 | 10 Hz | ≈ 4.1 KB/s (416 B) | **only during a test** |
 | sub | `/control/vehicle_cmd_gate/is_stopped` | tier4_control_msgs/IsStopped | RELIABLE, TRANSIENT_LOCAL, 1 | — | — | always |
-| sub | `/v2x/emergency_yield/status` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | — | receives 130–176 KB/s | always |
+| sub | `/v2x/emergency_yield/status` (compact) | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | — | receives 6.5–8.2 KB/s | always |
+| sub | `/v2x/emergency_yield/status_detail` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | — | 0 (no publisher in this profile) | always |
 | sub | `/v2x/emergency_yield/supervisor/status` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | — | — | always |
 
 - **Service clients (temporary):** created only for an operator command, then destroyed:
@@ -101,10 +112,21 @@ All figures were measured on the development bench, in isolated localhost domain
 
 ## 4. Totals (bench, one encounter)
 
+Per participant, published payload in KB/s, as idle-armed / encounter. Before is the full status at 10 Hz;
+after is 11e72a6.
+
+| Participant | Before | After (profile: detail off) | After, bench detail on |
+|---|---|---|---|
+| Coordinator `emergency_yield` | 135.4 / 196.8 | **11.9 / 29.3** | 25.3 / 47.4 |
+| Supervisor `emergency_yield_supervisor` | 7.6 / 49.1 | 7.7 / 50.0 (unchanged) | 7.7 / 50.4 |
+| Station (injector only during a test) | 0 / 4.1 | 0 / 4.1 | 0 / 4.2 |
+| **Total** | **143.1 / 250.1** | **19.7 / 83.5** | 33.1 / 102.0 |
+
 | | Steady state, armed, no encounter | During an encounter |
 |---|---|---|
-| Published by the three participants | ≈ 140 KB/s (coordinator status ≈ 129 KB/s) | ≈ 230 KB/s |
-| Topics added to domain 5 | 8 `/v2x/emergency_yield/*`, 1 `/v2x_hil/*` (only during a test), 1 planning-factors topic | same |
+| Published by the three participants (profile as reviewed) | **≈ 20 KB/s** (coordinator 11.9, supervisor 7.7) — was ≈ 143 KB/s | **≈ 84 KB/s** (coordinator 29.3, supervisor 50.0, station 4.1) — was ≈ 250 KB/s |
+| Same, bench-only detailed status on | ≈ 33 KB/s | ≈ 102 KB/s |
+| Topics added to domain 5 | 8 `/v2x/emergency_yield/*` published (the detail topic has a subscriber, the station, but no publisher in this profile), 1 `/v2x_hil/*` (only during a test), 1 planning-factors topic | same |
 | Writers on `set_stop` | 2 (coordinator, supervisor), plus the station's temporary R1 client | same |
 
 The figures are payload bytes. DDS overhead and the local versus network transport depend on the vehicle's
