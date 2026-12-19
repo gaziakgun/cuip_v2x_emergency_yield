@@ -2,6 +2,14 @@
 
 **REQUIRES VEHICLE TEAM REVIEW — not deployable until approved. DRAFT for review; not an authorization.**
 
+Revision 2026-12-19e (release blocked while the DBW is not verified disabled; recovery R3):
+
+- Accepted 2026-12-19: while the DBW is not verified disabled, **releases are blocked as well as new stops**,
+  because a release removes a stop. This covers the operator's R1: the station refuses `reset` and the
+  coordinator refuses `prepare_reset`.
+- New recovery **R3, "DBW state permanently unknown"** (§5). Also new: never clear a stop with a direct-to-gate
+  tool while the DBW is unknown or enabled.
+
 Revision 2026-12-19d (DBW interlock; finding IDs renamed):
 
 - **P4, A11 and §2a are now enforced by software as well as by procedure.** The coordinator's DBW interlock
@@ -178,7 +186,7 @@ Both are recorded, not treated as failures.
 | A8 | Any own source removed without R1/R2 (an unexpected release) | ABORT; record as a finding |
 | **A9** | **Autoware engaged (AUTONOMOUS) during the session for any reason** | ABORT. If our stop is held, **do not run R1**: on the bench, the release lets the plan move the vehicle at once (GATE_MANUAL_MODE.md G3c). The vehicle team disengages first, then R1 |
 | A10 | The integration note is missing while Autoware is not in AUTONOMOUS, or present while it is | ABORT; investigate (status/mode mismatch). The note is about Autoware's mode only; it says nothing about the DBW state, which is P4/A11 |
-| **A11** | **Any of the three Raptor reports shows `enabled: true`, or any DBW fault flag** (station/observer banner `DBW ENABLED OR FAULT: ABORT`; while armed also the coordinator alarm `dbw_not_disabled` and the observer's A11 banner). Also: the DBW state becomes UNKNOWN during the session (a report missing or older than 0.5 s) | ABORT. The coordinator already sends no new stop or release; its protective stops and the supervisor's continue, and it stays armed (no automatic disarm) until the operator disarms; the safety driver presses **B** and takes control. The code-verified "no physical effect" (Q1) no longer holds while the DBW is enabled. **Do not run R1 until the DBW is disabled again** and the station shows `DBW DISABLED` on all three reports (a release while enabled could let a command through). If the state is only UNKNOWN: hold, inject stop, disarm, and run R1 only after the reports are back and disabled. After B, `ack` clears `dbw_not_disabled` (refused while the DBW is not verified disabled). Record as a finding; the station keeps a per-session record (`seen_this_session`) |
+| **A11** | **Any of the three Raptor reports shows `enabled: true`, or any DBW fault flag** (station/observer banner `DBW ENABLED OR FAULT: ABORT`; while armed also the coordinator alarm `dbw_not_disabled` and the observer's A11 banner). Also: the DBW state becomes UNKNOWN during the session (a report missing or older than 0.5 s) | ABORT. The coordinator already sends no new stop or release; its protective stops and the supervisor's continue, and it stays armed (no automatic disarm) until the operator disarms; the safety driver presses **B** and takes control. The code-verified "no physical effect" (Q1) no longer holds while the DBW is enabled. **Do not run R1 until the DBW is disabled again** and the station shows `DBW DISABLED` on all three reports (a release while enabled could let a command through). If the state is only UNKNOWN: hold, inject stop, disarm, and run R1 only after the reports are back and disabled; if it stays unknown, follow **R3** (§5). R1 is refused by the software in either state. After B, `ack` clears `dbw_not_disabled` (refused while the DBW is not verified disabled). Record as a finding; the station keeps a per-session record (`seen_this_session`) |
 
 ## 5. Operator recovery
 
@@ -187,13 +195,33 @@ Both are recorded, not treated as failures.
   - This runs prepare_reset, the supervisor reset, and releases of our own sources only (reset_stop logic).
   - The coordinator stays inhibited afterwards; restart our launch deliberately before the next scenario.
   - **Never run R1 while Autoware is engaged** (A9) **or while the DBW is enabled or unknown** (A11).
+  - Enforced in software since rev. 2026-12-19e, at two layers. The station refuses `reset` unless it sees
+    `DBW DISABLED` on all three reports; this also covers a coordinator that is down. The coordinator refuses
+    `prepare_reset` while its DBW interlock is not verified disabled.
 - **R2, R1 refused because a stop outcome is unknown** (after S5, or any `stop_response_timeout`):
   1. Stop our launch by its PID and start it again. The new coordinator adopts its leftover stop.
   2. Then R1.
 
   This is the existing procedure (HIL_VALIDATION.md, "Recovery procedures").
+- **R3, DBW state permanently unknown** (for example, the Raptor interface is down and no reports arrive):
+  - The station and the coordinator show `DBW UNKNOWN`, and the alarm `dbw_not_disabled` latches while armed.
+  - **Our stop stays in place (safe).** No new stop or release is sent, and `ack`, R1 and `confirm` are refused.
+    Protective stops continue.
+  - Recovery, in this order:
+    1. The safety driver confirms the vehicle is **in park** and presses **B**.
+    2. The vehicle team restarts the Raptor interface by its normal procedure. Our software does not touch it.
+    3. Wait until the station shows **`DBW DISABLED` on all three reports**: each fresh (≤ 0.5 s) and
+       fault-free, with the coordinator's `dbw_interlock` verdict also `DBW DISABLED`.
+    4. `ack` the alarm, then **R1** (**R2** if R1 is refused because a stop outcome is unknown).
+  - If the reports do not come back, end the session with the stop in place, and hand over to the vehicle team
+    with our three processes stopped by PID. The stop stays in the gate until it is removed by R1 once the DBW
+    is verified disabled.
+  - Bench evidence: `h2_bench` H2-13.
+- **Never use a direct-to-gate tool to clear a stop while the DBW state is unknown or enabled.** That covers the
+  stand-alone `reset_stop`, a `ros2 service call` to `/control/vehicle_cmd_gate/set_stop`, and any other client.
+  The only release path in H2 is the station's R1 (or R2), which refuses in that state.
 - **Alarm acknowledgment:** `ack`. Y6 and H2 alarms clear only while every input is fresh and the speed is known
-  and ≤ 0.5 m/s.
+  and ≤ 0.5 m/s. `dbw_not_disabled` clears only while the DBW is verified disabled on all three reports.
 - **Total stop of our software:** stop the three processes by their PIDs. Gate leftovers from our sources are
   removed with R1/R2 (reset_stop logic), never by a broad kill.
 

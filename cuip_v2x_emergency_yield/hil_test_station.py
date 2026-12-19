@@ -6,7 +6,8 @@ One DDS participant. Reads commands, one per line, on stdin; writes one JSON res
   status                              coordinator / supervisor / gate summary
   arm | disarm | ack                  /v2x/emergency_yield/arm, /disarm, /acknowledge_alarms
   confirm                             /v2x/emergency_yield/confirm_resume (operator-confirmed release)
-  reset --confirm-scene-clear         R1: prepare_reset, supervisor reset, own-source releases (reset_stop logic)
+  reset --confirm-scene-clear         R1: prepare_reset, supervisor reset, own-source releases (reset_stop logic);
+                                      refused unless the station sees DBW DISABLED on all three reports
   inject start LAT LON HEADING_DEG SPEED_MPS [DURATION_S]
                                       start a test: create the /v2x_hil BSM publisher and send the synthetic
                                       station 0xF0000001 at 10 Hz, dead-reckoned from the start point
@@ -287,6 +288,12 @@ class Station(StopReset):
         if cmd == 'reset':
             if '--confirm-scene-clear' not in args:
                 return dict(ok=False, message='reset needs --confirm-scene-clear (operator confirms the scene is clear)')
+            dbw = self.dbw.summary(time.monotonic())
+            if not dbw['disabled']:
+                # R1 removes our stops: never while the DBW is enabled or unknown (card A11 / §5). This also
+                # covers a coordinator that is down (run_reset would then skip prepare_reset).
+                return dict(ok=False, message='reset refused: DBW not verified disabled on all three reports ('
+                            + ', '.join(dbw['alarms']) + '); press B, restore the Raptor reports, ack, then R1')
             if self.injector.test is not None:
                 self.inject_stop('reset')
             self.run_reset()

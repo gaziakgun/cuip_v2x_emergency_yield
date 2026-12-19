@@ -1129,6 +1129,10 @@ class EmergencyYieldNode(ArchCNodeMixin, EvNodeMixin, PulloverNodeMixin, Node):
         response.message = ('actions inhibited; no pending stop RPC; own source may now be released'
                             if response.success else
                             'actions inhibited; pending/unknown RPC or uncompleted native mission prevents release')
+        dbw = self.dbw_release_refusal() if hasattr(self, 'dbw_release_refusal') else ''
+        if dbw:                                  # Arch C DBW interlock: no operator release while not disabled
+            response.success = False
+            response.message = 'actions inhibited; ' + dbw
         if response.success and (self.adapter.outcome_unknown or self.adapter.faults):
             response.message += ('; stop acknowledgment faults ' + ', '.join(sorted(self.adapter.faults))
                                  + ': verify the gate state before and after the release')

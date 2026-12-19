@@ -210,6 +210,15 @@ class ArchCNodeMixin:
                     integration=self.hil_integration_status())
 
     # ------------------------------------------------------------ operator services
+    def dbw_release_refusal(self):
+        """R1 (prepare_reset) removes a stop: refused while the DBW is not verified disabled (A11). The stop
+        stays (safe). Recovery when the state stays unknown: H2_TEST_CARD.md §5, 'DBW state permanently unknown'."""
+        if getattr(self, 'dbw', None) is None:
+            return ''
+        why = self.dbw.block(time.monotonic(), latch=False)
+        return ('release refused: DBW not verified disabled: ' + why
+                + ' (press B; restore the Raptor reports; ack; then R1)') if why else ''
+
     def arm_refusal(self, mono):
         why = []
         if self.actions_inhibited:

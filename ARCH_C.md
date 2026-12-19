@@ -84,6 +84,10 @@ existing profile was changed; `test_existing_profiles_are_unchanged` checks this
       supervisor stop. The supervisor does not read the interlock at all.
     - No automatic disarm, no automatic stop removal. `acknowledge_alarms` clears the alarm only once the DBW is
       verified disabled again.
+    - Operator release (R1) is blocked too (accepted 2026-12-19): the coordinator refuses `prepare_reset`, and
+      the station refuses `reset` on its own DBW view, which also covers a coordinator that is down. If the
+      state stays unknown (Raptor down), the stop stays; recovery R3 in H2_TEST_CARD.md §5. Never clear a stop
+      with a direct-to-gate tool while the DBW is unknown or enabled.
   - Without `raptor_dbw_msgs` the interlock never verifies, so every `arm` is refused (fail closed).
   - Bench evidence: `h2_bench` H2-9 to H2-12 with fake Raptor reports (`validation/arch_c_20261218/fake_raptor.py`).
 - **Status split** (`status_split.py`; publishing only, no decision reads it; decided 2026-12-19):
@@ -164,6 +168,11 @@ resumes, so a short motion remains possible. A real fix needs a validity check w
   - H2-11: stop held, DBW enabled → the stop is not removed; after a gate restart the coordinator re-sends its
     own stop in 0.07–0.09 s.
   - H2-12: stop held, DBW faulted, coordinator SIGSTOP → the supervisor's stop in 0.51–0.53 s.
+  - **H2-13 (2026-12-19e), "DBW state permanently unknown"**, in `h2_bench_dbw_r1_auto/` and
+    `h2_bench_dbw_r1_stop/`, which are **15/15 each** with every check re-run after the R1 change. All reports
+    stop → UNKNOWN and the alarm after 0.50 s. Release refused three ways: the station's R1, the coordinator's
+    `prepare_reset`, and `confirm`. `ack` refused too, and our stop kept. Reports resume disabled → the station
+    shows DBW DISABLED → `ack` → R1 succeeds and our sources are gone.
   - **Bench finding, fixed:** the first runs (`h2_bench_dbw_auto/`, `h2_bench_dbw_stop/`, 13/14) **crashed the
     coordinator** when one process refused and then accepted `arm`. rclpy raises "Logger severity cannot be
     changed between calls" when one call site logs at two severities; `on_arm` and `acknowledge_alarms` did
@@ -225,7 +234,7 @@ Nothing here authorizes a vehicle test.
 |---|---|---|---|
 | H0 | Read-only XM1 review | none | Done; baseline frozen 2026-12-14 (F6, D1/D3 open). 2026-12-19 follow-up (XM1_DBW_FINDINGS.md): GATE_MANUAL_MODE.md Q1, Q2, Q4 answered, Q3 partly (H2b); N3 resolved; D1 and D3 confirmed in the code; D12 and D13 found |
 | H1 / H1b | Bench validation on the development machine (real gate, simulated plant); C campaign and MATRIX.md | none | Done on the bench |
-| **H2** | **Software integration** on the real gate in domain 5. The vehicle is in park with **the DBW not enabled** (three Raptor report `enabled` flags; arming refused and new stops blocked otherwise by the coordinator's DBW interlock; shown by the station and observer) and Autoware not engaged; HIL integration mode (`hil_trigger_without_autonomous`); every stop cleared by R1/R2 | **none, code-verified while the DBW is disabled (Q1)** | Card H2_TEST_CARD.md (draft, rev 2026-12-19d); not approved |
+| **H2** | **Software integration** on the real gate in domain 5. The vehicle is in park with **the DBW not enabled** (three Raptor report `enabled` flags; arming refused and new stops blocked otherwise by the coordinator's DBW interlock; shown by the station and observer) and Autoware not engaged; HIL integration mode (`hil_trigger_without_autonomous`); every stop cleared by R1/R2 | **none, code-verified while the DBW is disabled (Q1)** | Card H2_TEST_CARD.md (draft, rev 2026-12-19e); not approved |
 | **H2b** | **Physical brake effect** of a stop: closed area, very low speed, safety driver, coordinated with the vehicle team. Part 1: a normal Autoware stop (D1 reference). Part 2: our stop | yes: creep speed only | Outline below. Documentation only; nothing implemented |
 | H3 | First controlled physical encounter (ambulance from behind) at low speed on a closed course, including the operator-confirmed automatic release path | yes | Not started. **Hard blocker beyond creep speed: D3 + D12** (§8.2). Also needs a separate moving profile (not made), F11 (§6) and trigger margins re-derived from the H2b deceleration measurement (D1) |
 

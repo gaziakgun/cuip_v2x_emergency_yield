@@ -539,6 +539,44 @@ def test_refused_then_accepted_arm_and_ack_do_not_crash_the_real_rclpy_logger():
     assert resp.success is True
 
 
+@pytest.mark.parametrize('state', ['unknown', 'enabled', 'disabled'])
+def test_prepare_reset_refused_while_the_dbw_is_not_verified_disabled(state):
+    """R1 removes a stop: the coordinator refuses prepare_reset while the DBW is unknown or enabled."""
+    from cuip_v2x_emergency_yield.emergency_yield_node import EmergencyYieldNode
+    c = _DbwCoord(encounter_armed=True)
+    now = time.monotonic()
+    if state == 'unknown':                           # Raptor node down: no reports arrive any more
+        for r in c.dbw.reports.values():
+            r['t'] = now - 5.
+    elif state == 'enabled':
+        _dbw_ok(c.dbw, now, brake=dict(enabled=True))
+    c.adapter = NS(future=None, outcome_unknown=False, faults=set())
+    c.native = None
+    resp = EmergencyYieldNode.prepare_reset(c, None, NS(success=None, message=''))
+    assert c.actions_inhibited is True
+    if state == 'disabled':
+        assert resp.success is True and 'own source may now be released' in resp.message
+    else:
+        assert resp.success is False and 'release refused: DBW not verified disabled' in resp.message
+
+
+def test_station_reset_refused_unless_it_sees_the_dbw_disabled():
+    """Second layer: R1 is refused by the station itself (covers a coordinator that is down)."""
+    from cuip_v2x_emergency_yield.hil_test_station import DbwMonitor, Injector, Station
+    calls = []
+    fake = NS(dbw=DbwMonitor(), injector=Injector(), run_reset=lambda: calls.append('reset'),
+              inject_stop=lambda why: None, state=NS(requested_sources=[]))
+    r = Station.command(fake, 'reset --confirm-scene-clear')           # no reports at all
+    assert r['ok'] is False and 'reset refused: DBW not verified disabled' in r['message'] and calls == []
+    now = time.monotonic()
+    for key, (_, faults) in hs.DBW_REPORTS.items():
+        fake.dbw.update(key, NS(enabled=key == 'steering', **{f: False for f in faults}), now)
+    assert Station.command(fake, 'reset --confirm-scene-clear')['ok'] is False and calls == []
+    for key, (_, faults) in hs.DBW_REPORTS.items():
+        fake.dbw.update(key, NS(enabled=False, **{f: False for f in faults}), time.monotonic())
+    assert Station.command(fake, 'reset --confirm-scene-clear')['ok'] is True and calls == ['reset']
+
+
 def test_dbw_interlock_default_off_and_only_the_vehicle_profile_enables_it():
     assert hs.DEFAULTS['dbw_interlock.enabled'] is False and hs.DEFAULTS[hs.DBW_REPORT_MAX_AGE_S] == .5
     params, flat = profile_params()
