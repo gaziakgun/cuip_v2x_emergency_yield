@@ -55,6 +55,18 @@ existing profile was changed; `test_existing_profiles_are_unchanged` checks this
   - `h2.bench_override` exists only so that bench campaigns with a moving simulated vehicle can run. It is
     refused outside an isolated bench domain.
   - An H3 (moving) variant will be a separate file. It does not exist yet.
+- **HIL integration mode** (decided 2026-12-19, f8c0cf6): `hil_trigger_without_autonomous`.
+  - Default false. True only in this profile; every other profile, including the development `''` profile,
+    refuses to start with it.
+  - Effect: an **armed** encounter whose deciding station is the reserved `0xF0000001` may *start* the stop
+    while Autoware is not in AUTONOMOUS.
+  - Not affected: release (`release_checks_ready` still needs AUTONOMOUS), arming, the H2 lock and the
+    authority.
+  - Status and log: "HIL integration mode: AUTONOMOUS not required; no physical effect expected while not
+    engaged".
+  - Fixed after start (parameter lock).
+  - It makes H2 a software-integration test with the vehicle in MANUAL. GATE_MANUAL_MODE.md records the bench
+    behaviour of the real gate in that mode.
 - **Status split** (`status_split.py`; publishing only, no decision reads it; decided 2026-12-19):
   - `/v2x/emergency_yield/status` carries the **compact** status at 10 Hz, bounded to 1 KB (~0.85 KB
     nominal). It holds state, reason, the deciding track and τ, stop ownership, arming, alarms, faults, the
@@ -143,7 +155,104 @@ resumes, so a short motion remains possible. A real fix needs a validity check w
   in H2; the release path moves to H3.
 - **Bench finding H2-0 (2026-12-19), blocker B-A of the H2 test card:** the coordinator's *trigger* also needs
   AUTONOMOUS (`yield_decision.py`). With the plant in STOP mode, armed, and an ambulance injected, no stop was
-  placed: state `IDLE`, reason `autonomous control not active`. Option (a) therefore cannot place a stop on
-  the vehicle until this is decided. Nothing was changed for it.
+  placed: state `IDLE`, reason `autonomous control not active`. Option (a) therefore could not place a stop on
+  the vehicle. **Resolved 2026-12-19** by the HIL integration mode (f8c0cf6, §2). With it, H2-0 places the stop
+  (see the integration-mode results below).
+- **HIL integration mode (f8c0cf6), plant not in AUTONOMOUS (mode STOP):**
+  - Unit tests: test_arch_c.py 110; full suite 2350 passed, 1 skipped.
+  - Gate measurement: GATE_MANUAL_MODE.md (G1–G5). `set_stop` is accepted and our source listed; the stop
+    holds from the first cycle when AUTONOMOUS is engaged while it is held.
+  - H2-locked checks **10/10** (`h2_bench_integ/`; H2-3 rerun with a corrected check in
+    `h2_bench_integ_h23/`). H2-0 now places the stop.
+  - Fault subset (`INTEG_MODE_SUBSET.md`):
+    - F8 reasserted 20/20;
+    - F9:route not stopped without an alarm, 0;
+    - F10 not applicable (no release path without AUTONOMOUS);
+    - motion figures are a bench artefact of the gate filter with control disabled (G3b).
 - **Status split (11e72a6):** coordinator payload 11.9 / 29.3 KB/s (idle-armed / encounter), was 135.4 / 196.8.
   The compact message is 656–821 B. Domain-5 total 19.7 / 83.5 KB/s (PARTICIPANTS_DOMAIN5.md).
+
+## 8. Stages
+
+Each physical stage needs its own reviewed card, the vehicle team's approval and the previous stage's pass.
+Nothing here authorizes a vehicle test.
+
+| Stage | What | Physical effect | Status |
+|---|---|---|---|
+| H0 | Read-only XM1 review | none | Done; baseline frozen 2026-12-14 (F6, D1/D3 open) |
+| H1 / H1b | Bench validation on the development machine (real gate, simulated plant); C campaign and MATRIX.md | none | Done on the bench |
+| **H2** | **Software integration** on the real gate in domain 5. The vehicle is in park and in MANUAL (Autoware not engaged); HIL integration mode (`hil_trigger_without_autonomous`); every stop cleared by R1/R2 | **none expected** | Card H2_TEST_CARD.md (draft); not approved |
+| **H2b** | **Physical brake effect** of a stop: closed area, very low speed, safety driver, coordinated with the vehicle team. Part 1: a normal Autoware stop (D1 reference). Part 2: our stop | yes: creep speed only | Outline below. Documentation only; nothing implemented |
+| H3 | First controlled physical encounter (ambulance from behind) at low speed on a closed course, including the operator-confirmed automatic release path | yes | Not started; needs a separate moving profile (not made) and F11 (§6) |
+
+### 8.1 H2b: physical brake effect (outline for the vehicle team; documentation only)
+
+**Purpose.** Before any encounter-level test (H3), measure what a stop through `vehicle_cmd_gate` physically
+does on this vehicle:
+
+- first for Autoware's own stop (the D1 reference);
+- then for our `set_stop` source, with Autoware engaged at creep speed.
+
+H2 showed only that the software integrates. H2b is the first stage where our stop is expected to brake.
+
+**Entry criteria (all):**
+
+1. H2 passed on the vehicle (H2_TEST_CARD.md §6, all criteria, signed). No open H2 finding.
+2. **D1/D3 disposition** in writing from the vehicle team:
+   - **D1:** how the Raptor DBW realizes the gate's stop command (velocity 0 with −1.5 m/s², jerk-limited; on a
+     MANUAL→AUTO transition, the transition filter's ~−1.0 m/s²). Includes GATE_MANUAL_MODE.md Q1–Q4.
+   - **D3:** what happens to a held stop if the gate restarts (motion during the gate downtime cannot be
+     prevented by us; MATRIX.md F8).
+3. Vehicle-team approval of an H2b card and of the **H2b profile file**, a separate reviewed file that does not
+   exist yet. It would be identical to `vehicle_hil_stop_only` except:
+   - the H2 lock limit is replaced by the H2b creep-speed cap that the vehicle team sets;
+   - `hil_trigger_without_autonomous: false`, because Autoware is engaged, so the trigger needs real AUTONOMOUS;
+   - still no automatic release.
+4. A closed area with a straight, flat segment and no traffic. A safety driver in the seat with hands and foot
+   ready. The vehicle team's e-stop is tested at the start of the session. Abort means briefed.
+5. Logging agreed and tested:
+   - gate input and output (`/control/command/control_cmd`) and `is_stopped`;
+   - our `set_stop` request and response times;
+   - odometry and IMU (speed, longitudinal acceleration);
+   - the DBW command/status log, including override flags;
+   - brake command or pressure, if the vehicle exposes it.
+
+**Part 1: D1 reference (no project software in the command path).** Autoware stops the vehicle normally from
+creep speed: a stop point or goal defined by the vehicle team, at speeds v₀ ≤ the cap. Repeated n times
+(number set by the vehicle team).
+
+**Part 2: our stop.** The H2b profile, Autoware engaged (AUTONOMOUS) at creep speed v₀ ≤ the cap, then a
+synthetic encounter from the station, armed. The coordinator places its stop through the gate.
+
+- The safety driver disengages before any R1, because R1 while engaged releases the vehicle to the plan
+  (GATE_MANUAL_MODE.md G3c).
+- Optional sub-case, only if the vehicle team agrees: the supervisor's protective stop, with the coordinator
+  frozen at standstill.
+
+**What it must measure (both parts, per run):**
+
+- **Speeds and distances:** v₀, peak and mean deceleration, peak jerk, stopping distance and time.
+- **Latency chain** (Part 2): trigger → `set_stop` request → response → listed in `is_stopped` → first gate output
+  with velocity 0 → deceleration onset at the vehicle → standstill.
+- **DBW behaviour:** mode transitions, override or fault flags, and any brake-pedal-override interaction.
+- **Standstill:** the vehicle holds with the stop listed (no creep) for a defined time.
+- **Comparison:** Part 2 against Part 1. Is the gate's moderate stop comparable, and within the deceleration
+  and jerk envelope the vehicle team accepts?
+- **Release:** after disengage and R1, no motion. The gate output returns to the follower command (expected
+  0 while disengaged).
+
+**Abort rules (any one: the safety driver brakes and takes control; the vehicle team's e-stop if needed):**
+
+- the speed exceeds the cap;
+- no stop is placed within the agreed time after the trigger (Part 2), or no deceleration onset within the
+  agreed time after the gate's stop output;
+- deceleration or jerk outside the agreed envelope, in either direction (too weak or too harsh);
+- any DBW fault or override, or any unexpected mode transition;
+- motion after standstill while our stop is listed;
+- any coordinator or supervisor alarm or fault not caused by the run: speed lock, Y6, supervisor, stop path;
+- loss of localization;
+- an unexpected source in `is_stopped`, or `is_stopped` unknown;
+- the safety driver's or the vehicle team's call.
+
+**Exit:** a written H2b report (measurements against the envelope, every abort explained), plus the vehicle
+team's decision whether H3 may be planned, and at what speed cap.
