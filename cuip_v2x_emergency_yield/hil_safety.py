@@ -156,6 +156,13 @@ class ContextAlarm:
         return dict(fresh=dict(self.fresh), seen=dict(self.seen), alarms=dict(self.latched))
 
 
+def periodic_due(now, last, period, tick):
+    """Whether a periodic message is due on a timer of ``tick`` seconds. Half a tick of tolerance keeps the
+    effective period at ``period`` despite timer jitter (without it, a 0.1 s heartbeat on a 0.05 s timer often
+    slipped to 0.15 s: 7.9 Hz measured on the bench, 2026-12-19)."""
+    return now-last >= period-tick/2.
+
+
 def dispatch_block(*, stop, armed, encounter_armed, h2_block):
     """Why set_stop(``stop``) must not be sent ('' = it may). The H2 lock blocks everything; arming
     is required for any release and for a new stop; a stop of an encounter armed in time may be

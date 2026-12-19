@@ -62,7 +62,9 @@ import time
 
 from .action_authority import STOP, ActionAuthority, create_client, reject_parameter_updates
 from .heartbeat import MODES, PROTECTIVE, PULLOVER_MODES, WATCHDOG_DEFAULTS, WATCHDOG_SOURCE, YIELD_SOURCE, decode
-from .hil_safety import DEFAULTS as HIL_SAFETY_DEFAULTS, H2_SPEED_LOCK, H2Lock
+from .hil_safety import DEFAULTS as HIL_SAFETY_DEFAULTS, H2_SPEED_LOCK, H2Lock, periodic_due
+
+SUPERVISOR_TICK_S = .05
 from .stop_supervision import (RELEASE_OWNERSHIP_TIMEOUT, RELEASE_RESPONSE_TIMEOUT, RETRY_POLICY,
                                STOP_OUTCOME_UNKNOWN, STOP_OWNERSHIP_TIMEOUT, STOP_RESPONSE_TIMEOUT,
                                retry_block)
@@ -704,7 +706,7 @@ def main(args=None):
             self.last_status_pub = -math.inf
             self.last_diag = -math.inf
             self.steady = Clock(clock_type=ClockType.STEADY_TIME)
-            self.create_timer(.05, self.tick, clock=self.steady)
+            self.create_timer(SUPERVISOR_TICK_S, self.tick, clock=self.steady)
             self.Msgs = (String, DiagnosticArray, DiagnosticStatus, KeyValue, SetStop)
             self.get_logger().info(
                 f'yield node watchdog: heartbeat {p["watchdog.heartbeat_topic"]}, timeout '
@@ -733,7 +735,7 @@ def main(args=None):
         def publish_supervisor_heartbeat(self, now):
             """Y2 heartbeat: stop_path_ready = this process may command its own source and the gate
             service exists, its gate state is trusted and no acknowledgment fault is latched."""
-            if self.hb_pub is None or now-self.hb_last < self.hb_period:
+            if self.hb_pub is None or not periodic_due(now, self.hb_last, self.hb_period, SUPERVISOR_TICK_S):
                 return
             ack = self.logic.ack
             ready = bool(self.authority.permits(STOP) and self.client.service_is_ready() and self.logic.gate_seen

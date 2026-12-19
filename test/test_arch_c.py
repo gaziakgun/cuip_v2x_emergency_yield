@@ -478,3 +478,17 @@ def test_supervisor_refuses_a_different_stop_service_or_source():
     for key, value in (('watchdog.stop_service', '/other/set_stop'), ('watchdog.source', 'other'),
                        ('watchdog.alarm_on_stop_faults', False), ('arming.enabled', False)):
         assert dep.supervisor_vehicle_hil_refusal(dict(flat, **{key: value}), ISOLATED) != ''
+
+
+def test_supervisor_heartbeat_keeps_its_period_despite_timer_jitter():
+    import random
+    rng = random.Random(1)
+    t, last, sent = 0., -1., []
+    while t < 60.:
+        t += .05 + rng.uniform(-.004, .004)            # 0.05 s timer with jitter
+        if hs.periodic_due(t, last, .1, .05):
+            sent.append(t)
+            last = t
+    gaps = [b-a for a, b in zip(sent, sent[1:])]
+    assert 9.5 <= len(sent)/60. <= 10.5               # ~10 Hz (the strict rule gave ~7.9 Hz)
+    assert max(gaps) < .2                              # always inside the 0.2 s Y2 window
