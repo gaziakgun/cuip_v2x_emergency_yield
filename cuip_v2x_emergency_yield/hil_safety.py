@@ -29,10 +29,24 @@ H2_SPEED_LOCK = 'h2_speed_lock'
 CONTEXT_LOST = {kind: 'context_lost_'+kind for kind in CONTEXT_KINDS}
 OPERATOR_ALARMS = (H2_SPEED_LOCK,) + tuple(CONTEXT_LOST.values())
 
+HIL_TRIGGER_WITHOUT_AUTONOMOUS = 'hil_trigger_without_autonomous'
+HIL_INTEGRATION_NOTE = 'HIL integration mode: AUTONOMOUS not required; no physical effect expected while not engaged'
+
+
+def hil_integration_trigger(enabled, armed, autonomous, station, reserved_station):
+    """May an encounter START without AUTONOMOUS? Only with the profile flag, an open arming window and the
+    reserved synthetic station deciding; never needed (False) when AUTONOMOUS anyway. Pure."""
+    return bool(enabled is True and armed and not autonomous and station is not None and station == reserved_station)
+
+
 # Declared by the yield node and by the supervisor (both read what applies to them).
 DEFAULTS = {'arming.enabled': False, 'arming.window_s': 300.,
             'h2.max_speed_mps': 0., 'h2.bench_override': False, 'h2.speed_timeout_s': 1.,
-            'context_alarm.enabled': False}
+            'context_alarm.enabled': False,
+            # H2 software-integration mode (decision 2026-12-19, B-A option 1): an ARMED encounter from the reserved
+            # synthetic station may trigger the stop without AUTONOMOUS. Default false; only vehicle_hil_stop_only
+            # sets it, any other profile refuses to start with it (deployment.py). Release rules are unchanged.
+            HIL_TRIGGER_WITHOUT_AUTONOMOUS: False}
 
 
 def _positive(value, name):

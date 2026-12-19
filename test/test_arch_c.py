@@ -313,7 +313,7 @@ class _FakeLog:
     def error(self, text):
         self.lines.append(text)
 
-    info = warning = error
+    info = warning = warn = error
 
 
 class _FakeCoord(ArchCNodeMixin):
@@ -759,3 +759,125 @@ def test_profile_publishes_compact_status_without_detail():
     assert 'status.compact' in dep.vehicle_hil_refusal(dict(flat, **{'status.compact': False}), ISOLATED)
     # The detailed status is a bench-only diagnostic (isolated domain).
     assert dep.vehicle_hil_refusal(dict(flat, **{'status.detail_enabled': True}), ISOLATED) == ''
+
+
+# ================================================================ H2 integration mode (B-A option 1, 2026-12-19)
+from cuip_v2x_emergency_yield.action_authority import reject_parameter_updates  # noqa: E402
+from cuip_v2x_emergency_yield.yield_decision import Observation as YObs, YieldDecision  # noqa: E402
+
+RESERVED = dep.HIL_STATION_ID
+
+
+@pytest.mark.parametrize('enabled,armed,autonomous,station,expect', [
+    (True, True, False, RESERVED, True),
+    (False, True, False, RESERVED, False),        # flag off (every other profile)
+    ('true', True, False, RESERVED, False),       # only a real boolean True enables it
+    (True, False, False, RESERVED, False),        # not armed
+    (True, True, False, 0x12345678, False),       # another station
+    (True, True, False, None, False),             # no deciding station
+    (True, True, True, RESERVED, False),          # AUTONOMOUS anyway: not needed, not reported as used
+])
+def test_hil_integration_trigger_needs_flag_arming_and_the_reserved_station(enabled, armed, autonomous, station, expect):
+    assert hs.hil_integration_trigger(enabled, armed, autonomous, station, RESERVED) is expect
+
+
+def yobs(**kw):
+    v = dict(valid=True, sample_time=0., distance=50., longitudinal=-50., closing_speed=10., ambulance_speed=15.,
+             tta=5., autonomous=False, route_ready=True, resume_ready=False, ego_speed=0.)
+    v.update(kw)
+    return YObs(**v)
+
+
+def test_without_the_mode_a_non_autonomous_encounter_never_starts_as_before():
+    p = YieldDecision()
+    for t in (0., .6, 1.2):
+        assert p.step(t, yobs(sample_time=t)) == 'none'
+    assert not p.active and p.reason == 'autonomous control not active'
+
+
+def test_with_the_mode_the_encounter_starts_but_never_releases_without_autonomous():
+    p = YieldDecision()
+    p.step(0., yobs(hil_integration=True))
+    assert p.step(.6, yobs(sample_time=.6, hil_integration=True)) == 'request_stop' and p.active
+    hold = dict(hold_observed=True, stop_accepted=True, hil_integration=False)
+    p.step(.7, yobs(sample_time=.7, **hold))
+    p.step(1.8, yobs(sample_time=1.8, **hold))
+    actions = [p.step(t, yobs(sample_time=t, distance=200., longitudinal=200., tta=math.inf, **hold))
+               for t in (2., 3., 4.1, 6., 9.)]
+    assert 'release_stop' not in actions                   # resume_ready stays false without AUTONOMOUS
+
+
+def test_release_checks_still_require_autonomous_in_the_node():
+    src = open(os.path.join(PACKAGE, 'cuip_v2x_emergency_yield', 'emergency_yield_node.py')).read()
+    expr = src[src.index('self.release_checks_ready = bool('):][:200]
+    assert 'o.autonomous' in expr and 'hil_integration' not in expr
+
+
+class _IntegNode(ArchCNodeMixin):
+    def __init__(self, flag, armed, station=RESERVED, ev=False, autonomous=False):
+        self.p = {hs.HIL_TRIGGER_WITHOUT_AUTONOMOUS: flag, 'station_id': station}
+        self.arming = hs.Arming(300.)
+        if armed:
+            self.arming.arm(time.monotonic())
+        self.ev_enabled, self.focus_station = ev, station
+        self.policy = NS(active=False)
+        self.log = _FakeLog()
+        self._auto = autonomous
+
+    def get_logger(self):
+        return self.log
+
+    def autonomous(self):
+        return self._auto
+
+
+def test_node_mode_active_only_armed_with_the_reserved_station_and_logged():
+    n = _IntegNode(True, True)
+    assert n.hil_integration_active(False) is True
+    assert any(hs.HIL_INTEGRATION_NOTE in line for line in n.log.lines)
+    assert n.hil_integration_status()['note'] == hs.HIL_INTEGRATION_NOTE
+    assert _IntegNode(True, False).hil_integration_active(False) is False              # unarmed
+    assert _IntegNode(True, True, station=7).hil_integration_active(False) is False    # other station
+    assert _IntegNode(True, True, station=7, ev=True).hil_integration_active(False) is False
+    assert _IntegNode(True, True, ev=True).hil_integration_active(False) is True        # classifier focus
+    assert _IntegNode(False, True).hil_integration_active(False) is False              # flag off
+    assert _IntegNode(False, True).hil_integration_status() is None
+    assert _IntegNode(True, True, autonomous=True).hil_integration_status()['note'] is None
+
+
+def test_mode_note_is_in_the_compact_status():
+    full = full_status()
+    full['hil_safety']['integration'] = dict(enabled=True, autonomous=False, note=hs.HIL_INTEGRATION_NOTE)
+    text = split.encode_compact(full)
+    assert len(text.encode()) <= split.COMPACT_MAX_BYTES and 'truncated' not in text
+    assert json.loads(text)['hil_safety']['integration'] == hs.HIL_INTEGRATION_NOTE
+
+
+@pytest.mark.parametrize('profile', ['', 'in_lane_stop', 'hil_stop_only', 'shadow'])
+def test_every_other_profile_refuses_the_flag(profile):
+    params = {'deployment_profile': profile, hs.HIL_TRIGGER_WITHOUT_AUTONOMOUS: True, 'execute_actions': False}
+    assert 'hil_trigger_without_autonomous' in dep.deployment_profile_refusal(params, ISOLATED)
+    params[hs.HIL_TRIGGER_WITHOUT_AUTONOMOUS] = False
+    assert 'hil_trigger_without_autonomous' not in dep.deployment_profile_refusal(params, ISOLATED)
+
+
+def test_flag_default_false_and_set_only_in_vehicle_hil_stop_only():
+    assert hs.DEFAULTS[hs.HIL_TRIGGER_WITHOUT_AUTONOMOUS] is False
+    for name in os.listdir(os.path.join(PACKAGE, 'config')):
+        if name.endswith('.yaml'):
+            text = open(os.path.join(PACKAGE, 'config', name)).read()
+            assert ('hil_trigger_without_autonomous: true' in text) == (name == 'vehicle_hil_stop_only.yaml'), name
+    _, flat = profile_params()
+    assert flat[hs.HIL_TRIGGER_WITHOUT_AUTONOMOUS] is True and dep.deployment_profile_refusal(
+        dict(flat, deployment_profile=dep.VEHICLE_HIL_PROFILE), ISOLATED) == ''
+
+
+def test_flag_cannot_be_enabled_at_runtime():
+    from rclpy.parameter import Parameter
+    captured, log = [], _FakeLog()
+    node = NS(add_on_set_parameters_callback=captured.append, get_logger=lambda: log)
+    reject_parameter_updates(node, 'the emergency yield node')
+    result = captured[0]([Parameter(hs.HIL_TRIGGER_WITHOUT_AUTONOMOUS, value=True)])
+    assert result.successful is False and 'hil_trigger_without_autonomous' in log.lines[0]
+    node_src = open(os.path.join(PACKAGE, 'cuip_v2x_emergency_yield', 'emergency_yield_node.py')).read()
+    assert "reject_parameter_updates(self, 'the emergency yield node')" in node_src

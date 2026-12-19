@@ -39,6 +39,9 @@ class Observation:
     ambulance_speed: float = 0.
     tta: float = math.inf
     autonomous: bool = False
+    # H2 integration mode (hil_safety.hil_integration_trigger): the encounter may START without AUTONOMOUS.
+    # It never satisfies a release (release_checks_ready still needs ``autonomous``).
+    hil_integration: bool = False
     route_ready: bool = False
     context_changed: bool = False
     hold_observed: bool = False
@@ -99,13 +102,13 @@ class YieldDecision:
                                're-trigger suppressed for this station until it is seen ahead '
                                'beyond the release radius or its SRMs stop')
                 return self.action
-            ready = position_valid and o.route_ready and o.autonomous
+            ready = position_valid and o.route_ready and (o.autonomous or o.hil_integration)
             self.state = 'MONITORING' if ready and inside else 'IDLE'
             if not position_valid:
                 self.reason = o.reason if not o.valid else 'invalid ambulance distance'
             elif not o.route_ready:
                 self.reason = 'mission route not ready'
-            elif not o.autonomous:
+            elif not (o.autonomous or o.hil_integration):
                 self.reason = 'autonomous control not active'
             elif not inside:
                 self.reason = ('ambulance outside yield radius' if o.trigger is None else

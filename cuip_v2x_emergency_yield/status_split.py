@@ -106,7 +106,8 @@ def compact_status(full, detail_enabled=False, detail_topic=DETAIL_TOPIC):
                               blocking=_text(h2.get('blocking'), 64)) if hs.get('h2') else None,
                       context=dict(stale=sorted(k for k, v in ((hs.get('context') or {}).get('fresh') or {}).items()
                                                 if not v)),
-                      supervisor_heartbeat_fresh=hs.get('supervisor_heartbeat_fresh'))
+                      supervisor_heartbeat_fresh=hs.get('supervisor_heartbeat_fresh'),
+                      integration=_text((hs.get('integration') or {}).get('note'), 100))
     hold = full.get('srm_hold')
     watchdog = full.get('watchdog') or {}
     out = dict(schema=COMPACT_SCHEMA, stamp_s=_num((full.get('timing') or {}).get('ros_now_s'), 3),

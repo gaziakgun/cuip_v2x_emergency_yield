@@ -14,6 +14,7 @@ import time
 
 from . import hil_safety as hs
 from . import stop_supervision as ss
+from .deployment import HIL_STATION_ID
 from .heartbeat import INHIBITED
 
 
@@ -25,6 +26,10 @@ class ArchCNodeMixin:
         self.context_alarm = hs.ContextAlarm() if p['context_alarm.enabled'] else None
         self.encounter_armed = False
         self.arch_c_events = []
+        self.hil_integration_logged = False
+        if p.get(hs.HIL_TRIGGER_WITHOUT_AUTONOMOUS, False) is True:
+            self.get_logger().warn(hs.HIL_INTEGRATION_NOTE+': an ARMED encounter from the reserved station 0xF0000001 '
+                                   'may trigger the stop while Autoware is not in AUTONOMOUS; release rules unchanged')
         if self.arming is not None or self.h2 is not None:
             self.adapter.dispatch_gate = self.arch_c_dispatch_block
         if self.arming is not None:
@@ -63,6 +68,28 @@ class ArchCNodeMixin:
                                         'operator: abort per the test card, then acknowledge_alarms')
         if self.adapter.released:
             self.encounter_armed = False
+
+    def hil_integration_active(self, autonomous):
+        """H2 integration mode (hil_safety.hil_integration_trigger): may an encounter start without AUTONOMOUS now?"""
+        enabled = self.p.get(hs.HIL_TRIGGER_WITHOUT_AUTONOMOUS, False)
+        if enabled is not True:
+            return False
+        station = self.focus_station if getattr(self, 'ev_enabled', False) else self.p.get('station_id')
+        armed = bool(self.arming is not None and self.arming.armed(time.monotonic()))
+        active = hs.hil_integration_trigger(enabled, armed, autonomous, station, HIL_STATION_ID)
+        if active and not self.policy.active and not getattr(self, 'hil_integration_logged', False):
+            self.hil_integration_logged = True
+            self.get_logger().warn(hs.HIL_INTEGRATION_NOTE+' (armed encounter from the reserved station 0xF0000001)')
+        if self.policy.active is False and not active:
+            self.hil_integration_logged = False
+        return active
+
+    def hil_integration_status(self):
+        enabled = self.p.get(hs.HIL_TRIGGER_WITHOUT_AUTONOMOUS, False) is True
+        if not enabled:
+            return None
+        autonomous = self.autonomous()
+        return dict(enabled=True, autonomous=autonomous, note=None if autonomous else hs.HIL_INTEGRATION_NOTE)
 
     def arming_active(self, mono):
         return bool(self.arming is not None and (self.arming.armed(mono) or self.encounter_armed))
@@ -132,7 +159,8 @@ class ArchCNodeMixin:
                     h2=self.h2.status(mono) if self.h2 else None,
                     context=self.context_alarm.status() if self.context_alarm else None,
                     alarms=self.arch_c_alarms(), dispatch_blocked=self.adapter.dispatch_blocked or None,
-                    supervisor_heartbeat_fresh=self.supervisor.heartbeat_fresh(mono))
+                    supervisor_heartbeat_fresh=self.supervisor.heartbeat_fresh(mono),
+                    integration=self.hil_integration_status())
 
     # ------------------------------------------------------------ operator services
     def arm_refusal(self, mono):

@@ -1339,6 +1339,7 @@ class EmergencyYieldNode(ArchCNodeMixin, EvNodeMixin, PulloverNodeMixin, Node):
                         hold_observed=self.adapter.seen_status and self.adapter.own_hold,
                         stop_accepted=self.adapter.hold_confirmed,
                         released=self.adapter.released)
+        o.hil_integration = self.hil_integration_active(o.autonomous)
         if not self.fresh(self.ego, self.ego_receipt, now):
             self.clear_resume_confirmation()
             o.reason = 'localization stale/invalid frame'

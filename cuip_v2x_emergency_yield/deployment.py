@@ -226,6 +226,9 @@ def supervisor_vehicle_hil_refusal(parameters, environ=None):
 def deployment_profile_refusal(parameters, environ=None):
     """Diagnostic text if the named deployment profile's invariants are violated, else ''."""
     profile = parameters.get('deployment_profile', '')
+    if parameters.get('hil_trigger_without_autonomous', False) is not False and profile != VEHICLE_HIL_PROFILE:
+        return (f'hil_trigger_without_autonomous is allowed only in the {VEHICLE_HIL_PROFILE!r} profile '
+                f'(deployment_profile {profile!r}); refusing to start')
     if profile == '':
         return ''
     on = lambda key: parameters.get(key, False) is not False

@@ -184,7 +184,9 @@ class Station(StopReset):
                     coordinator=dict(age_s=None if ct is None else round(now-ct, 2), state=c.get('state'),
                                      reason=c.get('reason'), faults=c.get('faults'), armed=(hs.get('arming') or {}),
                                      encounter_armed=hs.get('encounter_armed'), alarms=hs.get('alarms'),
-                                     h2=hs.get('h2'), context_stale=stale, dispatch_blocked=hs.get('dispatch_blocked'),
+                                     h2=hs.get('h2'), context_stale=stale,
+                                     integration=hs.get('integration') if isinstance(hs.get('integration'), str)
+                                     else (hs.get('integration') or {}).get('note'), dispatch_blocked=hs.get('dispatch_blocked'),
                                      decision=c.get('decision'), ownership=ack.get('ownership_state'),
                                      own_source_in_gate=ack.get('own_source_in_gate'),
                                      passed=c.get('ambulance_has_passed'), release_blockers=c.get('release_blockers'),
