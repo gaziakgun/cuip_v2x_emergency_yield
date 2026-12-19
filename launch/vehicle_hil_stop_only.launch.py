@@ -16,6 +16,10 @@ bench_h2_override_mps:=<v> (bench only): runs the moving-vehicle fault campaign 
 speed lock raised to <v>; written to a temporary copy of the profile with
 h2.bench_override true, which the node, the supervisor and this launch refuse outside an
 isolated bench domain. The reviewed profile file is never changed.
+
+bench_status_detail:=true (bench only): also publishes the detailed coordinator status on
+/v2x/emergency_yield/status_detail (1 Hz or on change; status_split.py), likewise through a
+temporary copy; refused outside an isolated bench domain.
 """
 import os
 import tempfile
@@ -30,7 +34,7 @@ import yaml
 PROFILE = 'vehicle_hil_stop_only'
 CONFIG = 'vehicle_hil_stop_only.yaml'
 GROUPS = ('watchdog', 'native_pull_over', 'pull_over', 'move_over', 'multilane', 'oncoming', 'pullover',
-          'arming', 'h2', 'context_alarm')
+          'arming', 'h2', 'context_alarm', 'status')
 
 
 def flatten(params):
@@ -62,13 +66,17 @@ def include(context):
     params = doc['/**']['ros__parameters']
     override = LaunchConfiguration('bench_h2_override_mps').perform(context).strip()
     notes = []
+    detail = LaunchConfiguration('bench_status_detail').perform(context).strip().lower() in ('1', 'true', 'yes')
+    if detail:
+        params.setdefault('status', {}).update(detail_enabled=True)
+        notes.append('BENCH DETAILED STATUS on (isolated bench only)')
     if override:
         params.setdefault('h2', {}).update(max_speed_mps=float(override), bench_override=True)
         notes.append(f'BENCH H2 OVERRIDE {float(override):g} m/s (isolated bench only)')
     text = refusal(LaunchConfiguration('authorize_hil').perform(context), os.environ, params)
     if text:
         raise ValueError(text)
-    if override:
+    if override or detail:
         handle = tempfile.NamedTemporaryFile('w', prefix='vehicle_hil_bench_', suffix='.yaml', delete=False)
         with handle:
             yaml.safe_dump(doc, handle)
@@ -93,5 +101,7 @@ def generate_launch_description():
         DeclareLaunchArgument('vehicle_info_file', default_value=''),
         DeclareLaunchArgument('bench_h2_override_mps', default_value='',
                               description='bench only: raise the H2 lock for the moving fault campaign'),
+        DeclareLaunchArgument('bench_status_detail', default_value='false',
+                              description='bench only: also publish the detailed coordinator status at 1 Hz'),
         OpaqueFunction(function=include),
     ])

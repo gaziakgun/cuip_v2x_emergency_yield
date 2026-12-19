@@ -55,6 +55,19 @@ existing profile was changed; `test_existing_profiles_are_unchanged` checks this
   - `h2.bench_override` exists only so that bench campaigns with a moving simulated vehicle can run. It is
     refused outside an isolated bench domain.
   - An H3 (moving) variant will be a separate file. It does not exist yet.
+- **Status split** (`status_split.py`; publishing only, no decision reads it; decided 2026-12-19):
+  - `/v2x/emergency_yield/status` carries the **compact** status at 10 Hz, bounded to 1 KB (~0.85 KB
+    nominal). It holds state, reason, the deciding track and τ, stop ownership, arming, alarms, faults, the
+    H2 speed, stale context and the reported release blockers.
+  - It is a strict subset of the full status with the same key names, so the station, the observer and the
+    bench harness read it unchanged. The topic keeps exactly one publisher (the single-instance checks rely
+    on it).
+  - The full, **detailed** status (all tracks, source quality flags, ambiguous clusters, latency statistics)
+    goes to `/v2x/emergency_yield/status_detail` at 1 Hz or on change.
+  - `status.detail_enabled` is **false** in this profile. Only an isolated bench may enable it
+    (`bench_status_detail:=true`).
+  - `status.compact` must be true here (refused otherwise). Every other profile keeps the full status at 10 Hz
+    (default `status.compact: false`).
 
 ## 3. The three fixes
 

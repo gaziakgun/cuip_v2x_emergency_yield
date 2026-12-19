@@ -55,6 +55,7 @@ from .action_authority import (ActionAuthority, VELOCITY_LIMIT, STOP, ROUTE, LAT
 from .shoulder_policy import ShoulderYieldDecision
 from . import hypothetical_shadow
 from . import hil_safety
+from . import status_split
 from .arch_c_node import ArchCNodeMixin
 from .native_bridge import NativeBridge, DEFAULTS as NATIVE_DEFAULTS
 from .native_mission import FUTURE_STAMP_TOLERANCE_S, MAX_FUTURE_STAMP_TOLERANCE_S, STAMP_ROUNDING_S
@@ -136,6 +137,8 @@ class EmergencyYieldNode(ArchCNodeMixin, EvNodeMixin, PulloverNodeMixin, Node):
         # Architecture C (arch_c_node.py, hil_safety.py): arming, H2 speed lock, Y6 context alarm;
         # all off by default, enabled only by config/vehicle_hil_stop_only.yaml.
         defaults.update(hil_safety.DEFAULTS)
+        # Status split (status_split.py): publishing only; off (full status at 10 Hz) by default.
+        defaults.update(status_split.DEFAULTS)
         self.p = {key: self.declare_parameter(key, value).value for key, value in defaults.items()}
         # Fixed for the life of the process, before any client or publisher exists.
         self.action_authority = ActionAuthority(self.p['deployment_profile'], self.p['execute_actions'])
@@ -325,6 +328,12 @@ class EmergencyYieldNode(ArchCNodeMixin, EvNodeMixin, PulloverNodeMixin, Node):
             sub(PredictedObjects, self.p['pull_over.objects_topic'], self.on_objects, sensor)
         self.candidate_pub = self.create_publisher(MarkerArray, '/v2x/emergency_yield/shoulder_candidates', latched)
         self.status_pub = self.create_publisher(String, '/v2x/emergency_yield/status', latched)
+        # Status split (status_split.py; publishing only). /status keeps exactly one publisher (this node).
+        self.status_compact = bool(self.p['status.compact'])
+        self.detail_pub = self.detail_schedule = None
+        if self.status_compact and self.p['status.detail_enabled']:
+            self.detail_schedule = status_split.DetailSchedule(self.p['status.detail_period_s'])
+            self.detail_pub = self.create_publisher(String, self.p['status.detail_topic'], latched)
         self.fault_pub = self.create_publisher(String, ss.FAULT_TOPIC, latched)
         self.heartbeat_pub = (self.create_publisher(String, self.p['watchdog.heartbeat_topic'], 10)
                               if self.p['watchdog.enabled'] else None)
@@ -606,6 +615,19 @@ class EmergencyYieldNode(ArchCNodeMixin, EvNodeMixin, PulloverNodeMixin, Node):
                 or endpoint.qos_profile.durability != DurabilityPolicy.TRANSIENT_LOCAL):
             return None
         return gid
+
+    def publish_status(self, status):
+        """Publishing only (status_split.py): the full status at every tick, or, with status.compact, the compact
+        status at every tick and the full one on the detail topic at most every status.detail_period_s or on a
+        change (disabled with status.detail_enabled false)."""
+        if not self.status_compact:
+            self.status_pub.publish(String(data=json.dumps(status, allow_nan=False)))
+            return
+        self.status_pub.publish(String(data=status_split.encode_compact(
+            status, self.detail_pub is not None, self.p['status.detail_topic'])))
+        if self.detail_pub is not None and self.detail_schedule.due(time.monotonic(),
+                                                                    status_split.detail_change_key(status)):
+            self.detail_pub.publish(String(data=json.dumps(status, allow_nan=False)))
 
     def mark_context_changed(self, reason):
         """Context change ends the encounter; the reason is kept for diagnostics."""
@@ -1924,7 +1946,7 @@ class EmergencyYieldNode(ArchCNodeMixin, EvNodeMixin, PulloverNodeMixin, Node):
         if self.hypothetical is not None:
             # After the real decision and every real field: reported, never executed.
             status['hypothetical_evaluation'] = self.hypothetical.step(now, observation)
-        self.status_pub.publish(String(data=json.dumps(status, allow_nan=False)))
+        self.publish_status(status)
         self.publish_heartbeat(observation)
         self.tick_duration_s = round(time.monotonic()-tick_wall, 6)
         log = (status['state'], status['reason'], status['error'])

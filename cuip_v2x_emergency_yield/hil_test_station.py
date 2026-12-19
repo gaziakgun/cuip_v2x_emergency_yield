@@ -42,6 +42,7 @@ from std_srvs.srv import Trigger
 
 from .deployment import HIL_STATION_ID, HIL_TOPIC_PREFIX, VEHICLE_HIL_REVIEW_NOTE
 from .reset_stop import SOURCE, WATCHDOG_SOURCE, StopReset
+from . import status_split
 
 BSM_TOPIC = HIL_TOPIC_PREFIX + 'observations/bsm'
 STATION_HEX = '%08X' % HIL_STATION_ID
@@ -120,7 +121,9 @@ class Station(StopReset):
         super().__init__(NODE_NAME)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.latest = {}
+        # Coordinator: the compact status (10 Hz) and, when the bench enables it, the detailed one (status_split.py).
         for key, topic in (('coordinator', '/v2x/emergency_yield/status'),
+                           ('coordinator_detail', status_split.DETAIL_TOPIC),
                            ('supervisor', '/v2x/emergency_yield/supervisor/status')):
             self.create_subscription(String, topic, lambda m, key=key: self.on_json(key, m), latched)
         self.injector = Injector()
@@ -171,14 +174,23 @@ class Station(StopReset):
     def summary(self):
         now = time.monotonic()
         c, ct = self.latest.get('coordinator', ({}, None))
+        d, dt = self.latest.get('coordinator_detail', ({}, None))
         s, st = self.latest.get('supervisor', ({}, None))
         hs = c.get('hil_safety') or {}
+        ack = c.get('stop_acknowledgment') or {}
+        ctx = hs.get('context') or {}
+        stale = ctx.get('stale') if 'stale' in ctx else sorted(k for k, v in (ctx.get('fresh') or {}).items() if not v)
         return dict(label='HIL TEST STATION — '+VEHICLE_HIL_REVIEW_NOTE,
                     coordinator=dict(age_s=None if ct is None else round(now-ct, 2), state=c.get('state'),
                                      reason=c.get('reason'), faults=c.get('faults'), armed=(hs.get('arming') or {}),
                                      encounter_armed=hs.get('encounter_armed'), alarms=hs.get('alarms'),
-                                     h2=hs.get('h2'), context=(hs.get('context') or {}).get('fresh'),
-                                     release_blockers=c.get('release_blockers')),
+                                     h2=hs.get('h2'), context_stale=stale, dispatch_blocked=hs.get('dispatch_blocked'),
+                                     decision=c.get('decision'), ownership=ack.get('ownership_state'),
+                                     own_source_in_gate=ack.get('own_source_in_gate'),
+                                     passed=c.get('ambulance_has_passed'), release_blockers=c.get('release_blockers'),
+                                     compact=c.get('schema') == status_split.COMPACT_SCHEMA,
+                                     detail_age_s=None if dt is None else round(now-dt, 1),
+                                     detail_tracks=None if dt is None else (d.get('ev_classifier') or {}).get('track_count')),
                     supervisor=dict(age_s=None if st is None else round(now-st, 2), node_state=s.get('node_state'),
                                     alarm=s.get('alarm'), latch_reason=s.get('latch_reason'),
                                     operator_alarms=s.get('operator_alarms')),

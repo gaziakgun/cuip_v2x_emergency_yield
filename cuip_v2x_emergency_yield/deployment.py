@@ -182,6 +182,10 @@ def vehicle_hil_refusal(parameters, environ=None):
                      f'{SUPERVISOR_HEARTBEAT_MAX_WINDOW_S:g} s)')
     if get('context_alarm.enabled') is not True:
         wrong.append('context_alarm.enabled (Y6, must be true)')
+    if get('status.compact') is not True:
+        wrong.append('status.compact (must be true: domain-5 bandwidth budget, PARTICIPANTS_DOMAIN5.md)')
+    if get('status.detail_enabled') is True and hil_isolation_refusal(environ):
+        wrong.append('status.detail_enabled (isolated bench domains only)')
     if wrong:
         return (f'deployment profile {VEHICLE_HIL_PROFILE!r} refuses to start: ' + ', '.join(wrong)
                 + f'. {VEHICLE_HIL_REVIEW_NOTE}. Vehicle profiles are reviewed files; do not override them.')

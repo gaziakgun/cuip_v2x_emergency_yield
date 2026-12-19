@@ -289,3 +289,11 @@
     # Y6 latched context-loss alarm (localization, trajectory, route).
     context_alarm:
       enabled: true
+    # Status split (status_split.py; publishing only): compact status (< 1 KB) on
+    # /v2x/emergency_yield/status at 10 Hz; the detailed status (/v2x/emergency_yield/status_detail,
+    # 1 Hz or on change) is OFF on the vehicle and may be enabled only on an isolated bench.
+    status:
+      compact: true
+      detail_enabled: false
+      detail_period_s: 1.0
+      detail_topic: /v2x/emergency_yield/status_detail

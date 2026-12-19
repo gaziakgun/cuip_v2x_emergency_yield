@@ -17,6 +17,7 @@ from cuip_v2x_emergency_yield import deployment as dep
 from cuip_v2x_emergency_yield import heartbeat as hb
 from cuip_v2x_emergency_yield import hil_safety as hs
 from cuip_v2x_emergency_yield import stop_supervision as ss
+from cuip_v2x_emergency_yield import status_split as split
 from cuip_v2x_emergency_yield.autoware_adapter import AutowareAdapter
 from cuip_v2x_emergency_yield.yield_supervisor import Watchdog, WatchdogConfig
 
@@ -403,7 +404,7 @@ def profile_params():
         params = yaml.safe_load(f)['/**']['ros__parameters']
     flat = dict(params)
     for group in ('watchdog', 'arming', 'h2', 'context_alarm', 'native_pull_over', 'pull_over', 'move_over',
-                  'multilane', 'oncoming', 'pullover'):
+                  'multilane', 'oncoming', 'pullover', 'status'):
         for k, v in (params.get(group) or {}).items():
             flat[f'{group}.{k}'] = v
     # The supervisor's own declared default (yield_supervisor.py; not a profile key).
@@ -591,3 +592,170 @@ def test_supervisor_heartbeat_keeps_its_period_despite_timer_jitter():
     gaps = [b-a for a, b in zip(sent, sent[1:])]
     assert 9.5 <= len(sent)/60. <= 10.5               # ~10 Hz (the strict rule gave ~7.9 Hz)
     assert max(gaps) < .2                              # always inside the 0.2 s Y2 window
+
+
+# ================================================================ status split (publishing only)
+def full_status(faults=(), alarms=(), focus=4026531841, tau=6.2, tracks=3):
+    """A full coordinator status shaped like the bench one (17.7 KB measured on 2026-12-19)."""
+    track = lambda sid, t: dict(station=sid, cls='BEHIND_APPROACHING', tau_s=t, distance_m=90.04, trigger=True,
+                                inputs=dict(sources={'bsm': dict(quality='ok', values=list(range(40)))}),
+                                history=['x'*60]*6, flags=['measured']*4, time=dict(mode='source_validated'))
+    ev = dict(focus_station=focus, trigger=True, track_count=tracks, latency_monitor=dict(p50=.01, p99=.05),
+              ambiguous_clusters=[[1, 2]] if tracks > 2 else [],
+              tracks=[track(focus, tau)] + [dict(cluster='ambiguous cluster (2 tracks)', stations=[1, 2],
+                                                tracks=[track(1, None), track(2, None)])])
+    return dict(state='STOPPING', reason='emergency vehicle requires a yield; requesting controlled stop',
+                recommended_action='request_stop', executed_action='request_stop', deployment_profile='vehicle_hil_stop_only',
+                faults=[dict(name=f, detail='d'*80) for f in faults], ambulance_has_passed=False,
+                release_checks_ready=False, autonomous=True, route_ready=True, resume_ready=False,
+                stop_acknowledgment=dict(request=dict(stop=True, request_source='cuip_v2x_emergency_yield'),
+                                         response_state='success', response_latency_s=.002,
+                                         ownership_state='confirmed', ownership_latency_s=.007,
+                                         own_source_in_gate=True, other_sources=[], hold_confirmed=True,
+                                         outcome_unknown=False, dispatch_blocked=None, late_responses=[],
+                                         standstill=dict(speed_mps=0., confirmed_under_own_stop=True)),
+                hil_safety=dict(profile_note='EXPERIMENTAL', arming=dict(armed=True, remaining_s=273.2, window_s=300.),
+                                encounter_armed=True, h2=dict(max_speed_mps=.5, speed_mps=0., blocking=None, alarm=None),
+                                context=dict(fresh=dict(localization=True, trajectory=True, route=True)),
+                                alarms=list(alarms), dispatch_blocked=None, supervisor_heartbeat_fresh=True),
+                srm_hold=dict(active=False, detail='y'*400), watchdog=dict(watchdog_stop_in_gate=False),
+                ev_classifier=ev, shoulder_safety_checks=['z'*100]*40, timing=dict(ros_now_s=1797696524.554))
+
+
+def test_full_status_fixture_is_bench_sized():
+    assert len(json.dumps(full_status())) > 8000
+
+
+def test_compact_status_is_small_and_carries_the_essentials():
+    text = split.encode_compact(full_status())
+    assert len(text.encode()) < split.COMPACT_MAX_BYTES - 150          # margin in the nominal case (~850 B)
+    c = json.loads(text)
+    assert c['schema'] == split.COMPACT_SCHEMA and 'truncated' not in c
+    assert c['state'] == 'STOPPING' and c['recommended_action'] == 'request_stop'
+    assert c['decision']['station'] == 4026531841 and c['decision']['tau_s'] == 6.2
+    assert c['decision']['tracks'] == 3 and c['decision']['clusters'] == 1
+    assert c['stop_acknowledgment']['ownership_state'] == 'confirmed'
+    assert c['hil_safety']['arming']['armed'] is True and c['hil_safety']['encounter_armed'] is True
+    assert c['hil_safety']['alarms'] == [] and c['hil_safety']['context']['stale'] == []
+    assert c['release_blockers'] == ['no forward plan']
+    for heavy in ('ev_classifier', 'shoulder_safety_checks', 'tracker', 'timing'):
+        assert heavy not in c
+
+
+def test_compact_status_keeps_the_full_status_key_names_for_existing_consumers():
+    """bench_stack / station / harness read state, faults, stop_acknowledgment, hil_safety unchanged."""
+    full = full_status(faults=['stop_response_timeout'])
+    c = json.loads(split.encode_compact(full))
+    for key in ('state', 'faults', 'stop_acknowledgment', 'ambulance_has_passed', 'release_checks_ready',
+                'hil_safety', 'recommended_action', 'executed_action'):
+        assert key in c and key in full
+    assert c['faults'] == ['stop_response_timeout']
+    assert c['stop_acknowledgment']['response_state'] == full['stop_acknowledgment']['response_state']
+
+
+def test_compact_status_bounded_in_a_pathological_case():
+    full = full_status(faults=['f%02d_' % i + 'x'*40 for i in range(20)], alarms=list(hs.OPERATOR_ALARMS))
+    full['reason'] = 'r'*5000
+    full['hil_safety']['dispatch_blocked'] = 'H2 lock: '+'u'*500
+    full['stop_acknowledgment']['other_sources'] = ['s'*200]*10
+    text = split.encode_compact(full)
+    c = json.loads(text)
+    assert len(text.encode()) <= split.COMPACT_MAX_BYTES and c.get('truncated')
+    assert c['stop_acknowledgment']['ownership_state'] == 'confirmed'      # the essentials survive
+    assert c['hil_safety']['alarms'] == list(hs.OPERATOR_ALARMS)
+
+
+def test_release_blockers_are_derived_from_reported_fields_only():
+    full = full_status(alarms=['h2_speed_lock'])
+    full.update(autonomous=False, route_ready=False)
+    full['hil_safety']['supervisor_heartbeat_fresh'] = False
+    assert split.release_blockers(full) == ['not AUTONOMOUS', 'route not ready', 'no forward plan',
+                                            'Y2 supervisor stale', 'alarms']
+
+
+def test_deciding_track_falls_back_to_the_in_lane_fields_without_the_classifier():
+    d = split.deciding_track(dict(station_id=7, tta_s=4.44, distance_m=55.55, inside_yield_radius=True))
+    assert d['station'] == 7 and d['tau_s'] == 4.4 and d['cls'] is None and d['trigger'] is True
+
+
+def test_detail_schedule_period_and_on_change():
+    d = split.DetailSchedule(1.)
+    assert d.due(0., 'a') and not d.due(.5, 'a') and d.due(1., 'a')
+    assert d.due(1.1, 'b')                                               # changed: at once
+    assert not d.due(1.2, 'b')
+    with pytest.raises(ValueError):
+        split.DetailSchedule(0.)
+
+
+def test_detail_change_key_follows_state_faults_alarms_ownership_and_tracks():
+    base = split.detail_change_key(full_status())
+    assert split.detail_change_key(full_status()) == base
+    assert split.detail_change_key(full_status(faults=['x'])) != base
+    assert split.detail_change_key(full_status(alarms=['h2_speed_lock'])) != base
+    assert split.detail_change_key(full_status(tracks=4)) != base
+
+
+class _Pub:
+    def __init__(self):
+        self.sent = []
+
+    def publish(self, msg):
+        self.sent.append(msg.data)
+
+
+def _publisher_stub(compact, detail):
+    from cuip_v2x_emergency_yield.emergency_yield_node import EmergencyYieldNode
+    stub = NS(status_compact=compact, status_pub=_Pub(), detail_pub=_Pub() if detail else None,
+              detail_schedule=split.DetailSchedule(1.) if detail else None,
+              p={'status.detail_topic': split.DETAIL_TOPIC})
+    return stub, lambda status: EmergencyYieldNode.publish_status(stub, status)
+
+
+def test_publish_status_default_is_the_full_status_unchanged():
+    stub, publish = _publisher_stub(False, False)
+    full = full_status()
+    publish(full)
+    assert json.loads(stub.status_pub.sent[0]) == full
+
+
+def test_publish_status_compact_with_and_without_detail():
+    stub, publish = _publisher_stub(True, False)
+    publish(full_status())
+    assert json.loads(stub.status_pub.sent[0])['schema'] == split.COMPACT_SCHEMA
+    assert 'detail_topic' not in json.loads(stub.status_pub.sent[0])
+    stub, publish = _publisher_stub(True, True)
+    for _ in range(10):                                                  # one tick burst, unchanged: detail once
+        publish(full_status())
+    assert len(stub.status_pub.sent) == 10 and len(stub.detail_pub.sent) == 1
+    assert json.loads(stub.detail_pub.sent[0]) == full_status()
+    assert json.loads(stub.status_pub.sent[0])['detail_topic'] == split.DETAIL_TOPIC
+    publish(full_status(faults=['stop_response_timeout']))               # change: detail at once
+    assert len(stub.detail_pub.sent) == 2
+
+
+def test_status_split_is_pure_and_used_only_for_publishing():
+    import ast
+    src = open(split.__file__).read()
+    mods = {n.module or '' for n in ast.walk(ast.parse(src)) if isinstance(n, ast.ImportFrom)} | \
+        {a.name for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Import) for a in n.names}
+    assert mods <= {'json', 'math'}, mods
+    node = open(os.path.join(PACKAGE, 'cuip_v2x_emergency_yield', 'emergency_yield_node.py')).read()
+    used = set(__import__('re').findall(r'status_split\.(\w+)', node))
+    assert used - {'py'} == {'DEFAULTS', 'DetailSchedule', 'encode_compact', 'detail_change_key'}, used
+
+
+def test_status_split_defaults_leave_every_other_profile_unchanged():
+    assert split.DEFAULTS['status.compact'] is False
+    for name in os.listdir(os.path.join(PACKAGE, 'config')):
+        if name.endswith('.yaml') and name != 'vehicle_hil_stop_only.yaml':
+            with open(os.path.join(PACKAGE, 'config', name)) as f:
+                assert 'status:' not in f.read().replace('_status:', ''), name
+
+
+def test_profile_publishes_compact_status_without_detail():
+    _, flat = profile_params()
+    assert flat['status.compact'] is True and flat['status.detail_enabled'] is False
+    assert dep.vehicle_hil_refusal(flat, ISOLATED) == ''
+    assert 'status.compact' in dep.vehicle_hil_refusal(dict(flat, **{'status.compact': False}), ISOLATED)
+    # The detailed status is a bench-only diagnostic (isolated domain).
+    assert dep.vehicle_hil_refusal(dict(flat, **{'status.detail_enabled': True}), ISOLATED) == ''
