@@ -4,6 +4,8 @@
 
 These are bench facts about the gate *software*. They say nothing about what the Raptor DBW does with the gate's
 output when Autoware does not control the vehicle. That is the vehicle team's question (Q1–Q4 in §5).
+**Update 2026-12-19:** the vehicle team answered Q1, Q2 and Q4, and Q3 in part, read-only on XM1
+(`validation/arch_c_20261218/XM1_DBW_FINDINGS.md`); see §5.
 
 - **Decision:** 2026-12-19, item 1b. The measurement was made before asking the vehicle team.
 - **Harness:** `validation/arch_c_20261218/gate_manual_mode.py`.
@@ -79,12 +81,44 @@ output when Autoware does not control the vehicle. That is the vehicle team's qu
   an H2 case (the vehicle is in park). It is recorded for H2b/H3, where the stop is commanded with control
   enabled.
 
-## 5. Questions for the vehicle team
+## 5. Questions for the vehicle team (answered 2026-12-19, except Q3)
+
+Answers: `validation/arch_c_20261218/XM1_DBW_FINDINGS.md` §1 (vehicle team, read-only on XM1: source reading and
+`ros2 topic echo --once` / `ros2 topic info`; DBW never enabled).
 
 1. **Q1:** with Autoware not in control (MANUAL), does the Raptor interface or the DBW consume
    `/control/command/control_cmd` at all? Is a `0 / −1.5` command ignored?
+   - **ANSWERED.** `raptor_dbw_interface` **always** consumes `control_cmd`, whatever Autoware's operation mode,
+     and republishes to the DBW topics every 20 ms. `raptor_dbw_can` writes real requests to CAN **only while
+     the DBW is enabled**. While it is not enabled, every request signal is 0 (no speed, enable or by-wire
+     request); only the rolling counter is non-zero.
+   - So **"no physical effect" holds if and only if the DBW is not enabled.** It does not depend on Autoware
+     being in MANUAL/STOP. H2 therefore requires "DBW not enabled" (H2_TEST_CARD.md P4, A11).
 2. **Q2:** in MANUAL on the vehicle, what are `/autoware/engage`, the gate mode and `is_autoware_control_enabled`?
+   - **ANSWERED** (XM1 not engaged, DBW not enabled, not localized):
+     - `/vehicle/status/control_mode` 4 (MANUAL);
+     - `/api/operation_mode/state` 1 (STOP), `is_autoware_control_enabled: false`,
+       `is_autonomous_mode_available: false`;
+     - `/control/current_gate_mode` 0 (AUTO): the gate's source selection, not vehicle autonomy;
+     - `/autoware/engage`: no message within 3 s (event-driven);
+     - `/vehicle/engage`: **0 publishers** (finding D4).
+   - This matches the bench set-up of §1 (STOP, control disabled), so G1–G5 apply to that vehicle state.
 3. **Q3:** on a MANUAL→AUTONOMOUS transition with our stop held, does the DBW hold the vehicle with the gate's
    transition-filtered command (velocity 0, deceleration limited to about 1.0 m/s²)? This is part of D1.
+   - **PARTLY ANSWERED, from the code.** The gate's deceleration (−1.5, or ~−1.0 in the transition filter)
+     **never reaches the DBW** (D1): it receives only a target speed (0 when stopped) and stops with its own
+     closed-loop profile. Whether it holds at standstill through the transition is **measured in H2b**
+     (ARCH_C.md §8.1).
 4. **Q4:** is engaging AUTONOMOUS while a `set_stop` source is listed allowed by the vehicle's own procedures,
    or blocked by the operation-mode transition manager?
+   - **ANSWERED.** The transition manager does not block it (`enable_engage_on_driving: false`,
+     `check_engage_condition: false`, `allow_autonomous_in_stopped: true`; it does not look at `set_stop`
+     sources). With G4 (the stop holds from the first gate cycle) this is technically safe, and A9 covers the
+     converse. **Procedural decision (vehicle team): no engage during H2.**
+
+New findings from the same inspection (no Raptor change; ARCH_C.md §5):
+
+- **D4:** `/vehicle/engage` has no publisher, so Autoware's engage/disengage never reaches the DBW; only the
+  E/B buttons and driver override enable or disable it.
+- **D5:** `/vehicle/status/control_mode` can report AUTONOMOUS before the DBW is enabled, so it is not a
+  reliable "DBW disabled" indicator.

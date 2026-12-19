@@ -291,7 +291,7 @@
       enabled: true
     # H2 software-integration mode (decision 2026-12-19): an ARMED encounter from the reserved station
     # 0xF0000001 may trigger the stop while Autoware is not in AUTONOMOUS ("HIL integration mode:
-    # AUTONOMOUS not required; no physical effect expected while not engaged"). Release rules are
+    # AUTONOMOUS not required; no physical effect only while the DBW is not enabled"; XM1 Q1). Release rules are
     # unchanged (a release still needs AUTONOMOUS; in H2 the operator clears with R1/R2). Every other
     # profile refuses to start with it (deployment.py). Fixed after start (parameter lock).
     hil_trigger_without_autonomous: true

@@ -19,6 +19,12 @@ The injector publishes ONLY /v2x_hil/observations/bsm, ONLY for the reserved sta
 "inject start" and "inject stop" (or DURATION_S, at most MAX_TEST_S). It refuses to start if any other
 publisher exists on that topic. It never touches operational /v2x topics.
 
+DBW monitor (XM1_DBW_FINDINGS.md §4, test card P4/A11): the station SUBSCRIBES (best effort, nothing is
+published) to the three Raptor reports {brake,accelerator_pedal,steering}_report under --dbw-namespace
+(default /raptor_dbw_interface) and shows each report's `enabled` flag and fault flags. "DBW DISABLED" needs all
+three reports fresh with enabled false and no fault; /vehicle/status/control_mode is deliberately not used (D5).
+Display only: it does not gate any command. Without raptor_dbw_msgs installed (the bench) it reports UNKNOWN.
+
 --status-socket PATH: a read-only status stream (JSON lines, 2 Hz) for an observer GUI; anything a client
 sends is ignored. The GUI therefore needs no DDS participant of its own.
 
@@ -115,9 +121,72 @@ class Injector:
 
 NODE_NAME = 'cuip_emergency_yield_hil_test_station'
 
+DBW_NAMESPACE = '/raptor_dbw_interface'
+# report key -> (raptor_dbw_msgs type name, fault flags in that message)
+DBW_REPORTS = dict(brake=('BrakeReport', ('fault_brake_system',)),
+                   accelerator_pedal=('AcceleratorPedalReport', ('fault_accel_pedal_system', 'fault_ch1', 'fault_ch2')),
+                   steering=('SteeringReport', ('fault_steering_system',)))
+DBW_FRESH_S = 1.0
+DBW_DISABLED, DBW_ENABLED, DBW_UNKNOWN = 'DBW DISABLED', 'DBW ENABLED OR FAULT: ABORT (A11)', 'DBW UNKNOWN: do not arm (P4)'
+
+
+class DbwMonitor:
+    """Pure state of the three Raptor reports (no ROS). Display only."""
+
+    def __init__(self, namespace=DBW_NAMESPACE, available=True, fresh_s=DBW_FRESH_S):
+        self.namespace, self.available, self.fresh_s = namespace.rstrip('/'), available, fresh_s
+        self.reports = {}
+        self.seen_bad = []              # (wall time, report, kind): latched until the station exits
+
+    def topic(self, key):
+        return f'{self.namespace}/{key}_report'
+
+    def update(self, key, msg, now, wall=None):
+        faults = [f for f in DBW_REPORTS[key][1] if bool(getattr(msg, f, False))]
+        enabled = bool(getattr(msg, 'enabled', False))
+        self.reports[key] = dict(enabled=enabled, faults=faults, t=now)
+        for kind, bad in (('enabled', enabled), ('fault', bool(faults))):
+            if bad and not any(r == key and k == kind for _, r, k in self.seen_bad):
+                self.seen_bad.append((time.time() if wall is None else wall, key, kind))
+
+    def summary(self, now):
+        reports, alarms = {}, []
+        for key in DBW_REPORTS:
+            r = self.reports.get(key)
+            if r is None:
+                reports[key] = dict(enabled=None, faults=None, age_s=None)
+                alarms.append(f'{key}: no report')
+                continue
+            age = now - r['t']
+            reports[key] = dict(enabled=r['enabled'], faults=r['faults'], age_s=round(age, 2))
+            if r['enabled']:
+                alarms.append(f'{key}: ENABLED')
+            if r['faults']:
+                alarms.append(f'{key}: fault ' + ','.join(r['faults']))
+            if age > self.fresh_s:
+                alarms.append(f'{key}: stale ({age:.1f} s)')
+        if any(v['enabled'] or v['faults'] for v in reports.values()):
+            verdict = DBW_ENABLED
+        elif not alarms:
+            verdict = DBW_DISABLED
+        else:
+            verdict = DBW_UNKNOWN
+        return dict(verdict=verdict, disabled=verdict == DBW_DISABLED, alarms=alarms, reports=reports,
+                    namespace=self.namespace, msgs_available=self.available,
+                    seen_this_session=[dict(t=round(t, 1), report=r, kind=k) for t, r, k in self.seen_bad])
+
+
+def dbw_message_types():
+    """{report key: message class}, or None when raptor_dbw_msgs is not installed (the bench)."""
+    try:
+        from raptor_dbw_msgs import msg as raptor
+    except ImportError:
+        return None
+    return {key: getattr(raptor, name) for key, (name, _) in DBW_REPORTS.items()}
+
 
 class Station(StopReset):
-    def __init__(self):
+    def __init__(self, dbw_namespace=DBW_NAMESPACE):
         super().__init__(NODE_NAME)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.latest = {}
@@ -126,6 +195,13 @@ class Station(StopReset):
                            ('coordinator_detail', status_split.DETAIL_TOPIC),
                            ('supervisor', '/v2x/emergency_yield/supervisor/status')):
             self.create_subscription(String, topic, lambda m, key=key: self.on_json(key, m), latched)
+        # DBW monitor: subscriptions only (best effort is compatible with Raptor's reliable publishers).
+        types = dbw_message_types()
+        self.dbw = DbwMonitor(dbw_namespace, available=types is not None)
+        for key, cls in (types or {}).items():
+            self.create_subscription(cls, self.dbw.topic(key),
+                                     lambda m, key=key: self.dbw.update(key, m, time.monotonic()),
+                                     QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
         self.injector = Injector()
         self.bsm_pub = None
         self.create_timer(1./RATE_HZ, self.on_timer)
@@ -196,6 +272,7 @@ class Station(StopReset):
                     supervisor=dict(age_s=None if st is None else round(now-st, 2), node_state=s.get('node_state'),
                                     alarm=s.get('alarm'), latch_reason=s.get('latch_reason'),
                                     operator_alarms=s.get('operator_alarms')),
+                    dbw=self.dbw.summary(now),
                     gate_sources=None if self.state is None else list(self.state.requested_sources),
                     injector=self.injector.status(now))
 
@@ -311,13 +388,15 @@ class StatusStream:
 def main(args=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--status-socket', default='')
+    parser.add_argument('--dbw-namespace', default=DBW_NAMESPACE,
+                        help='namespace of the Raptor {brake,accelerator_pedal,steering}_report topics (subscribe only)')
     o = parser.parse_args(args)
     from .deployment import vehicle_hil_isolation_refusal
     refusal = vehicle_hil_isolation_refusal(os.environ)
     if refusal:
         raise SystemExit(refusal)
     rclpy.init()
-    node = Station()
+    node = Station(o.dbw_namespace)
     commands = queue.Queue()
 
     def reader():

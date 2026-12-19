@@ -30,7 +30,7 @@ CONTEXT_LOST = {kind: 'context_lost_'+kind for kind in CONTEXT_KINDS}
 OPERATOR_ALARMS = (H2_SPEED_LOCK,) + tuple(CONTEXT_LOST.values())
 
 HIL_TRIGGER_WITHOUT_AUTONOMOUS = 'hil_trigger_without_autonomous'
-HIL_INTEGRATION_NOTE = 'HIL integration mode: AUTONOMOUS not required; no physical effect expected while not engaged'
+HIL_INTEGRATION_NOTE = 'HIL integration mode: AUTONOMOUS not required; no physical effect only while the DBW is not enabled'
 
 
 def hil_integration_trigger(enabled, armed, autonomous, station, reserved_station):

@@ -561,6 +561,108 @@ def test_station_status_stream_is_read_only(tmp_path):
     assert not os.path.exists(path)
 
 
+# ---------------------------------------------------------------- DBW monitor (XM1_DBW_FINDINGS.md §4)
+def _rep(**kw):
+    return NS(**kw)
+
+
+def test_dbw_monitor_disabled_only_with_all_three_fresh_disabled_and_fault_free():
+    from cuip_v2x_emergency_yield.hil_test_station import DBW_DISABLED, DBW_ENABLED, DBW_UNKNOWN, DbwMonitor
+    m = DbwMonitor()
+    s = m.summary(0.)
+    assert s['verdict'] == DBW_UNKNOWN and not s['disabled'] and len(s['alarms']) == 3   # no report = unknown
+    m.update('brake', _rep(enabled=False, fault_brake_system=False), 0.)
+    m.update('accelerator_pedal', _rep(enabled=False, fault_accel_pedal_system=False, fault_ch1=False, fault_ch2=False), 0.)
+    assert m.summary(0.1)['verdict'] == DBW_UNKNOWN                                   # steering missing
+    m.update('steering', _rep(enabled=False, fault_steering_system=False), 0.)
+    s = m.summary(0.5)
+    assert s['verdict'] == DBW_DISABLED and s['disabled'] and s['alarms'] == [] and s['seen_this_session'] == []
+    assert m.topic('brake') == '/raptor_dbw_interface/brake_report'
+    s = m.summary(1.6)                                                                # all stale
+    assert s['verdict'] == DBW_UNKNOWN and all('stale' in a for a in s['alarms'])
+    m.update('steering', _rep(enabled=True, fault_steering_system=False), 2.)
+    s = m.summary(2.)
+    assert s['verdict'] == DBW_ENABLED and 'steering: ENABLED' in s['alarms']
+
+
+def test_dbw_monitor_faults_abort_and_are_latched_for_the_session():
+    from cuip_v2x_emergency_yield.hil_test_station import DBW_DISABLED, DBW_ENABLED, DbwMonitor
+    m = DbwMonitor('/ns/')
+    ok = dict(brake=dict(fault_brake_system=False), steering=dict(fault_steering_system=False),
+              accelerator_pedal=dict(fault_accel_pedal_system=False, fault_ch1=False, fault_ch2=False))
+    for k, f in ok.items():
+        m.update(k, _rep(enabled=False, **f), 0.)
+    m.update('accelerator_pedal', _rep(enabled=False, fault_accel_pedal_system=False, fault_ch1=True, fault_ch2=False), 0., wall=5.)
+    s = m.summary(0.)
+    assert s['verdict'] == DBW_ENABLED and s['reports']['accelerator_pedal']['faults'] == ['fault_ch1']
+    assert m.topic('steering') == '/ns/steering_report'
+    m.update('accelerator_pedal', _rep(enabled=False, **ok['accelerator_pedal']), 0.)
+    s = m.summary(0.)
+    assert s['verdict'] == DBW_DISABLED                                               # live state recovers ...
+    assert s['seen_this_session'] == [dict(t=5., report='accelerator_pedal', kind='fault')]   # ... the record stays
+
+
+def test_dbw_fields_exist_in_the_installed_raptor_messages():
+    raptor = pytest.importorskip('raptor_dbw_msgs.msg')
+    from cuip_v2x_emergency_yield.hil_test_station import DBW_REPORTS, dbw_message_types
+    for key, (name, faults) in DBW_REPORTS.items():
+        fields = getattr(raptor, name).get_fields_and_field_types()
+        assert fields.get('enabled') == 'boolean', key
+        assert all(fields.get(f) == 'boolean' for f in faults), key
+    assert set(dbw_message_types()) == set(DBW_REPORTS)
+
+
+def test_station_dbw_monitor_subscribes_only_and_reads_the_reports():
+    raptor = pytest.importorskip('raptor_dbw_msgs.msg')
+    import rclpy
+    from cuip_v2x_emergency_yield.hil_test_station import DBW_DISABLED, DBW_ENABLED, Station
+    ns = '/test_dbw_%d' % os.getpid()
+    rclpy.init()
+    try:
+        station = Station(ns)
+        fake = rclpy.create_node('fake_raptor_%d' % os.getpid())
+        pubs = {k: fake.create_publisher(getattr(raptor, n), f'{ns}/{k}_report', 20)
+                for k, n in (('brake', 'BrakeReport'), ('accelerator_pedal', 'AcceleratorPedalReport'),
+                             ('steering', 'SteeringReport'))}
+
+        def spin_until(pred, enabled):
+            end = time.monotonic()+5.
+            while time.monotonic() < end and not pred():
+                for k, p in pubs.items():
+                    msg = p.msg_type()
+                    msg.enabled = enabled and k == 'brake'
+                    p.publish(msg)
+                for n in (station, fake):
+                    rclpy.spin_once(n, timeout_sec=.02)
+            return pred()
+        assert spin_until(lambda: station.summary()['dbw']['verdict'] == DBW_DISABLED, False)
+        assert spin_until(lambda: station.summary()['dbw']['verdict'] == DBW_ENABLED, True)
+        assert 'brake: ENABLED' in station.summary()['dbw']['alarms']
+        own = [t for t, _ in station.get_publisher_names_and_types_by_node(station.get_name(), '/')]
+        assert not [t for t in own if t.startswith(ns)]                               # subscribe only
+        subs = [t for t, _ in station.get_subscriber_names_and_types_by_node(station.get_name(), '/')]
+        assert {f'{ns}/{k}_report' for k in pubs} <= set(subs)
+        fake.destroy_node()
+        station.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
+def test_station_dbw_monitor_without_raptor_messages_is_unknown(monkeypatch):
+    import builtins
+    from cuip_v2x_emergency_yield import hil_test_station as st
+    real = builtins.__import__
+
+    def no_raptor(name, *a, **kw):
+        if name.startswith('raptor_dbw_msgs'):
+            raise ImportError(name)
+        return real(name, *a, **kw)
+    monkeypatch.setattr(builtins, '__import__', no_raptor)
+    assert st.dbw_message_types() is None
+    s = st.DbwMonitor(available=False).summary(0.)
+    assert s['verdict'] == st.DBW_UNKNOWN and s['msgs_available'] is False
+
+
 def test_station_refuses_outside_isolation(monkeypatch):
     from cuip_v2x_emergency_yield import hil_test_station
     monkeypatch.delenv('ROS_LOCALHOST_ONLY', raising=False)

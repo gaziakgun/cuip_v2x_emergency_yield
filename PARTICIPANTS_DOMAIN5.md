@@ -10,7 +10,7 @@ The pre-split figures are in `participants_after_fix/`.
 
 - **Target: 3 participants.** Each process is one ROS 2 node and one DDS participant.
 - **Nothing else joins domain 5.** The observer GUI is not a participant; it reads the station's local,
-  read-only Unix socket. The A components (relay, bridges, monitor) are bench and shadow tools only.
+  read-only Unix socket. It shows the station's DBW block (the three Raptor `enabled` flags and faults) first. The A components (relay, bridges, monitor) are bench and shadow tools only.
 
 | # | Process (node name) | Role | Lifetime |
 |---|---|---|---|
@@ -102,12 +102,32 @@ The pre-split figures are in `participants_after_fix/`.
 | sub | `/v2x/emergency_yield/status` (compact) | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | — | receives 6.5–8.2 KB/s | always |
 | sub | `/v2x/emergency_yield/status_detail` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | — | 0 (no publisher in this profile) | always |
 | sub | `/v2x/emergency_yield/supervisor/status` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | — | — | always |
+| sub | `/raptor_dbw_interface/brake_report` | raptor_dbw_msgs/BrakeReport (`enabled`, `fault_brake_system`) | BEST_EFFORT, VOLATILE, 1 | Raptor's report rate (not measured on XM1) | receives; see the note below | always, when `raptor_dbw_msgs` is installed |
+| sub | `/raptor_dbw_interface/accelerator_pedal_report` | raptor_dbw_msgs/AcceleratorPedalReport (`enabled`, `fault_accel_pedal_system`, `fault_ch1`, `fault_ch2`) | BEST_EFFORT, VOLATILE, 1 | same | same | same |
+| sub | `/raptor_dbw_interface/steering_report` | raptor_dbw_msgs/SteeringReport (`enabled`, `fault_steering_system`) | BEST_EFFORT, VOLATILE, 1 | same | same | same |
 
 - **Service clients (temporary):** created only for an operator command, then destroyed:
   - `std_srvs/Trigger` to the coordinator's and supervisor's services;
   - `set_stop` **only** during `reset --confirm-scene-clear` (R1: own sources only).
   - At idle the station has **no** clients (verified).
 - **Injector guard:** it refuses to start if another publisher exists on `/v2x_hil/observations/bsm`.
+- **DBW monitor (added 2026-12-19, XM1_DBW_FINDINGS.md §4 item 5; H2_TEST_CARD.md P4, P13, A11):**
+  - **Subscribe only.** The station publishes nothing to any Raptor or vehicle topic and creates no client
+    for them (tested: `test_station_dbw_monitor_subscribes_only_and_reads_the_reports`).
+  - It reads each report's `enabled` flag and fault flags. The station status (`dbw` block) and the observer
+    GUI show them, with the verdict `DBW DISABLED` only when all three reports are fresh (< 1 s), not enabled
+    and fault-free; otherwise `DBW UNKNOWN: do not arm` or `DBW ENABLED OR FAULT: ABORT (A11)`. It keeps a
+    per-session record of any enabled/fault report.
+  - It does not use `/vehicle/status/control_mode` (D5). It is display only: it gates no command.
+  - Namespace `--dbw-namespace` (default `/raptor_dbw_interface`; the vehicle team confirms the topic names).
+  - Best effort, depth 1: compatible with Raptor's reliable publishers. A best-effort reader sends no
+    acknowledgments, so Raptor's writers do no resends for it. It adds one reader to each of three existing
+    Raptor topics; the participant count is unchanged (still 3).
+  - Received bandwidth not measured (no Raptor on the bench). Estimate: about 60–90 B per report; at an assumed
+    50 Hz per report, about 10–15 KB/s received by the station. The vehicle team should confirm the report
+    rates.
+  - Without `raptor_dbw_msgs` (the bench) there is no subscription and the station shows UNKNOWN with
+    `raptor_dbw_msgs not installed`. The package does not declare a dependency on it (optional import).
 - **Bench-only setting:** the bench H2 override is refused outside an isolated bench domain.
 
 ## 4. Totals (bench, one encounter)

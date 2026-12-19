@@ -584,6 +584,12 @@ Limits sent with it:
 | D5 | Pedal mode (`use_pedal_control: true`, `/vehicle/command/actuation_cmd`) sets `pedal_cmd` but keeps `control_type` CLOSED_LOOP_VEHICLE, so `raptor_dbw_can` sends the speed request (never set: 0) and ignores the pedal values | Pedal mode is **not usable as written**. Do not switch modes to obtain acceleration tracking without a vehicle-team review |
 | D6 | `speed_cmd = abs(velocity)` | A negative velocity (reverse) becomes a forward-magnitude request; the direction comes from the gear command. Not relevant to the in-lane stop |
 
+*Update 2026-12-19:* D1 and D3 are confirmed on XM1 (`validation/arch_c_20261218/XM1_DBW_FINDINGS.md` §2). That
+document adds two new XM1 findings and names them D4 and D5: **they are not the D4/D5 of this table**. XM1-D4:
+`/vehicle/engage` has no publisher, so `GlobalEnableCmd.global_enable` (which "follows `/vehicle/engage` only",
+row D4 above) stays true and Autoware's engage never reaches the DBW. XM1-D5: `control_mode` can report
+AUTONOMOUS before the DBW is enabled. Both are tracked in ARCH_C.md §5.
+
 None of this is in the coordinator's authority, and nothing was changed. The vehicle team owns
 D1–D6. Before H2:
 1. Confirm D1–D5 on XM1 (section 9.5, which reads the XM1 diff).
@@ -971,8 +977,8 @@ and the safety review. No new features.
 | **F6** (finding; not the §9.5 command block F6) | **Per-message publisher identity**: rclpy on Humble gives no per-message publisher GID; both writers attribute a message to the publisher the graph shows at receipt. A message already queued from a publisher that has just vanished can be attributed to its successor and could confirm ownership that the new gate does not hold | **OPEN safety finding.** Publisher identity validation is not fully resolved. No fix in this baseline |
 | D1 | DBW consumes only the velocity field; speed-mode decel limit 0 = unlimited (dev copy) | **OPEN, H2 blocker** |
 | D3 | No stale-command timeout between the gate and the DBW (dev copy) | **OPEN, H2 blocker** |
-| D4, D5 | Raptor findings documented separately | OPEN (separate document) |
-| N1–N4 | XM1 PID, autoware_launch, projector, Raptor diffs | **NOT VERIFIED**: section 9.5, operator runs |
+| D4, D5 | Raptor findings documented separately | OPEN (separate document). *2026-12-19:* the XM1 findings reuse the IDs D4/D5 for two new items (no `/vehicle/engage` publisher; `control_mode` unreliable as a DBW indicator), tracked in ARCH_C.md §5; not the same as §9.4 D4/D5 |
+| N1–N4 | XM1 PID, autoware_launch, projector, Raptor diffs | **NOT VERIFIED**: section 9.5, operator runs. *Update 2026-12-19:* **N3 RESOLVED** (XM1 projector `TransverseMercator`, WGS84, origin 35.0422327201, −85.2983169612; `validation/arch_c_20261218/XM1_DBW_FINDINGS.md` §3). N1, N2, N4 unchanged (N4: XM1 Raptor source read, local diff not reviewed) |
 | N5 | XM1 runs 638e278 | FAIL for any active stage |
 | A2 | Formal review and merge approval | Not completed |
 | Trajectory topic | `TRAJECTORY_TOPIC_PROPOSAL.md` | Proposal only, not implemented |
@@ -1010,6 +1016,7 @@ Remaining blockers for **H2** (vehicle, motion-inhibited):
    team decides whether this is acceptable for H2 with motion inhibited, and what covers it for motion.
 4. DBW information (section 9.3, now including questions 10 and 11) and the motion-inhibition procedure.
 5. N1, N2 (XM1 PID and autoware_launch local diffs) and N3 (map projector info): section 9.5.
+   *2026-12-19:* N3 resolved (XM1_DBW_FINDINGS.md §3); N1, N2 still open.
 6. N5: XM1 runs 638e278. This branch has to be reviewed, merged and deployed through the normal
    process first.
 7. The trajectory-topic decision (`TRAJECTORY_TOPIC_PROPOSAL.md`; not implemented).
