@@ -1,0 +1,173 @@
+"""Architecture C additions to the yield node (ARCH_C.md). EXPERIMENTAL, branch feature/arch-c-native.
+
+REQUIRES VEHICLE TEAM REVIEW — not deployable until approved. Everything here is inactive unless the
+profile enables it (arming.enabled, h2.max_speed_mps > 0, context_alarm.enabled,
+watchdog.supervisor_heartbeat_window_s > 0); only config/vehicle_hil_stop_only.yaml does.
+
+Operator services (std_srvs/Trigger), created only with arming enabled:
+  /v2x/emergency_yield/arm                 open the arming window (preconditions below)
+  /v2x/emergency_yield/disarm              close it (an armed encounter keeps its stop)
+  /v2x/emergency_yield/acknowledge_alarms  clear latched Y6 / H2 alarms once their conditions are clear
+"""
+import math
+import time
+
+from . import hil_safety as hs
+from . import stop_supervision as ss
+from .heartbeat import INHIBITED
+
+
+class ArchCNodeMixin:
+    def setup_arch_c(self):
+        p = self.p
+        self.arming = hs.Arming(p['arming.window_s']) if p['arming.enabled'] else None
+        self.h2 = hs.H2Lock(p['h2.max_speed_mps'], p['h2.speed_timeout_s']) if p['h2.max_speed_mps'] > 0 else None
+        self.context_alarm = hs.ContextAlarm() if p['context_alarm.enabled'] else None
+        self.encounter_armed = False
+        self.arch_c_events = []
+        if self.arming is not None or self.h2 is not None:
+            self.adapter.dispatch_gate = self.arch_c_dispatch_block
+        if self.arming is not None:
+            from std_srvs.srv import Trigger
+            self.arm_service = self.create_service(Trigger, '/v2x/emergency_yield/arm', self.on_arm)
+            self.disarm_service = self.create_service(Trigger, '/v2x/emergency_yield/disarm', self.on_disarm)
+            self.ack_alarm_service = self.create_service(Trigger, '/v2x/emergency_yield/acknowledge_alarms',
+                                                         self.on_acknowledge_alarms)
+
+    @property
+    def arch_c_enabled(self):
+        return self.arming is not None or self.h2 is not None or self.context_alarm is not None
+
+    # ------------------------------------------------------------ inputs per tick
+    def context_freshness(self, now):
+        """Y6 inputs: localization, trajectory and route, each judged on its own."""
+        localization = self.fresh(self.ego, self.ego_receipt, now)
+        trajectory = bool(localization and self.fresh(self.trajectory, self.trajectory_receipt, now))
+        from autoware_adapi_v1_msgs.msg import RouteState
+        route = bool(self.route is not None and self.route.header.frame_id == 'map' and self.route.segments
+                     and self.route_state is not None and self.route_state.state == RouteState.SET)
+        return dict(localization=localization, trajectory=trajectory, route=route)
+
+    def arch_c_tick(self, now):
+        """Called every tick before the policy step: speed for the H2 lock, Y6 latching."""
+        mono = time.monotonic()
+        fresh = self.context_freshness(now) if (self.context_alarm is not None or self.h2 is not None) else {}
+        if self.h2 is not None and fresh.get('localization'):
+            v = self.ego.twist.twist.linear
+            self.h2.observe(mono, math.hypot(v.x, v.y))
+        if self.h2 is not None and self.arming_active(mono):
+            self.h2.block(mono)      # latches the alarm on overspeed while armed
+        if self.context_alarm is not None:
+            for name in self.context_alarm.update(mono, fresh):
+                self.get_logger().error(f'ALARM {name}: the coordinator can no longer decide a yield; '
+                                        'operator: abort per the test card, then acknowledge_alarms')
+        if self.adapter.released:
+            self.encounter_armed = False
+
+    def arming_active(self, mono):
+        return bool(self.arming is not None and (self.arming.armed(mono) or self.encounter_armed))
+
+    def arch_c_dispatch_block(self, stop):
+        mono = time.monotonic()
+        why = hs.dispatch_block(stop=stop, armed=self.arming.armed(mono) if self.arming else True,
+                                encounter_armed=self.encounter_armed,
+                                h2_block=self.h2.block(mono) if self.h2 is not None else '')
+        if not why and stop and self.arming is not None:
+            self.encounter_armed = True
+        return why
+
+    # ------------------------------------------------------------ decisions
+    def arch_c_alarms(self):
+        names = []
+        if self.context_alarm is not None:
+            names += sorted(self.context_alarm.latched)
+        if self.h2 is not None and self.h2.latched is not None:
+            names.append(hs.H2_SPEED_LOCK)
+        return names
+
+    def arch_c_release_ok(self):
+        """No release while a latched Y6 / H2 alarm is unacknowledged."""
+        return not self.arch_c_alarms()
+
+    def arch_c_faults(self, mono):
+        """Extra fault names for the status, the fault topic and the heartbeat."""
+        out = list(self.arch_c_alarms())
+        if self.supervisor.heartbeat_window_s > 0 and self.p['watchdog.enabled']:
+            fault = self.supervisor.heartbeat_fault(mono)
+            if fault:
+                out.append(fault)
+        return out
+
+    def arch_c_mode(self, mode):
+        """Heartbeat mode: unarmed, the node protects nothing (the supervisor adds no stop)."""
+        if self.arming is not None and not self.arming_active(time.monotonic()) and not self.adapter.own_hold:
+            return INHIBITED
+        return mode
+
+    def arch_c_heartbeat_extra(self):
+        if not self.arch_c_enabled and not self.p['watchdog.alarm_on_stop_faults']:
+            return None
+        mono = time.monotonic()
+        stop_faults = sorted(self.adapter.faults) + [f for f in self.faults if f == ss.STOP_SERVICE_UNAVAILABLE]
+        return dict(stop_faults=stop_faults, alarms=self.arch_c_alarms(),
+                    armed=bool(self.arming and self.arming.armed(mono)), encounter_armed=self.encounter_armed)
+
+    def arch_c_status(self):
+        if not self.arch_c_enabled:
+            return None
+        mono = time.monotonic()
+        return dict(profile_note='EXPERIMENTAL; REQUIRES VEHICLE TEAM REVIEW — not deployable until approved',
+                    arming=self.arming.status(mono) if self.arming else None, encounter_armed=self.encounter_armed,
+                    h2=self.h2.status(mono) if self.h2 else None,
+                    context=self.context_alarm.status() if self.context_alarm else None,
+                    alarms=self.arch_c_alarms(), dispatch_blocked=self.adapter.dispatch_blocked or None,
+                    supervisor_heartbeat_fresh=self.supervisor.heartbeat_fresh(mono))
+
+    # ------------------------------------------------------------ operator services
+    def arm_refusal(self, mono):
+        why = []
+        if self.actions_inhibited:
+            why.append('actions inhibited (operator reset prepared)')
+        if self.faults:
+            why.append('faults present: '+', '.join(self.faults))
+        if self.arch_c_alarms():
+            why.append('latched alarms: '+', '.join(self.arch_c_alarms()))
+        if self.context_alarm is not None and not self.context_alarm.all_fresh():
+            why.append('context not fresh: '+', '.join(k for k, v in self.context_alarm.fresh.items() if not v))
+        if self.h2 is not None and self.h2.block(mono):
+            why.append('H2 lock: '+self.h2.block(mono))
+        if self.p['watchdog.enabled'] and not self.supervisor.usable_for_release(mono):
+            why.append('supervisor not usable (alive, no alarm, fresh heartbeat)')
+        if self.adapter.outcome_unknown:
+            why.append('a stop outcome is unknown')
+        return '; '.join(why)
+
+    def on_arm(self, request, response):
+        mono = time.monotonic()
+        response.success, response.message = self.arming.arm(mono, self.arm_refusal(mono))
+        (self.get_logger().warn if response.success else self.get_logger().error)('arm: '+response.message)
+        return response
+
+    def on_disarm(self, request, response):
+        was = self.arming.disarm('operator disarm')
+        response.success = True
+        response.message = ('disarmed' if was else 'was not armed') + (
+            '; the armed encounter keeps its stop' if self.encounter_armed else '')
+        self.get_logger().warn('disarm: '+response.message)
+        return response
+
+    def on_acknowledge_alarms(self, request, response):
+        mono = time.monotonic()
+        notes, ok = [], True
+        if self.context_alarm is not None and self.context_alarm.latched:
+            done, why = self.context_alarm.acknowledge()
+            ok &= done
+            notes.append('context alarms cleared' if done else why)
+        if self.h2 is not None and self.h2.latched is not None:
+            done, why = self.h2.acknowledge(mono)
+            ok &= done
+            notes.append('H2 alarm cleared' if done else why)
+        response.success = ok
+        response.message = '; '.join(notes) or 'no latched alarm'
+        (self.get_logger().warn if ok else self.get_logger().error)('acknowledge_alarms: '+response.message)
+        return response

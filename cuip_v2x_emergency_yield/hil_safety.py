@@ -1,0 +1,168 @@
+"""Architecture C safety functions for the vehicle_hil_stop_only profile (pure; no ROS imports).
+
+EXPERIMENTAL (branch feature/arch-c-native). REQUIRES VEHICLE TEAM REVIEW — not deployable until
+approved (deployment.VEHICLE_HIL_APPROVED). Every function here is OFF unless its parameter enables
+it; only config/vehicle_hil_stop_only.yaml enables them, so every existing profile keeps its
+behaviour.
+
+* ``Arming``: the operator explicitly arms the coordinator for a limited window. Unarmed, it sends
+  no set_stop (``dispatch_block``) and reports the heartbeat mode ``inhibited``, so the supervisor
+  never adds a watchdog stop for an unarmed encounter either.
+* ``H2Lock``: stationary-test lock. While the ego speed exceeds ``h2.max_speed_mps`` (or is
+  unknown) neither writer sends anything, and a latched operator alarm ``h2_speed_lock`` is raised.
+* ``ContextAlarm`` (Y6): a latched, operator-acknowledged alarm when localization, trajectory or
+  route, once fresh, becomes stale (``context_lost_<kind>``). It does not command a stop: without
+  context the coordinator cannot decide a yield, so the alarm tells the operator (and the test
+  card's abort rule) that the system can no longer yield. While latched, no release is allowed.
+
+An encounter armed in time keeps its protective stop retries after the window expires
+(``encounter_armed``); a release always needs a currently armed window.
+"""
+import math
+
+ARMING_MAX_WINDOW_S = 900.
+H2_MAX_SPEED_LIMIT_MPS = .5          # the H2 (stationary) lock may not be set above this on a vehicle
+CONTEXT_KINDS = ('localization', 'trajectory', 'route')
+H2_SPEED_LOCK = 'h2_speed_lock'
+CONTEXT_LOST = {kind: 'context_lost_'+kind for kind in CONTEXT_KINDS}
+OPERATOR_ALARMS = (H2_SPEED_LOCK,) + tuple(CONTEXT_LOST.values())
+
+# Declared by the yield node and by the supervisor (both read what applies to them).
+DEFAULTS = {'arming.enabled': False, 'arming.window_s': 300.,
+            'h2.max_speed_mps': 0., 'h2.bench_override': False, 'h2.speed_timeout_s': 1.,
+            'context_alarm.enabled': False}
+
+
+def _positive(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(name+' must be finite and positive')
+    return float(value)
+
+
+class Arming:
+    """Operator arming window (seconds, monotonic clock)."""
+
+    def __init__(self, window_s):
+        self.window_s = _positive(window_s, 'arming.window_s')
+        if self.window_s > ARMING_MAX_WINDOW_S:
+            raise ValueError(f'arming.window_s must be <= {ARMING_MAX_WINDOW_S:g} s')
+        self.until = None
+        self.armed_at = None
+        self.count = 0
+        self.last_refusal = ''
+        self.last_disarm = ''
+
+    def arm(self, now, refusal=''):
+        """(success, message). ``refusal``: why the preconditions fail ('' = they hold)."""
+        if refusal:
+            self.last_refusal = refusal
+            return False, 'arming refused: '+refusal
+        self.armed_at, self.until = now, now+self.window_s
+        self.count += 1
+        self.last_refusal = ''
+        return True, f'armed for {self.window_s:g} s (until monotonic {self.until:.1f})'
+
+    def disarm(self, reason):
+        was = self.until is not None
+        self.until = None
+        self.last_disarm = reason
+        return was
+
+    def armed(self, now):
+        if self.until is not None and now > self.until:
+            self.until = None
+            self.last_disarm = 'arming window expired'
+        return self.until is not None
+
+    def status(self, now):
+        armed = self.armed(now)
+        return dict(armed=armed, remaining_s=round(self.until-now, 1) if armed else 0.,
+                    window_s=self.window_s, arm_count=self.count, last_refusal=self.last_refusal or None,
+                    last_disarm=self.last_disarm or None)
+
+
+class H2Lock:
+    """Stationary-test speed lock with a latched operator alarm."""
+
+    def __init__(self, max_speed_mps, speed_timeout_s=1.):
+        self.max_speed_mps = _positive(max_speed_mps, 'h2.max_speed_mps')
+        self.speed_timeout_s = _positive(speed_timeout_s, 'h2.speed_timeout_s')
+        self.speed = None
+        self.speed_time = None
+        self.latched = None          # dict(since, detail) once the speed exceeded the limit
+
+    def observe(self, now, speed):
+        if speed is not None and math.isfinite(speed):
+            self.speed, self.speed_time = abs(speed), now
+
+    def block(self, now):
+        """Why nothing may be sent now ('' = the lock allows it). Latches the alarm on overspeed."""
+        if self.speed is None or self.speed_time is None or now-self.speed_time > self.speed_timeout_s:
+            return 'ego speed unknown (localization stale)'
+        if self.speed > self.max_speed_mps:
+            detail = f'ego speed {self.speed:.2f} m/s > h2.max_speed_mps {self.max_speed_mps:g}'
+            if self.latched is None:
+                self.latched = dict(since=round(now, 3), detail=detail)
+            return detail
+        return ''
+
+    def acknowledge(self, now):
+        """Operator acknowledgment: clears the alarm only while the speed is known and within the limit."""
+        why = self.block(now)
+        if why:
+            return False, 'h2 lock still active: '+why
+        self.latched = None
+        return True, ''
+
+    def status(self, now):
+        return dict(max_speed_mps=self.max_speed_mps, speed_mps=None if self.speed is None else round(self.speed, 3),
+                    blocking=self.block(now) or None, alarm=self.latched)
+
+
+class ContextAlarm:
+    """Y6: latched alarm when a context input that was fresh becomes stale."""
+
+    def __init__(self):
+        self.seen = {kind: False for kind in CONTEXT_KINDS}
+        self.fresh = {kind: False for kind in CONTEXT_KINDS}
+        self.latched = {}            # alarm name -> dict(since, detail)
+
+    def update(self, now, fresh):
+        """``fresh``: kind -> bool for this tick. Returns the alarm names newly latched."""
+        new = []
+        for kind in CONTEXT_KINDS:
+            ok = bool(fresh.get(kind))
+            if ok:
+                self.seen[kind] = True
+            elif self.seen[kind] and self.fresh[kind] and CONTEXT_LOST[kind] not in self.latched:
+                self.latched[CONTEXT_LOST[kind]] = dict(since=round(now, 3), detail=f'{kind} was fresh and is now stale')
+                new.append(CONTEXT_LOST[kind])
+            self.fresh[kind] = ok
+        return new
+
+    def all_fresh(self):
+        return all(self.fresh.values())
+
+    def acknowledge(self):
+        """Operator acknowledgment: clears the latched alarms only while every input is fresh."""
+        stale = [kind for kind in CONTEXT_KINDS if not self.fresh[kind]]
+        if stale:
+            return False, 'context still stale: '+', '.join(stale)
+        self.latched.clear()
+        return True, ''
+
+    def status(self):
+        return dict(fresh=dict(self.fresh), seen=dict(self.seen), alarms=dict(self.latched))
+
+
+def dispatch_block(*, stop, armed, encounter_armed, h2_block):
+    """Why set_stop(``stop``) must not be sent ('' = it may). The H2 lock blocks everything; arming
+    is required for any release and for a new stop; a stop of an encounter armed in time may be
+    retried after the window expired."""
+    if h2_block:
+        return 'H2 lock: '+h2_block
+    if armed:
+        return ''
+    if stop and encounter_armed:
+        return ''
+    return 'not armed (operator arming window closed)'

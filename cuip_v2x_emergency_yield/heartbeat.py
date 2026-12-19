@@ -56,6 +56,7 @@ NATIVE_PHASES = {'EVALUATING': PULLING_OVER, 'REQUESTING_PULL_OVER': PULLING_OVE
                  'RETURNING': RETURNING, 'ENGAGING': RETURNING}
 
 WATCHDOG_SOURCE = 'cuip_v2x_emergency_yield_watchdog'
+SUPERVISOR_HEARTBEAT_TOPIC = '/v2x/emergency_yield/supervisor/heartbeat'
 HEARTBEAT_TOPIC = '/v2x/emergency_yield/heartbeat'
 YIELD_SOURCE = 'cuip_v2x_emergency_yield'
 
@@ -71,7 +72,15 @@ WATCHDOG_DEFAULTS = {'watchdog.enabled': True, 'watchdog.timeout_s': .5, 'watchd
                      # supervisor know the node's last mode ('' = off).
                      'watchdog.supervisor_timeout_s': 3., 'watchdog.response_timeout_s': 1.,
                      'watchdog.ownership_timeout_s': 1., 'watchdog.state_file': '',
-                     'watchdog.state_max_age_s': 20.}
+                     'watchdog.state_max_age_s': 20.,
+                     # Architecture C (ARCH_C.md; off unless a profile enables them):
+                     # Y1 the supervisor latches its alarm (and stop) on any coordinator stop-path
+                     # fault; Y2 the supervisor publishes a fast heartbeat and the coordinator
+                     # releases only while it is fresh (window ~ one period).
+                     'watchdog.alarm_on_stop_faults': False,
+                     'watchdog.supervisor_heartbeat_topic': SUPERVISOR_HEARTBEAT_TOPIC,
+                     'watchdog.supervisor_heartbeat_period_s': 0.,
+                     'watchdog.supervisor_heartbeat_window_s': 0.}
 
 YIELD_CLASSES = ('BEHIND_APPROACHING', 'ONCOMING', 'WRONG_WAY', 'CROSSING', 'UNKNOWN_BEHIND')
 SCENE_STATES = ('APPROACH', 'PASSING', 'STOP_ALONGSIDE', 'RESUME')
@@ -112,7 +121,8 @@ def legacy_approaching(valid, distance, closing_speed, release_radius_m, trigger
     return distance <= release_radius_m or (closing_speed is not None and closing_speed > .5)
 
 
-def encode(seq, mode, *, own_stop, watchdog_stop_adopted, tracks=None, reason='', pid=None, stop_fault=''):
+def encode(seq, mode, *, own_stop, watchdog_stop_adopted, tracks=None, reason='', pid=None, stop_fault='',
+           extra=None):
     """Heartbeat JSON. ``own_stop``: the node's own moderate stop is confirmed by the
     command gate; ``watchdog_stop_adopted``: the node found the supervisor's stop at
     (re)start and holds its own stop in its place; ``tracks``: summary of the deciding
@@ -120,10 +130,17 @@ def encode(seq, mode, *, own_stop, watchdog_stop_adopted, tracks=None, reason=''
     node wants its stop, else '' (the supervisor then adds its own stop)."""
     if mode not in MODES:
         raise ValueError('unknown heartbeat mode '+str(mode))
-    return json.dumps(dict(seq=int(seq), mode=mode, own_stop=bool(own_stop),
-                           watchdog_stop_adopted=bool(watchdog_stop_adopted),
-                           tracks=tracks or [], reason=str(reason)[:200], pid=pid,
-                           stop_fault=str(stop_fault or '')[:80]))
+    d = dict(seq=int(seq), mode=mode, own_stop=bool(own_stop),
+             watchdog_stop_adopted=bool(watchdog_stop_adopted),
+             tracks=tracks or [], reason=str(reason)[:200], pid=pid,
+             stop_fault=str(stop_fault or '')[:80])
+    if extra:
+        # Architecture C fields (ARCH_C.md): stop_faults (every current stop-path fault, Y1),
+        # alarms (latched operator alarms: context loss Y6, H2 lock), armed / encounter_armed.
+        d.update(stop_faults=[str(f)[:80] for f in extra.get('stop_faults', [])][:10],
+                 alarms=[str(a)[:80] for a in extra.get('alarms', [])][:10],
+                 armed=bool(extra.get('armed')), encounter_armed=bool(extra.get('encounter_armed')))
+    return json.dumps(d)
 
 
 def decode(text):
@@ -138,4 +155,9 @@ def decode(text):
     d['own_stop'] = d.get('own_stop') is True
     d['watchdog_stop_adopted'] = d.get('watchdog_stop_adopted') is True
     d['stop_fault'] = d.get('stop_fault') if isinstance(d.get('stop_fault'), str) else ''
+    for key in ('stop_faults', 'alarms'):
+        d[key] = [x for x in d.get(key, []) if isinstance(x, str)] if isinstance(d.get(key), list) else []
+    d['arming_reported'] = 'armed' in d
+    d['armed'] = d.get('armed') is True
+    d['encounter_armed'] = d.get('encounter_armed') is True
     return d

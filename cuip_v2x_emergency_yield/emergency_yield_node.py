@@ -47,12 +47,15 @@ from .shoulder_search import (
     SearchConfig, ShoulderSearch, load_limits, relative_motion, geometry_status, PLANNING_BLOCKER,
     motion_status, point_at)
 from .deployment import (native_execution_blockers, native_execution_requested, startup_refusal,
-                         deployment_profile_refusal, HIL_PROFILE, hil_domain_refusal)
+                         deployment_profile_refusal, HIL_PROFILE, hil_domain_refusal,
+                         VEHICLE_HIL_PROFILE, vehicle_hil_domain_refusal)
 from .action_authority import (ActionAuthority, VELOCITY_LIMIT, STOP, ROUTE, LATERAL, LANE_CHANGE, SHADOW_FACTOR_TOPIC, SHADOW_WALL_TOPIC,
                                create_publisher as create_guarded_publisher, is_real,
                                reject_parameter_updates)
 from .shoulder_policy import ShoulderYieldDecision
 from . import hypothetical_shadow
+from . import hil_safety
+from .arch_c_node import ArchCNodeMixin
 from .native_bridge import NativeBridge, DEFAULTS as NATIVE_DEFAULTS
 from .native_mission import FUTURE_STAMP_TOLERANCE_S, MAX_FUTURE_STAMP_TOLERANCE_S, STAMP_ROUNDING_S
 from .safety_diagnostics import (status_fields as safety_status_fields,
@@ -72,7 +75,7 @@ NATIVE_HOLD_STATES = ('REQUESTING_PULL_OVER', 'PULLING_OVER', 'WAITING_FOR_AMBUL
                       'RESTORING_MISSION', 'ENGAGING')
 
 
-class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
+class EmergencyYieldNode(ArchCNodeMixin, EvNodeMixin, PulloverNodeMixin, Node):
     def __init__(self):
         super().__init__('emergency_yield')
         defaults = dict(Config().__dict__, srm_topic='/v2x/srm', station_id=19,
@@ -130,6 +133,9 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         defaults.update(hypothetical_shadow.DEFAULTS)
         # Stop acknowledgment deadlines (autoware_adapter.py; HIL_VALIDATION.md).
         defaults.update({'stop_ack.'+k: v for k, v in StopAckConfig().__dict__.items()})
+        # Architecture C (arch_c_node.py, hil_safety.py): arming, H2 speed lock, Y6 context alarm;
+        # all off by default, enabled only by config/vehicle_hil_stop_only.yaml.
+        defaults.update(hil_safety.DEFAULTS)
         self.p = {key: self.declare_parameter(key, value).value for key, value in defaults.items()}
         # Fixed for the life of the process, before any client or publisher exists.
         self.action_authority = ActionAuthority(self.p['deployment_profile'], self.p['execute_actions'])
@@ -144,6 +150,12 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             except Exception:     # noqa: BLE001 - unknown domain refuses
                 domain = None
             refusal = hil_domain_refusal(domain)
+        if not refusal and self.p['deployment_profile'] == VEHICLE_HIL_PROFILE:
+            try:
+                domain = self.context.get_domain_id()
+            except Exception:     # noqa: BLE001 - unknown domain refuses
+                domain = None
+            refusal = vehicle_hil_domain_refusal(domain)
         if refusal:
             raise ValueError(refusal)
         for key in ('srm_timeout_s', 'control_update_rate_hz', 'input_timeout_s'):
@@ -243,7 +255,8 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
                                            float(self.p['stop_ack.response_timeout_s']),
                                            float(self.p['stop_ack.ownership_timeout_s'])))
         # Supervisor liveness and explicit fault indications (stop_supervision.py).
-        self.supervisor = ss.SupervisorMonitor(self.p['watchdog.supervisor_timeout_s'], time.monotonic())
+        self.supervisor = ss.SupervisorMonitor(self.p['watchdog.supervisor_timeout_s'], time.monotonic(),
+                                               heartbeat_window_s=float(self.p['watchdog.supervisor_heartbeat_window_s']))
         self.faults, self.fault_pub_time = [], -math.inf
         self.projection = self.info = self.route = self.mode = self.route_state = None
         self.ego = self.trajectory = None
@@ -298,6 +311,10 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         if self.p['watchdog.enabled']:
             sub(String, ss.SUPERVISOR_STATUS_TOPIC,
                 lambda m: self.supervisor.receive(time.monotonic(), m.data))
+            if self.supervisor.heartbeat_window_s > 0:
+                # Y2: release needs a supervisor heartbeat no older than one period (+ margin).
+                sub(String, self.p['watchdog.supervisor_heartbeat_topic'],
+                    lambda m: self.supervisor.receive_heartbeat(time.monotonic(), m.data), 10)
         if self.ev_enabled:
             self.subscribe_ev_inputs(latched)
         if self.screening_enabled:
@@ -313,6 +330,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
                               if self.p['watchdog.enabled'] else None)
         self.heartbeat_seq = 0
         self.watchdog_stop_adopted = False
+        self.setup_arch_c()
         # Same QoS as autoware_planning_factor_interface (depth 1, volatile).
         # A passive process never announces its hypothetical stops on the operator-facing
         # Autoware topic: they go to a shadow topic, marked as not executed.
@@ -1321,7 +1339,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
                                   and not self.adapter.other_sources
                                   and self.adapter.client.service_is_ready()
                                   and self.info is not None and self.routing_settled()
-                                  and self.supervisor_allows_release())
+                                  and self.supervisor_allows_release() and self.arch_c_release_ok())
             o.resume_ready = self.release_checks_ready and (self.resume_confirmed or self.auto_legacy_resume())
             if not self.release_checks_ready:
                 self.clear_resume_confirmation()
@@ -1377,6 +1395,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             watchdog_in_gate=bool(a.seen_status and self.p['watchdog.source'] in a.other_sources),
             own_hold=bool(a.seen_status and a.own_hold), autonomous=observation.autonomous,
             watchdog_enabled=self.p['watchdog.enabled'])
+        faults += [f for f in self.arch_c_faults(mono) if f not in faults]
         for name in faults:
             if name not in self.faults:
                 self.get_logger().error('FAULT raised: '+name+('; '+a.faults[name]['detail'] if name in a.faults else ''))
@@ -1459,12 +1478,14 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             return
         try:
             mode, tracks = self.heartbeat_mode(observation)
+            mode = self.arch_c_mode(mode)
             self.heartbeat_seq += 1
             self.heartbeat_pub.publish(String(data=hb.encode(
                 self.heartbeat_seq, mode, own_stop=self.adapter.hold_confirmed,
                 watchdog_stop_adopted=self.watchdog_stop_adopted, tracks=tracks,
                 stop_fault=(sorted(self.adapter.faults)[0] if self.adapter.faults and self.stop_wanted() else ''),
-                reason=(self.native.policy.reason if self.ev_pullover and self.native_busy() else self.policy.reason), pid=os.getpid())))
+                reason=(self.native.policy.reason if self.ev_pullover and self.native_busy() else self.policy.reason), pid=os.getpid(),
+                extra=self.arch_c_heartbeat_extra())))
             self.heartbeat_last_mode = mode
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
             self.get_logger().error('heartbeat not published: '+str(exc))
@@ -1674,6 +1695,7 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
             self.ev_update(now)
         self.adapter.poll()
         observation = self.observe(now)
+        self.arch_c_tick(now)
         self.last_distance = round(observation.distance, 2) if math.isfinite(observation.distance) else None
         self.apply_srm_hold(now, observation)
         if self.ev_enabled:
@@ -1891,6 +1913,9 @@ class EmergencyYieldNode(EvNodeMixin, PulloverNodeMixin, Node):
         status['watchdog'] = dict(enabled=self.p['watchdog.enabled'], last_mode=getattr(self, 'heartbeat_last_mode', None),
                                   watchdog_stop_adopted=self.watchdog_stop_adopted,
                                   watchdog_stop_in_gate=self.p['watchdog.source'] in self.adapter.other_sources)
+        arch_c = self.arch_c_status()
+        if arch_c is not None:
+            status['hil_safety'] = arch_c
         status['timing'] = dict(
             ros_now_s=now if math.isfinite(now) else None,
             since_previous_tick_s=None if previous_start is None else round(tick_wall-previous_start, 6),

@@ -111,6 +111,114 @@ def hil_domain_refusal(domain_id):
     return ''
 
 
+# Architecture C stop-only profile for the vehicle's own DDS domain (ARCH_C.md). EXPERIMENTAL.
+VEHICLE_HIL_PROFILE = 'vehicle_hil_stop_only'
+VEHICLE_HIL_REVIEW_NOTE = 'REQUIRES VEHICLE TEAM REVIEW — not deployable until approved'
+# Becomes True only by a reviewed source change after the vehicle team approves the profile
+# (PARTICIPANTS_DOMAIN5.md, H2_TEST_CARD.md). While False the profile runs only in an isolated
+# localhost bench domain, exactly like hil_stop_only.
+VEHICLE_HIL_APPROVED = False
+VEHICLE_HIL_STOP_SERVICE = '/control/vehicle_cmd_gate/set_stop'
+VEHICLE_HIL_SOURCE = 'cuip_v2x_emergency_yield'
+VEHICLE_HIL_WATCHDOG_SOURCE = 'cuip_v2x_emergency_yield_watchdog'
+SUPERVISOR_HEARTBEAT_MAX_WINDOW_S = .5
+
+
+def vehicle_hil_isolation_refusal(environ=None):
+    """While the profile is not approved: the same isolation as hil_stop_only, else ''."""
+    if VEHICLE_HIL_APPROVED:
+        return ''
+    text = hil_isolation_refusal(environ)
+    return (text.replace(repr(HIL_PROFILE), repr(VEHICLE_HIL_PROFILE)) + f' {VEHICLE_HIL_REVIEW_NOTE}.') if text else ''
+
+
+def vehicle_hil_domain_refusal(domain_id):
+    if VEHICLE_HIL_APPROVED:
+        return ''
+    text = hil_domain_refusal(domain_id)
+    return (text.replace(repr(HIL_PROFILE), repr(VEHICLE_HIL_PROFILE)) + f' {VEHICLE_HIL_REVIEW_NOTE}.') if text else ''
+
+
+def vehicle_hil_refusal(parameters, environ=None):
+    """Invariants of vehicle_hil_stop_only (ARCH_C.md), else ''. ``parameters``: flat dotted keys."""
+    from .hil_safety import ARMING_MAX_WINDOW_S, H2_MAX_SPEED_LIMIT_MPS
+    isolation = vehicle_hil_isolation_refusal(environ)
+    if isolation:
+        return isolation
+    get = parameters.get
+    wrong = [k for k in ('srm_topic', 'bsm_topic') if not str(get(k, '')).startswith(HIL_TOPIC_PREFIX)]
+    if list(get('monitored_station_ids', [])) != [HIL_STATION_ID]:
+        wrong.append(f'monitored_station_ids (must be [{HIL_STATION_ID}])')
+    if get('station_id') != HIL_STATION_ID:
+        wrong.append(f'station_id (must be {HIL_STATION_ID})')
+    if get('stop_service') != VEHICLE_HIL_STOP_SERVICE:
+        wrong.append(f'stop_service (must be {VEHICLE_HIL_STOP_SERVICE})')
+    if get('request_source') != VEHICLE_HIL_SOURCE:
+        wrong.append(f'request_source (must be {VEHICLE_HIL_SOURCE})')
+    if get('watchdog.source', VEHICLE_HIL_WATCHDOG_SOURCE) != VEHICLE_HIL_WATCHDOG_SOURCE:
+        wrong.append(f'watchdog.source (must be {VEHICLE_HIL_WATCHDOG_SOURCE})')
+    if get('watchdog.enabled') is not True:
+        wrong.append('watchdog.enabled (must be true)')
+    if get('arming.enabled') is not True:
+        wrong.append('arming.enabled (must be true)')
+    window = get('arming.window_s')
+    if isinstance(window, bool) or not isinstance(window, (int, float)) or not 0 < window <= ARMING_MAX_WINDOW_S:
+        wrong.append(f'arming.window_s (must be in (0, {ARMING_MAX_WINDOW_S:g}] s)')
+    speed = get('h2.max_speed_mps')
+    if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not speed > 0:
+        wrong.append('h2.max_speed_mps (must be positive)')
+    elif speed > H2_MAX_SPEED_LIMIT_MPS and not (get('h2.bench_override') is True and not hil_isolation_refusal(environ)):
+        wrong.append(f'h2.max_speed_mps (must be <= {H2_MAX_SPEED_LIMIT_MPS:g}; a higher value only with '
+                     'h2.bench_override in an isolated bench domain)')
+    if get('h2.bench_override') is True and hil_isolation_refusal(environ):
+        wrong.append('h2.bench_override (isolated bench domains only)')
+    if get('watchdog.alarm_on_stop_faults') is not True:
+        wrong.append('watchdog.alarm_on_stop_faults (Y1, must be true)')
+    hb_window = get('watchdog.supervisor_heartbeat_window_s')
+    hb_period = get('watchdog.supervisor_heartbeat_period_s')
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (hb_window, hb_period)) \
+            or not 0 < hb_period < hb_window <= SUPERVISOR_HEARTBEAT_MAX_WINDOW_S:
+        wrong.append('watchdog.supervisor_heartbeat_period_s / _window_s (Y2: 0 < period < window <= '
+                     f'{SUPERVISOR_HEARTBEAT_MAX_WINDOW_S:g} s)')
+    if get('context_alarm.enabled') is not True:
+        wrong.append('context_alarm.enabled (Y6, must be true)')
+    if wrong:
+        return (f'deployment profile {VEHICLE_HIL_PROFILE!r} refuses to start: ' + ', '.join(wrong)
+                + f'. {VEHICLE_HIL_REVIEW_NOTE}. Vehicle profiles are reviewed files; do not override them.')
+    return ''
+
+
+def supervisor_vehicle_hil_refusal(parameters, environ=None):
+    """The supervisor's share of the vehicle_hil_stop_only invariants (it does not declare the
+    coordinator's input parameters), else ''."""
+    from .hil_safety import ARMING_MAX_WINDOW_S, H2_MAX_SPEED_LIMIT_MPS
+    isolation = vehicle_hil_isolation_refusal(environ)
+    if isolation:
+        return isolation
+    get = parameters.get
+    wrong = []
+    if get('watchdog.stop_service') != VEHICLE_HIL_STOP_SERVICE:
+        wrong.append(f'watchdog.stop_service (must be {VEHICLE_HIL_STOP_SERVICE})')
+    if get('watchdog.source') != VEHICLE_HIL_WATCHDOG_SOURCE:
+        wrong.append(f'watchdog.source (must be {VEHICLE_HIL_WATCHDOG_SOURCE})')
+    if get('watchdog.alarm_on_stop_faults') is not True:
+        wrong.append('watchdog.alarm_on_stop_faults (Y1)')
+    period, window = get('watchdog.supervisor_heartbeat_period_s'), get('watchdog.supervisor_heartbeat_window_s')
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (period, window)) \
+            or not 0 < period < window <= SUPERVISOR_HEARTBEAT_MAX_WINDOW_S:
+        wrong.append('watchdog.supervisor_heartbeat_period_s / _window_s (Y2)')
+    if get('arming.enabled') is not True or not 0 < get('arming.window_s', 0) <= ARMING_MAX_WINDOW_S:
+        wrong.append('arming.enabled / arming.window_s')
+    speed = get('h2.max_speed_mps')
+    if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not speed > 0 or (
+            speed > H2_MAX_SPEED_LIMIT_MPS and not (get('h2.bench_override') is True and not hil_isolation_refusal(environ))):
+        wrong.append(f'h2.max_speed_mps (positive, <= {H2_MAX_SPEED_LIMIT_MPS:g} outside an isolated bench)')
+    if wrong:
+        return (f'deployment profile {VEHICLE_HIL_PROFILE!r} (supervisor) refuses to start: ' + ', '.join(wrong)
+                + f'. {VEHICLE_HIL_REVIEW_NOTE}.')
+    return ''
+
+
 def deployment_profile_refusal(parameters, environ=None):
     """Diagnostic text if the named deployment profile's invariants are violated, else ''."""
     profile = parameters.get('deployment_profile', '')
@@ -118,8 +226,12 @@ def deployment_profile_refusal(parameters, environ=None):
         return ''
     on = lambda key: parameters.get(key, False) is not False
     bad = [k for k in NO_VEHICLE_PROFILE_FLAGS if on(k)]
-    if profile in ('in_lane_stop', HIL_PROFILE):
+    if profile in ('in_lane_stop', HIL_PROFILE, VEHICLE_HIL_PROFILE):
         bad += [k for k in LONGITUDINAL_ONLY_OFF if on(k)]
+    if profile == VEHICLE_HIL_PROFILE:
+        text = vehicle_hil_refusal(parameters, environ)
+        if text:
+            return text
     if profile == HIL_PROFILE:
         isolation = hil_isolation_refusal(environ)
         if isolation:

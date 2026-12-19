@@ -71,6 +71,10 @@ class AutowareAdapter:
         self.config = config
         self.retry = retry
         self.retry_blocked = ''           # why the last wanted request was not sent ('' = sent / none)
+        # Architecture C (ARCH_C.md): optional callable(stop) -> reason; a non-empty reason means
+        # nothing is sent (arming window, H2 lock). None: no gate (every other profile).
+        self.dispatch_gate = None
+        self.dispatch_blocked = ''
         self.fault_retries = 0            # stop requests sent while a fault is latched, since gate evidence
         self.dispatch_count = 0
         self.last_dispatch = None
@@ -228,6 +232,11 @@ class AutowareAdapter:
             if not self.client.service_is_ready():
                 self.error = 'moderate-stop service unavailable'
                 return
+            if self.dispatch_gate is not None:
+                self.dispatch_blocked = self.dispatch_gate(stop) or ''
+                if self.dispatch_blocked:
+                    self.retry_blocked = 'dispatch gate: '+self.dispatch_blocked
+                    return
             req = SetStop.Request()
             req.stop, req.request_source = stop, self.source
             self.last_attempt = now
@@ -328,4 +337,5 @@ class AutowareAdapter:
                 unanswered_requests=self.unanswered_requests,
                 late_responses=list(self.late_responses),
                 retry_blocked=self.retry_blocked or None, fault_retries=self.fault_retries,
+                dispatch_blocked=self.dispatch_blocked or None,
                 max_fault_retries=self.retry.max_fault_retries)

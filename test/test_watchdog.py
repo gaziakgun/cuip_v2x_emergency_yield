@@ -221,7 +221,12 @@ def test_supervisor_module_is_minimal():
             imported.update(a.name for a in node.names)
     own = {m for m in imported if not m.startswith(('rclpy', 'std_', 'diagnostic_msgs', 'tier4_control_msgs'))}
     assert own <= {'collections', 'dataclasses', 'json', 'math', 'os', 'signal', 'time', 'heartbeat',
-                   'action_authority', 'stop_supervision', 'deployment'}, own
+                   'action_authority', 'stop_supervision', 'deployment', 'hil_safety', 'nav_msgs.msg'}, own
+    # hil_safety (Architecture C, 2026-12-18: arming, H2 lock, Y6) is pure: math only.
+    tree = ast.parse((PACKAGE/'cuip_v2x_emergency_yield/hil_safety.py').read_text())
+    deps = {n.module or '' for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | \
+        {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert deps <= {'math'}, deps
     # stop_supervision (2026-12-11, shared fault names) is pure: json and math only.
     tree = ast.parse((PACKAGE/'cuip_v2x_emergency_yield/stop_supervision.py').read_text())
     deps = {n.module or '' for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | \

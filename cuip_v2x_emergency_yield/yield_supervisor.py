@@ -62,6 +62,7 @@ import time
 
 from .action_authority import STOP, ActionAuthority, create_client, reject_parameter_updates
 from .heartbeat import MODES, PROTECTIVE, PULLOVER_MODES, WATCHDOG_DEFAULTS, WATCHDOG_SOURCE, YIELD_SOURCE, decode
+from .hil_safety import DEFAULTS as HIL_SAFETY_DEFAULTS, H2_SPEED_LOCK, H2Lock
 from .stop_supervision import (RELEASE_OWNERSHIP_TIMEOUT, RELEASE_RESPONSE_TIMEOUT, RETRY_POLICY,
                                STOP_OUTCOME_UNKNOWN, STOP_OWNERSHIP_TIMEOUT, STOP_RESPONSE_TIMEOUT,
                                retry_block)
@@ -274,6 +275,27 @@ class Watchdog:
         self.restored = None            # persisted node state (load_state), if any
         self.restore_note = ''
         self.restore_handled = True
+        # Architecture C (ARCH_C.md; configure_arch_c, off by default).
+        self.y1 = False                 # latch on every coordinator stop-path fault (Y1)
+        self.arming_required = False    # a watchdog stop only for an encounter the operator armed
+        self.h2 = None                  # H2Lock (hil_safety.py): send nothing while the ego moves
+        self.h2_blocked = ''
+        self.operator_alarms = {}       # non-stopping latched alarms: name -> dict(since, detail)
+        self.y1_handled = set()         # (pid, fault) already latched or alarmed
+
+    def configure_arch_c(self, alarm_on_stop_faults=False, arming_required=False, h2_lock=None):
+        self.y1, self.arming_required, self.h2 = bool(alarm_on_stop_faults), bool(arming_required), h2_lock
+
+    def node_armed(self):
+        """With arming required: the node's last heartbeat reported an armed window or an armed encounter."""
+        if not self.arming_required:
+            return True
+        return bool(self.last is not None and (self.last.get('armed') or self.last.get('encounter_armed')))
+
+    def operator_alarm(self, now, name, detail):
+        if name not in self.operator_alarms:
+            self.operator_alarms[name] = dict(since=round(now, 3), detail=str(detail)[:200])
+            self.events.append((ERROR, f'OPERATOR ALARM {name}: {detail} (no stop commanded by this alarm)'))
 
     def restore(self, state, note):
         """Supervisor restart: the node's last persisted state (``load_state``)."""
@@ -371,6 +393,13 @@ class Watchdog:
             self.events.append((WARN, 'operator reset clears stop acknowledgment faults '
                                       + ', '.join(sorted(self.ack.faults))))
         self.ack.clear()
+        if self.last is not None:
+            self.y1_handled |= {(self.last.get('pid'), f) for f in self.last.get('stop_faults', [])}
+        self.operator_alarms.clear()
+        if self.h2 is not None and self.h2.latched is not None:
+            ok, why = self.h2.acknowledge(now)
+            if not ok:
+                self.events.append((WARN, 'operator reset: '+why))
         self.events.append((WARN, 'operator reset: watchdog stop released' if was else
                             'operator reset: no watchdog stop was held'))
         return was
@@ -414,7 +443,38 @@ class Watchdog:
                                                       else '; execute_actions false: no stop requested')))
 
     def step(self, now):
-        """Returns True (stop wanted), False (release a leftover own stop) or None."""
+        """Returns True (stop wanted), False (release a leftover own stop) or None. Architecture C:
+        the H2 lock sends nothing while the ego moves (or its speed is unknown)."""
+        want = self._step(now)
+        if self.h2 is not None:
+            armed = self.node_armed() and self.last is not None
+            why = self.h2.block(now) if (want is not None or armed) else ''
+            if why and want is not None:
+                if why != self.h2_blocked:
+                    self.events.append((ERROR, f'H2 lock: nothing sent ({why})'))
+                self.h2_blocked = why
+                return None
+            self.h2_blocked = ''
+        return want
+
+    def _arch_c(self, now, fresh):
+        """Y1 and the operator alarms (ARCH_C.md). Called from _step while not latched."""
+        from .stop_supervision import ACK_FAULTS, STOP_SERVICE_UNAVAILABLE
+        if self.y1 and fresh:
+            pid = self.last.get('pid')
+            for fault in self.last.get('stop_faults', []):
+                if fault not in ACK_FAULTS + (STOP_SERVICE_UNAVAILABLE,) or (pid, fault) in self.y1_handled:
+                    continue
+                self.y1_handled.add((pid, fault))
+                if self.latched:
+                    continue
+                if self.node_armed():
+                    self._latch(now, f'Y1: yield node reports stop-path fault {fault} (mode {self.last["mode"]})')
+                else:
+                    self.operator_alarm(now, 'stop_fault_unarmed', f'yield node reports {fault} while not armed; '
+                                                                    'no watchdog stop (arming required)')
+
+    def _step(self, now):
         if self.gate_seen and not self.gate_checked:
             self.gate_checked = True
             if self.gate_own and not self.latched:
@@ -433,10 +493,21 @@ class Watchdog:
         if fault and self.last['mode'] in PROTECTIVE and not self.latched \
                 and (self.last.get('pid'), fault) != self.stop_fault_handled:
             self.stop_fault_handled = (self.last.get('pid'), fault)
-            self._latch(now, f'yield node reports stop acknowledgment fault {fault} while {self.last["mode"]}')
+            if self.node_armed():
+                self._latch(now, f'yield node reports stop acknowledgment fault {fault} while {self.last["mode"]}')
+            else:
+                self.operator_alarm(now, 'stop_fault_unarmed', f'{fault} while not armed: no watchdog stop')
+        self._arch_c(now, fresh)
         if not fresh and self.last is not None and not self.loss_handled:
             mode = self.last['mode']
-            if mode in PROTECTIVE:
+            if self.arming_required and (mode not in PROTECTIVE or not self.node_armed()):
+                if self.last.get('armed') or self.last.get('encounter_armed'):
+                    self.operator_alarm(now, 'yield_node_lost', f'yield node heartbeat missing for '
+                                        f'{now-self.last_rx:.2f} s while armed (mode {mode}); no stop needed')
+            if mode in PROTECTIVE and not self.node_armed():
+                self.loss_handled = True
+                self.events.append((WARN, f'yield node heartbeat missing (mode {mode}) but not armed: no stop'))
+            elif mode in PROTECTIVE:
                 self.pullover_interrupted |= mode in PULLOVER_MODES
                 self._latch(now, f'yield node heartbeat missing for {now-self.last_rx:.2f} s; last mode {mode}'
                             + ('; pull-over interrupted: holding in place, no automatic return to the lane; '
@@ -522,7 +593,23 @@ class Watchdog:
                     release_allowed=self.release_allowed(now) if self.gate_own else None,
                     release_blocked=self.release_blocked or None, operator_release=self.operator_release,
                     restored_state=self.restore_note or None,
-                    stop_acknowledgment=self.ack.status(now))
+                    stop_acknowledgment=self.ack.status(now),
+                    operator_alarms=self.alarm_names(now),
+                    arch_c=None if not (self.y1 or self.arming_required or self.h2) else dict(
+                        y1_alarm_on_stop_faults=self.y1, arming_required=self.arming_required,
+                        node_armed=self.node_armed(), node_stop_faults=self.last.get('stop_faults') if self.last else None,
+                        own_alarms=dict(self.operator_alarms), node_alarms=self.node_alarms(now),
+                        h2=self.h2.status(now) if self.h2 else None, h2_blocked=self.h2_blocked or None))
+
+    def node_alarms(self, now):
+        return list(self.last.get('alarms', [])) if self.last is not None and self.fresh(now) else []
+
+    def alarm_names(self, now):
+        """Every operator alarm: own latched ones, the H2 alarm, and the node's latched alarms."""
+        names = set(self.operator_alarms) | set(self.node_alarms(now))
+        if self.h2 is not None and self.h2.latched is not None:
+            names.add(H2_SPEED_LOCK)
+        return sorted(names)
 
 
 # ------------------------------------------------------------------ ROS node
@@ -553,16 +640,22 @@ def main(args=None):
             super().__init__('emergency_yield_supervisor')
             p = {k: self.declare_parameter(k, v).value for k, v in dict(
                 execute_actions=False, deployment_profile='',
-                **WATCHDOG_DEFAULTS,
+                **WATCHDOG_DEFAULTS, **HIL_SAFETY_DEFAULTS, **{'h2.ego_topic': '/localization/kinematic_state'},
                 **{'watchdog.yield_source': YIELD_SOURCE,
                    'watchdog.stop_service': '/control/vehicle_cmd_gate/set_stop',
                    'watchdog.stop_status_topic': '/control/vehicle_cmd_gate/is_stopped',
                    'watchdog.status_topic': '/v2x/emergency_yield/supervisor/status',
                    'watchdog.diagnostics_rate_hz': 2.}).items()}
             self.p = p
-            from .deployment import HIL_PROFILE, hil_domain_refusal, hil_isolation_refusal
+            from .deployment import (HIL_PROFILE, VEHICLE_HIL_PROFILE, hil_domain_refusal, hil_isolation_refusal,
+                                     supervisor_vehicle_hil_refusal, vehicle_hil_domain_refusal)
             if p['deployment_profile'] == HIL_PROFILE:
                 refusal = hil_isolation_refusal() or hil_domain_refusal(self.context.get_domain_id())
+                if refusal:
+                    raise ValueError(refusal)
+            arch_c = p['deployment_profile'] == VEHICLE_HIL_PROFILE
+            if arch_c:
+                refusal = supervisor_vehicle_hil_refusal(p) or vehicle_hil_domain_refusal(self.context.get_domain_id())
                 if refusal:
                     raise ValueError(refusal)
             # Same fixed, fail-closed authority as the yield node (action_authority.py):
@@ -572,6 +665,11 @@ def main(args=None):
             self.logic = Watchdog(WatchdogConfig(p['watchdog.timeout_s'], p['watchdog.adopt_hold_s'],
                                                  self.authority.permits(STOP), p['watchdog.response_timeout_s'],
                                                  p['watchdog.ownership_timeout_s']))
+            # Architecture C (ARCH_C.md): Y1, arming awareness and the H2 lock; off for other profiles.
+            self.h2 = (H2Lock(p['h2.max_speed_mps'], p['h2.speed_timeout_s'])
+                       if p['h2.max_speed_mps'] > 0 else None)
+            self.logic.configure_arch_c(alarm_on_stop_faults=p['watchdog.alarm_on_stop_faults'],
+                                        arming_required=arch_c or p['arming.enabled'], h2_lock=self.h2)
             self.state_file = p['watchdog.state_file']
             self.state_written = (None, -math.inf)
             if self.state_file:
@@ -591,6 +689,15 @@ def main(args=None):
             self.diag_pub = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
             self.client = create_client(self, self.authority, STOP, SetStop, p['watchdog.stop_service'])
             self.create_service(Trigger, '~/reset', self.on_reset)
+            if self.h2 is not None:
+                from nav_msgs.msg import Odometry
+                self.create_subscription(Odometry, p['h2.ego_topic'], self.on_ego,
+                                         QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+            # Y2: a fast, small heartbeat (seq, pid, alarm, stop_path_ready) the coordinator's release needs.
+            self.hb_period = float(p['watchdog.supervisor_heartbeat_period_s'])
+            self.hb_pub = (self.create_publisher(String, p['watchdog.supervisor_heartbeat_topic'], 10)
+                           if self.hb_period > 0 else None)
+            self.hb_seq, self.hb_last = 0, -math.inf
             self.token = 0
             self.request_error = ''
             self.last_status = None
@@ -618,6 +725,24 @@ def main(args=None):
                         self.state_written = (mode, wall)
                     except OSError as exc:
                         self.request_error = 'state file write failed: '+str(exc)
+
+        def on_ego(self, msg):
+            v = msg.twist.twist.linear
+            self.h2.observe(time.monotonic(), math.hypot(v.x, v.y))
+
+        def publish_supervisor_heartbeat(self, now):
+            """Y2 heartbeat: stop_path_ready = this process may command its own source and the gate
+            service exists, its gate state is trusted and no acknowledgment fault is latched."""
+            if self.hb_pub is None or now-self.hb_last < self.hb_period:
+                return
+            ack = self.logic.ack
+            ready = bool(self.authority.permits(STOP) and self.client.service_is_ready() and self.logic.gate_seen
+                         and not ack.faults and not ack.outcome_unknown)
+            self.hb_seq += 1
+            self.hb_last = now
+            self.hb_pub.publish(self.Msgs[0](data=json.dumps(dict(
+                seq=self.hb_seq, pid=os.getpid(), alarm=self.logic.latched, stop_path_ready=ready,
+                operator_alarms=self.logic.alarm_names(now)))))
 
         def gate_endpoint(self):
             return trusted_endpoint(self.get_publishers_info_by_topic(self.p['watchdog.stop_status_topic']),
@@ -688,6 +813,7 @@ def main(args=None):
             now = time.monotonic()
             self.logic.gate_session(self.gate_endpoint())
             want = self.logic.step(now)
+            self.publish_supervisor_heartbeat(now)
             if want is True and not self.logic.gate_own:
                 self.request(True)
             elif want is False and self.logic.gate_own:

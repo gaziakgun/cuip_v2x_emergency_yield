@@ -1,0 +1,470 @@
+"""Architecture C (ARCH_C.md): Y1, Y2, Y6, arming, the H2 lock, the vehicle_hil_stop_only profile and the
+HIL test station. Pure logic and mocked ROS boundaries only; the bench campaign is in validation/arch_c_*.
+"""
+import json
+import math
+import os
+from types import SimpleNamespace as NS
+
+import pytest
+import yaml
+from tier4_control_msgs.msg import IsStopped
+
+from cuip_v2x_emergency_yield import action_authority as aa
+from cuip_v2x_emergency_yield import deployment as dep
+from cuip_v2x_emergency_yield import heartbeat as hb
+from cuip_v2x_emergency_yield import hil_safety as hs
+from cuip_v2x_emergency_yield import stop_supervision as ss
+from cuip_v2x_emergency_yield.autoware_adapter import AutowareAdapter
+from cuip_v2x_emergency_yield.yield_supervisor import Watchdog, WatchdogConfig
+
+from test_f5_retry_deadline import Client
+from test_vehicle_deployment_hardening import PACKAGE
+
+ISOLATED = {'ROS_LOCALHOST_ONLY': '1', 'ROS_DOMAIN_ID': '150'}
+GATE = (1,)*16
+
+
+# ================================================================ arming
+def test_arming_window_opens_expires_and_refuses():
+    a = hs.Arming(10.)
+    assert not a.armed(0.)
+    ok, msg = a.arm(0., refusal='faults present: x')
+    assert not ok and 'faults present' in msg and not a.armed(0.)
+    ok, _ = a.arm(1.)
+    assert ok and a.armed(10.9) and not a.armed(11.1)          # time-limited
+    assert a.status(11.1)['armed'] is False
+    a.arm(20.)
+    assert a.disarm('operator') is True and not a.armed(20.1)
+    assert a.disarm('again') is False
+
+
+@pytest.mark.parametrize('window', [0., -1., hs.ARMING_MAX_WINDOW_S+1, math.inf, math.nan])
+def test_arming_window_must_be_bounded(window):
+    with pytest.raises(ValueError):
+        hs.Arming(window)
+
+
+def test_dispatch_block_rules():
+    d = hs.dispatch_block
+    assert d(stop=True, armed=True, encounter_armed=False, h2_block='') == ''
+    assert d(stop=False, armed=True, encounter_armed=False, h2_block='') == ''
+    assert 'not armed' in d(stop=True, armed=False, encounter_armed=False, h2_block='')
+    assert 'not armed' in d(stop=False, armed=False, encounter_armed=False, h2_block='')
+    # The protective retries of an encounter armed in time continue after the window closed.
+    assert d(stop=True, armed=False, encounter_armed=True, h2_block='') == ''
+    # A release needs a currently open window.
+    assert 'not armed' in d(stop=False, armed=False, encounter_armed=True, h2_block='')
+    # The H2 lock blocks everything.
+    for stop in (True, False):
+        assert 'H2 lock' in d(stop=stop, armed=True, encounter_armed=True, h2_block='ego speed 1 m/s')
+
+
+# ================================================================ H2 lock
+def test_h2_lock_blocks_overspeed_and_unknown_speed_and_latches():
+    h = hs.H2Lock(.5, 1.)
+    assert 'unknown' in h.block(0.)                         # no speed yet
+    h.observe(0., .3)
+    assert h.block(.5) == '' and h.latched is None
+    assert 'unknown' in h.block(1.6)                        # stale
+    h.observe(2., .51)
+    assert '0.51' in h.block(2.) and h.latched is not None
+    h.observe(3., 0.)
+    assert h.block(3.) == '' and h.latched is not None      # latched until acknowledged
+    ok, _ = h.acknowledge(3.)
+    assert ok and h.latched is None
+
+
+def test_h2_acknowledge_refused_while_moving():
+    h = hs.H2Lock(.5)
+    h.observe(0., 2.)
+    h.block(0.)
+    ok, why = h.acknowledge(0.)
+    assert not ok and 'still active' in why and h.latched is not None
+
+
+def test_h2_limit_is_capped_in_the_profile_not_in_the_lock():
+    assert hs.H2_MAX_SPEED_LIMIT_MPS == .5
+    with pytest.raises(ValueError):
+        hs.H2Lock(0.)
+
+
+# ================================================================ Y6 context alarm
+@pytest.mark.parametrize('kind', hs.CONTEXT_KINDS)
+def test_y6_latches_on_loss_of_each_context_input(kind):
+    c = hs.ContextAlarm()
+    all_ok = {k: True for k in hs.CONTEXT_KINDS}
+    assert c.update(0., all_ok) == [] and c.all_fresh()
+    lost = dict(all_ok, **{kind: False})
+    assert c.update(.1, lost) == ['context_lost_'+kind]
+    assert c.update(.2, lost) == []                          # latched once
+    assert c.update(.3, all_ok) == [] and 'context_lost_'+kind in c.latched   # stays latched when it returns
+    ok, _ = c.acknowledge()
+    assert ok and not c.latched
+
+
+def test_y6_needs_the_input_seen_first_and_refuses_ack_while_stale():
+    c = hs.ContextAlarm()
+    assert c.update(0., {}) == []                            # never seen: no alarm (startup)
+    c.update(.1, dict(localization=True, trajectory=True, route=True))
+    c.update(.2, dict(localization=False, trajectory=False, route=True))
+    assert set(c.latched) == {'context_lost_localization', 'context_lost_trajectory'}
+    ok, why = c.acknowledge()
+    assert not ok and 'localization' in why and c.latched
+
+
+# ================================================================ Y2 supervisor heartbeat
+def shb(seq, pid=7, alarm=False, ready=True):
+    return json.dumps(dict(seq=seq, pid=pid, alarm=alarm, stop_path_ready=ready))
+
+
+def live_monitor(window=.2):
+    m = ss.SupervisorMonitor(3., 0., heartbeat_window_s=window)
+    m.receive(0., json.dumps(dict(alarm=False)))
+    return m
+
+
+def test_y2_release_requires_a_heartbeat_within_one_period():
+    m = live_monitor(.2)
+    assert not m.usable_for_release(.1)                       # status alive but no heartbeat yet
+    m.receive_heartbeat(.1, shb(1))
+    assert m.usable_for_release(.3)
+    assert not m.usable_for_release(.31)                      # the old rule would allow it until 3 s
+    assert m.alive(.31) and m.heartbeat_fault(.31) == ss.SUPERVISOR_HEARTBEAT_STALE
+
+
+def test_y2_heartbeat_with_alarm_or_without_stop_path_blocks():
+    m = live_monitor()
+    m.receive_heartbeat(0., shb(1, alarm=True))
+    assert not m.usable_for_release(.05)
+    m.receive_heartbeat(.1, shb(2, ready=False))
+    assert not m.usable_for_release(.15)
+    m.receive_heartbeat(.2, shb(3))
+    assert m.usable_for_release(.25)
+
+
+def test_y2_replayed_or_malformed_heartbeat_does_not_refresh():
+    m = live_monitor()
+    m.receive_heartbeat(0., shb(5))
+    m.receive_heartbeat(.15, shb(5))                          # duplicate seq, same process
+    m.receive_heartbeat(.16, shb(4))
+    m.receive_heartbeat(.17, '{"bad": 1}')
+    assert not m.usable_for_release(.25)
+    assert m.hb_regressions == 2 and m.hb_malformed == 1
+    m.receive_heartbeat(.3, shb(1, pid=8))                    # a new supervisor process starts at 1
+    assert m.usable_for_release(.35)
+
+
+def test_y2_window_zero_keeps_the_earlier_behaviour():
+    m = live_monitor(0.)
+    assert m.usable_for_release(2.9) and not m.usable_for_release(3.1)
+    with pytest.raises(ValueError):
+        ss.SupervisorMonitor(3., 0., heartbeat_window_s=-1.)
+
+
+# ================================================================ Y1 supervisor on stop faults
+def node_hb(seq, mode=hb.STOPPING, stop_faults=(), armed=True, encounter=False, own=False, pid=11, alarms=()):
+    return hb.encode(seq, mode, own_stop=own, watchdog_stop_adopted=False, pid=pid,
+                     extra=dict(stop_faults=list(stop_faults), alarms=list(alarms), armed=armed,
+                                encounter_armed=encounter))
+
+
+def wd(y1=True, arming=True, h2=None):
+    w = Watchdog(WatchdogConfig(.5, 1., True, 1., 1.))
+    w.configure_arch_c(alarm_on_stop_faults=y1, arming_required=arming, h2_lock=h2)
+    assert w.gate_message(False, [], GATE)
+    return w
+
+
+@pytest.mark.parametrize('fault', ss.ACK_FAULTS + (ss.STOP_SERVICE_UNAVAILABLE,))
+def test_y1_armed_stop_fault_latches_the_watchdog_stop(fault):
+    w = wd()
+    w.heartbeat(0., node_hb(1, stop_faults=[fault], mode=hb.MONITORING))   # in ANY mode (F11 is after release)
+    assert w.step(.05) is True and w.latched and 'Y1' in w.latch_reason and fault in w.latch_reason
+
+
+def test_y1_unarmed_stop_fault_raises_an_operator_alarm_without_a_stop():
+    w = wd()
+    w.heartbeat(0., node_hb(1, stop_faults=[ss.STOP_RESPONSE_TIMEOUT], armed=False))
+    assert w.step(.05) is None and not w.latched
+    assert 'stop_fault_unarmed' in w.status(.05)['operator_alarms']
+
+
+def test_y1_handled_once_per_process_and_cleared_by_reset():
+    w = wd()
+    w.heartbeat(0., node_hb(1, stop_faults=[ss.RELEASE_RESPONSE_TIMEOUT]))
+    assert w.step(.05) is True
+    w.reset(.1)
+    w.heartbeat(.1, node_hb(2, stop_faults=[ss.RELEASE_RESPONSE_TIMEOUT]))
+    assert w.step(.15) is not True and not w.latched               # same (pid, fault): not again
+    w.heartbeat(.2, node_hb(1, pid=12, stop_faults=[ss.RELEASE_RESPONSE_TIMEOUT]))
+    w.step(.25)
+    assert w.latched                                                # a new process reports it again
+
+
+def test_y1_off_keeps_the_earlier_behaviour():
+    w = wd(y1=False, arming=False)
+    w.heartbeat(0., node_hb(1, stop_faults=[ss.RELEASE_RESPONSE_TIMEOUT], mode=hb.MONITORING))
+    assert w.step(.05) is None and not w.latched
+
+
+def test_y1_ignores_non_stop_path_faults():
+    w = wd()
+    w.heartbeat(0., node_hb(1, stop_faults=['supervisor_lost', 'context_lost_route']))
+    assert w.step(.05) is None and not w.latched
+
+
+def test_arming_required_heartbeat_loss_unarmed_is_no_stop_armed_is_a_stop():
+    w = wd()
+    w.heartbeat(0., node_hb(1, armed=False))
+    assert w.step(.6) is None and not w.latched                     # lost while protective but unarmed
+    w = wd()
+    w.heartbeat(0., node_hb(1, armed=True))
+    assert w.step(.6) is True and w.latched
+
+
+def test_heartbeat_loss_while_armed_and_idle_is_an_operator_alarm():
+    w = wd()
+    w.heartbeat(0., node_hb(1, mode=hb.MONITORING, armed=True))
+    assert w.step(.6) is None
+    assert 'yield_node_lost' in w.status(.6)['operator_alarms']
+
+
+def test_node_alarms_are_reported_by_the_supervisor():
+    w = wd()
+    w.heartbeat(0., node_hb(1, mode=hb.MONITORING, alarms=['context_lost_route']))
+    w.step(.05)
+    assert 'context_lost_route' in w.status(.05)['operator_alarms']
+
+
+def test_supervisor_h2_lock_sends_nothing_while_moving():
+    h = hs.H2Lock(.5)
+    w = wd(h2=h)
+    h.observe(0., 3.)
+    w.heartbeat(0., node_hb(1, armed=True))
+    assert w.step(.6) is None and w.latched and w.h2_blocked     # stop wanted, H2 sends nothing
+    assert hs.H2_SPEED_LOCK in w.status(.6)['operator_alarms']
+    h.observe(.7, 0.)
+    assert w.step(.7) is True                                      # stationary again: the stop goes out
+
+
+# ================================================================ heartbeat fields
+def test_heartbeat_arch_c_fields_round_trip_and_are_optional():
+    d = hb.decode(node_hb(3, stop_faults=['stop_response_timeout'], alarms=['h2_speed_lock'], encounter=True))
+    assert d['stop_faults'] == ['stop_response_timeout'] and d['alarms'] == ['h2_speed_lock']
+    assert d['armed'] and d['encounter_armed'] and d['arming_reported']
+    plain = hb.decode(hb.encode(1, hb.IDLE, own_stop=False, watchdog_stop_adopted=False))
+    assert plain['stop_faults'] == [] and not plain['armed'] and not plain['arming_reported']
+    junk = json.loads(node_hb(4))
+    junk.update(stop_faults='x', armed='yes')
+    d = hb.decode(json.dumps(junk))
+    assert d['stop_faults'] == [] and d['armed'] is False
+
+
+# ================================================================ dispatch gate in the adapter
+@pytest.fixture
+def adapter(monkeypatch):
+    clock = [100.]
+    monkeypatch.setattr('cuip_v2x_emergency_yield.autoware_adapter.time.monotonic', lambda: clock[0])
+    client = Client()
+    a = AutowareAdapter(NS(create_client=lambda *args: client), '/fixture/set_stop', 'ours')
+    a.clock, a.client = clock, client
+    a.observe(IsStopped())
+    return a
+
+
+def test_dispatch_gate_blocks_before_anything_is_sent(adapter):
+    adapter.dispatch_gate = lambda stop: 'not armed (operator arming window closed)'
+    adapter.request(True)
+    assert adapter.client.requests == [] and 'not armed' in adapter.ack_status()['dispatch_blocked']
+    adapter.dispatch_gate = lambda stop: ''
+    adapter.clock[0] += 1.
+    adapter.request(True)
+    assert len(adapter.client.requests) == 1 and adapter.client.requests[0].stop is True
+
+
+def test_no_dispatch_gate_is_the_earlier_behaviour(adapter):
+    adapter.request(True)
+    assert len(adapter.client.requests) == 1
+
+
+# ================================================================ profile
+def profile_params():
+    with open(os.path.join(PACKAGE, 'config', 'vehicle_hil_stop_only.yaml')) as f:
+        params = yaml.safe_load(f)['/**']['ros__parameters']
+    flat = dict(params)
+    for group in ('watchdog', 'arming', 'h2', 'context_alarm', 'native_pull_over', 'pull_over', 'move_over',
+                  'multilane', 'oncoming', 'pullover'):
+        for k, v in (params.get(group) or {}).items():
+            flat[f'{group}.{k}'] = v
+    # The supervisor's own declared default (yield_supervisor.py; not a profile key).
+    flat.setdefault('watchdog.stop_service', '/control/vehicle_cmd_gate/set_stop')
+    return params, flat
+
+
+def test_profile_file_is_new_and_marked_for_review():
+    text = open(os.path.join(PACKAGE, 'config', 'vehicle_hil_stop_only.yaml')).read()
+    assert 'REQUIRES VEHICLE TEAM REVIEW — not deployable until approved' in text
+    assert 'OUT OF SCOPE' in text and 'not preclude' in text
+    assert dep.VEHICLE_HIL_APPROVED is False
+
+
+def test_profile_passes_its_invariants_on_an_isolated_bench_only():
+    params, flat = profile_params()
+    assert flat['deployment_profile'] == dep.VEHICLE_HIL_PROFILE
+    assert dep.deployment_profile_refusal(flat, ISOLATED) == ''
+    assert dep.vehicle_hil_refusal(flat, ISOLATED) == ''
+    assert dep.supervisor_vehicle_hil_refusal(flat, ISOLATED) == ''
+    for env in ({}, {'ROS_LOCALHOST_ONLY': '1', 'ROS_DOMAIN_ID': '5'},
+                dict(ISOLATED, CYCLONEDDS_URI='file:///vehicle.xml')):
+        assert dep.vehicle_hil_refusal(flat, env) != ''
+    assert dep.vehicle_hil_domain_refusal(5) and dep.vehicle_hil_domain_refusal(None)
+    assert dep.vehicle_hil_domain_refusal(150) == ''
+
+
+def test_profile_inputs_are_only_the_hil_topics_and_reserved_station():
+    params, flat = profile_params()
+    assert params['srm_topic'].startswith('/v2x_hil/') and params['bsm_topic'].startswith('/v2x_hil/')
+    assert params['station_id'] == dep.HIL_STATION_ID and params['monitored_station_ids'] == [dep.HIL_STATION_ID]
+    for key, value in (('srm_topic', '/v2x/srm'), ('bsm_topic', '/v2x/bsm'), ('monitored_station_ids', [1, 2]),
+                       ('station_id', 5)):
+        assert key in dep.vehicle_hil_refusal(dict(flat, **{key: value}), ISOLATED)
+
+
+@pytest.mark.parametrize('key,value,expect', [
+    ('arming.enabled', False, 'arming.enabled'),
+    ('arming.window_s', 0., 'arming.window_s'),
+    ('arming.window_s', 901., 'arming.window_s'),
+    ('h2.max_speed_mps', 0., 'h2.max_speed_mps'),
+    ('h2.max_speed_mps', .6, 'h2.max_speed_mps'),
+    ('watchdog.alarm_on_stop_faults', False, 'Y1'),
+    ('watchdog.supervisor_heartbeat_window_s', .6, 'Y2'),
+    ('watchdog.supervisor_heartbeat_window_s', .05, 'Y2'),          # not above the period
+    ('watchdog.supervisor_heartbeat_period_s', 0., 'Y2'),
+    ('context_alarm.enabled', False, 'Y6'),
+    ('watchdog.enabled', False, 'watchdog.enabled'),
+    ('request_source', 'other', 'request_source'),
+    ('stop_service', '/other/set_stop', 'stop_service'),
+    ('pull_over.enabled', True, ''),
+    ('native_pull_over.enabled', True, ''),
+])
+def test_profile_refuses_weakened_settings(key, value, expect):
+    _, flat = profile_params()
+    text = dep.deployment_profile_refusal(dict(flat, **{key: value}), ISOLATED)
+    assert text and expect in text
+
+
+def test_bench_h2_override_only_on_an_isolated_bench():
+    _, flat = profile_params()
+    bench = dict(flat, **{'h2.max_speed_mps': 12., 'h2.bench_override': True})
+    assert dep.vehicle_hil_refusal(bench, ISOLATED) == ''
+    assert dep.supervisor_vehicle_hil_refusal(bench, ISOLATED) == ''
+    assert 'h2.max_speed_mps' in dep.vehicle_hil_refusal(dict(bench, **{'h2.bench_override': False}), ISOLATED)
+
+
+def test_authority_is_set_stop_only():
+    granted = aa.PROFILE_INTERFACES[dep.VEHICLE_HIL_PROFILE]
+    assert granted == frozenset((aa.STOP,))
+    a = aa.ActionAuthority(dep.VEHICLE_HIL_PROFILE, True)
+    for other in (aa.VELOCITY_LIMIT, aa.ROUTE, aa.LATERAL, aa.LANE_CHANGE):
+        assert not a.permits(other)
+
+
+def test_existing_profiles_are_unchanged():
+    import subprocess
+    out = subprocess.run(['git', 'diff', '--name-only', '7bccd21', '--', 'config/', 'launch/'], cwd=PACKAGE,
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        pytest.skip('not a git checkout')
+    changed = [p for p in out.stdout.split() if p]
+    assert changed == [], changed
+
+
+def test_launch_refuses_without_authorization_and_flattens_the_groups():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('vlaunch', os.path.join(PACKAGE, 'launch',
+                                                                         'vehicle_hil_stop_only.launch.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    params, _ = profile_params()
+    assert 'authorize_hil' in mod.refusal('', ISOLATED, params)
+    assert 'authorize_hil' in mod.refusal('hil_stop_only', ISOLATED, params)
+    assert mod.refusal(mod.PROFILE, ISOLATED, params) == ''
+    assert mod.refusal(mod.PROFILE, {}, params) != ''
+    weak = dict(params, h2=dict(params['h2'], max_speed_mps=2.))
+    assert 'h2.max_speed_mps' in mod.refusal(mod.PROFILE, ISOLATED, weak)
+
+
+# ================================================================ station (injector + operator)
+def test_injector_only_inside_a_test_and_bounded():
+    from cuip_v2x_emergency_yield.hil_test_station import MAX_TEST_S, Injector
+    i = Injector()
+    assert i.step(0.) is None and i.status(0.) == dict(active=False)
+    i.start(0., 35.0, -85.3, 90., 10., 5.)
+    with pytest.raises(ValueError):
+        i.start(0., 35.0, -85.3, 90., 10.)                     # one test at a time
+    lat, lon, speed, heading, count = i.step(1.)
+    assert lat == pytest.approx(35.0) and lon > -85.3 and count == 1
+    assert i.step(5.) == 'expired' and i.test is None
+    for bad in ((91., 0., 0., 1.), (0., 0., 0., -1.), (0., 0., 0., math.nan)):
+        with pytest.raises(ValueError):
+            i.start(0., *bad)
+    with pytest.raises(ValueError):
+        i.start(0., 0., 0., 0., 1., MAX_TEST_S+1)
+
+
+def test_injector_dead_reckoning_distance():
+    from cuip_v2x_emergency_yield.hil_test_station import advance
+    lat, lon = advance(35.0, -85.3, 0., 111.2)
+    assert lat-35.0 == pytest.approx(.001, rel=.01) and lon == pytest.approx(-85.3)
+
+
+def test_station_bsm_is_the_reserved_emergency_station():
+    from cuip_v2x_emergency_yield.hil_test_station import BSM_TOPIC, bsm_json
+    assert BSM_TOPIC == '/v2x_hil/observations/bsm'
+    d = json.loads(bsm_json(130, 35.0, -85.3, 10., 90., 1000.5))
+    core = d['value'][1]['coreData']
+    assert core['id'] == 'F0000001' and core['msgCnt'] == 2 and core['speed'] == 500 and core['heading'] == 7200
+    va = d['value'][1]['partII'][0]['partII-Value'][1]['vehicleAlerts']
+    assert va['responseType'] == 'emergency' and va['sirenUse'] == 'inUse'
+
+
+def test_station_status_stream_is_read_only(tmp_path):
+    import socket
+    from cuip_v2x_emergency_yield.hil_test_station import StatusStream
+    path = str(tmp_path/'s.sock')
+    s = StatusStream(path)
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.connect(path)
+    s.broadcast(dict(a=1))
+    c.settimeout(2.)
+    assert json.loads(c.recv(100).decode().splitlines()[0]) == dict(a=1)
+    try:
+        c.sendall(b'arm\n')                                      # ignored: the server shut down its read side
+    except OSError:
+        pass
+    s.broadcast(dict(a=2))
+    assert b'"a": 2' in c.recv(100)
+    assert oct(os.stat(path).st_mode & 0o777) == '0o600'
+    c.close()
+    s.close()
+    assert not os.path.exists(path)
+
+
+def test_station_refuses_outside_isolation(monkeypatch):
+    from cuip_v2x_emergency_yield import hil_test_station
+    monkeypatch.delenv('ROS_LOCALHOST_ONLY', raising=False)
+    with pytest.raises(SystemExit):
+        hil_test_station.main([])
+
+
+def test_new_files_installed_and_registered():
+    cm = open(os.path.join(PACKAGE, 'CMakeLists.txt')).read()
+    assert 'scripts/hil_test_station' in cm and 'test/test_arch_c.py' in cm
+
+
+def test_supervisor_refuses_a_different_stop_service_or_source():
+    _, flat = profile_params()
+    for key, value in (('watchdog.stop_service', '/other/set_stop'), ('watchdog.source', 'other'),
+                       ('watchdog.alarm_on_stop_faults', False), ('arming.enabled', False)):
+        assert dep.supervisor_vehicle_hil_refusal(dict(flat, **{key: value}), ISOLATED) != ''

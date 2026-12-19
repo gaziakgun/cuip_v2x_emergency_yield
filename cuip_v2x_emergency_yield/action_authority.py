@@ -33,6 +33,9 @@ PROFILE_INTERFACES = {
     # no velocity limit, lateral, routing, pull-over or lane change. deployment.py refuses
     # it outside an isolated HIL DDS environment.
     'hil_stop_only': frozenset((STOP,)),
+    # Architecture C (EXPERIMENTAL; REQUIRES VEHICLE TEAM REVIEW, deployment.VEHICLE_HIL_APPROVED):
+    # the coordinator's own moderate-stop source only; no velocity limit, routing or operation mode.
+    'vehicle_hil_stop_only': frozenset((STOP,)),
     'native_pull_over': INTERFACES,
 }
 PROFILES = tuple(PROFILE_INTERFACES)

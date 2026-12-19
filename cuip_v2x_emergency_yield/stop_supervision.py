@@ -34,6 +34,7 @@ RELEASE_OWNERSHIP_TIMEOUT = 'release_ownership_timeout'
 ACK_FAULTS = (STOP_RESPONSE_TIMEOUT, RELEASE_RESPONSE_TIMEOUT, STOP_OUTCOME_UNKNOWN,
               STOP_OWNERSHIP_TIMEOUT, RELEASE_OWNERSHIP_TIMEOUT)
 
+SUPERVISOR_HEARTBEAT_STALE = 'supervisor_heartbeat_stale'   # Y2 (ARCH_C.md): no fresh fast heartbeat
 SUPERVISOR_NOT_SEEN = 'supervisor_not_seen'
 SUPERVISOR_LOST = 'supervisor_lost'
 SUPERVISOR_ALARM = 'supervisor_alarm'
@@ -112,15 +113,24 @@ def retry_block(policy, *, now, stop, pending, last_attempt, awaiting_ownership,
 class SupervisorMonitor:
     """Liveness of the watchdog supervisor from its status topic (published >= 1 Hz)."""
 
-    def __init__(self, timeout_s, start):
+    def __init__(self, timeout_s, start, heartbeat_window_s=0.):
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) \
                 or not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError('watchdog.supervisor_timeout_s must be finite and positive')
+        if isinstance(heartbeat_window_s, bool) or not isinstance(heartbeat_window_s, (int, float)) \
+                or not math.isfinite(heartbeat_window_s) or heartbeat_window_s < 0:
+            raise ValueError('watchdog.supervisor_heartbeat_window_s must be finite and >= 0')
         self.timeout_s = float(timeout_s)
         self.start = start
         self.last_rx = None
         self.last = None
         self.malformed = 0
+        # Y2 (ARCH_C.md): the supervisor's fast heartbeat; 0 = not used (earlier behaviour).
+        self.heartbeat_window_s = float(heartbeat_window_s)
+        self.hb = None
+        self.hb_rx = None
+        self.hb_malformed = 0
+        self.hb_regressions = 0
 
     def receive(self, now, text):
         try:
@@ -131,6 +141,29 @@ class SupervisorMonitor:
             self.malformed += 1
             return
         self.last, self.last_rx = data, now
+
+    def receive_heartbeat(self, now, text):
+        """Y2: a supervisor heartbeat {seq, pid, alarm, stop_path_ready}. A sequence that does not
+        increase within the same supervisor process is ignored (no replayed or duplicated sample
+        can refresh it)."""
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            data = None
+        if not isinstance(data, dict) or not isinstance(data.get('seq'), int) or 'alarm' not in data:
+            self.hb_malformed += 1
+            return
+        if self.hb is not None and data.get('pid') == self.hb.get('pid') and data['seq'] <= self.hb['seq']:
+            self.hb_regressions += 1
+            return
+        self.hb, self.hb_rx = data, now
+
+    def heartbeat_fresh(self, now):
+        """Y2 rule: a fresh fast heartbeat, without alarm, reporting its stop path ready."""
+        if self.heartbeat_window_s <= 0:
+            return True
+        return (self.hb_rx is not None and now-self.hb_rx <= self.heartbeat_window_s
+                and self.hb.get('alarm') is not True and self.hb.get('stop_path_ready') is True)
 
     def alive(self, now):
         return self.last_rx is not None and now-self.last_rx <= self.timeout_s
@@ -146,8 +179,13 @@ class SupervisorMonitor:
         return ''
 
     def usable_for_release(self, now):
-        """A stop is released only while a live supervisor without alarm watches."""
-        return self.alive(now) and self.last.get('alarm') is not True
+        """A stop is released only while a live supervisor without alarm watches; with Y2 also only
+        while its fast heartbeat is fresh (window ~ one heartbeat period)."""
+        return self.alive(now) and self.last.get('alarm') is not True and self.heartbeat_fresh(now)
+
+    def heartbeat_fault(self, now):
+        """Y2 condition fault name, or ''."""
+        return '' if self.heartbeat_fresh(now) else SUPERVISOR_HEARTBEAT_STALE
 
     def status(self, now):
         return dict(alive=self.alive(now), age_s=None if self.last_rx is None else round(now-self.last_rx, 3),
@@ -155,7 +193,13 @@ class SupervisorMonitor:
                     level=None if self.last is None else self.last.get('level'),
                     stop_wanted=None if self.last is None else self.last.get('stop_wanted'),
                     node_state=None if self.last is None else self.last.get('node_state'),
-                    malformed=self.malformed, timeout_s=self.timeout_s)
+                    malformed=self.malformed, timeout_s=self.timeout_s,
+                    heartbeat=None if self.heartbeat_window_s <= 0 else dict(
+                        window_s=self.heartbeat_window_s, fresh=self.heartbeat_fresh(now),
+                        age_s=None if self.hb_rx is None else round(now-self.hb_rx, 3),
+                        seq=None if self.hb is None else self.hb.get('seq'),
+                        stop_path_ready=None if self.hb is None else self.hb.get('stop_path_ready'),
+                        malformed=self.hb_malformed, regressions=self.hb_regressions))
 
 
 def condition_faults(*, stop_wanted, service_ready, supervisor_fault, watchdog_in_gate, own_hold,
