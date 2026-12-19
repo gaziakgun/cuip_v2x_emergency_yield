@@ -8,8 +8,10 @@ behaviour.
 * ``Arming``: the operator explicitly arms the coordinator for a limited window. Unarmed, it sends
   no set_stop (``dispatch_block``) and reports the heartbeat mode ``inhibited``, so the supervisor
   never adds a watchdog stop for an unarmed encounter either.
-* ``H2Lock``: stationary-test lock. While the ego speed exceeds ``h2.max_speed_mps`` (or is
-  unknown) neither writer sends anything, and a latched operator alarm ``h2_speed_lock`` is raised.
+* ``H2Lock``: stationary-test lock. A safety lock blocks STARTING new behaviour and never an action
+  that makes the vehicle safer: while the ego speed exceeds ``h2.max_speed_mps`` (or is unknown) a
+  new stop and every release are blocked (``block``), protective stops are sent anyway
+  (``protective``), and in both cases a latched operator alarm ``h2_speed_lock`` is raised.
 * ``ContextAlarm`` (Y6): a latched, operator-acknowledged alarm when localization, trajectory or
   route, once fresh, becomes stale (``context_lost_<kind>``). It does not command a stop: without
   context the coordinator cannot decide a yield, so the alarm tells the operator (and the test
@@ -96,16 +98,28 @@ class H2Lock:
             self.speed, self.speed_time = abs(speed), now
 
     def block(self, now, latch=True):
-        """Why nothing may be sent now ('' = the lock allows it). Latches the alarm on overspeed unless
-        ``latch`` is False (status and precondition queries never latch)."""
+        """Why NEW behaviour must not start now ('' = the lock allows it): the speed is unknown or above the
+        limit. Latches the alarm (both cases) unless ``latch`` is False (status and precondition queries never
+        latch). Principle (2026-12-19): the lock blocks starting new behaviour; it never blocks an action that
+        makes the vehicle safer (see protective())."""
         if self.speed is None or self.speed_time is None or now-self.speed_time > self.speed_timeout_s:
-            return 'ego speed unknown (localization stale)'
-        if self.speed > self.max_speed_mps:
+            detail = 'ego speed unknown (localization stale)'
+        elif self.speed > self.max_speed_mps:
             detail = f'ego speed {self.speed:.2f} m/s > h2.max_speed_mps {self.max_speed_mps:g}'
-            if latch and self.latched is None:
-                self.latched = dict(since=round(now, 3), detail=detail)
-            return detail
-        return ''
+        else:
+            return ''
+        if latch and self.latched is None:
+            self.latched = dict(since=round(now, 3), detail=detail)
+        return detail
+
+    def protective(self, now):
+        """A protective stop (reasserting an existing stop, or the supervisor stopping on a fault) is NEVER
+        blocked. If the lock condition holds, the alarm is latched and the reason returned (the test card's
+        abort rule then applies: unexpected motion or lost speed -> abort, the safety driver takes control)."""
+        why = self.block(now, latch=False)
+        if why and self.latched is None:
+            self.latched = dict(since=round(now, 3), detail='protective stop sent while '+why)
+        return why
 
     def acknowledge(self, now):
         """Operator acknowledgment: clears the alarm only while the speed is known and within the limit."""
@@ -164,13 +178,14 @@ def periodic_due(now, last, period, tick):
 
 
 def dispatch_block(*, stop, armed, encounter_armed, h2_block):
-    """Why set_stop(``stop``) must not be sent ('' = it may). The H2 lock blocks everything; arming
-    is required for any release and for a new stop; a stop of an encounter armed in time may be
-    retried after the window expired."""
+    """Why set_stop(``stop``) must not be sent ('' = it may).
+    - A stop of an encounter that already placed its stop (``encounter_armed``) is protective: it is never
+      blocked, neither by the H2 lock nor by an expired arming window (the caller raises the H2 alarm).
+    - A NEW stop and every release start new behaviour: blocked by the H2 lock, and they need an open window."""
+    if stop and encounter_armed:
+        return ''
     if h2_block:
         return 'H2 lock: '+h2_block
     if armed:
-        return ''
-    if stop and encounter_armed:
         return ''
     return 'not armed (operator arming window closed)'

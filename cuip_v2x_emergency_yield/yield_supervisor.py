@@ -280,8 +280,9 @@ class Watchdog:
         # Architecture C (ARCH_C.md; configure_arch_c, off by default).
         self.y1 = False                 # latch on every coordinator stop-path fault (Y1)
         self.arming_required = False    # a watchdog stop only for an encounter the operator armed
-        self.h2 = None                  # H2Lock (hil_safety.py): send nothing while the ego moves
+        self.h2 = None                  # H2Lock (hil_safety.py): no release while the ego moves; alarm only for stops
         self.h2_blocked = ''
+        self.h2_protective = ''        # H2 condition while a protective stop was sent anyway
         self.operator_alarms = {}       # non-stopping latched alarms: name -> dict(since, detail)
         self.y1_handled = set()         # (pid, fault) already latched or alarmed
 
@@ -445,15 +446,24 @@ class Watchdog:
                                                       else '; execute_actions false: no stop requested')))
 
     def step(self, now):
-        """Returns True (stop wanted), False (release a leftover own stop) or None. Architecture C:
-        the H2 lock sends nothing while the ego moves (or its speed is unknown)."""
+        """Returns True (stop wanted), False (release a leftover own stop) or None. Architecture C, H2 lock
+        (2026-12-19 principle): a protective stop (True) is NEVER blocked, also with the speed unknown; the H2
+        alarm is raised instead (test-card abort rule). A release (False) starts motion and is blocked while the
+        speed is unknown or above the limit."""
         want = self._step(now)
         if self.h2 is not None:
             armed = self.node_armed() and self.last is not None
+            if want is True:
+                why = self.h2.protective(now)
+                if why and why != self.h2_protective:
+                    self.events.append((ERROR, f'H2 ALARM: protective stop sent while {why}; abort per the test card'))
+                self.h2_protective, self.h2_blocked = why, ''
+                return want
+            self.h2_protective = ''
             why = self.h2.block(now) if (want is not None or armed) else ''
-            if why and want is not None:
+            if why and want is False:
                 if why != self.h2_blocked:
-                    self.events.append((ERROR, f'H2 lock: nothing sent ({why})'))
+                    self.events.append((ERROR, f'H2 lock: release not sent ({why})'))
                 self.h2_blocked = why
                 return None
             self.h2_blocked = ''
@@ -601,7 +611,8 @@ class Watchdog:
                         y1_alarm_on_stop_faults=self.y1, arming_required=self.arming_required,
                         node_armed=self.node_armed(), node_stop_faults=self.last.get('stop_faults') if self.last else None,
                         own_alarms=dict(self.operator_alarms), node_alarms=self.node_alarms(now),
-                        h2=self.h2.status(now) if self.h2 else None, h2_blocked=self.h2_blocked or None))
+                        h2=self.h2.status(now) if self.h2 else None, h2_blocked=self.h2_blocked or None,
+                        h2_protective_override=self.h2_protective or None))
 
     def node_alarms(self, now):
         return list(self.last.get('alarms', [])) if self.last is not None and self.fresh(now) else []

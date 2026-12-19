@@ -56,7 +56,7 @@ class ArchCNodeMixin:
             v = self.ego.twist.twist.linear
             self.h2.observe(mono, math.hypot(v.x, v.y))
         if self.h2 is not None and self.arming_active(mono):
-            self.h2.block(mono)      # latches the alarm on overspeed while armed
+            self.h2.block(mono)      # latches the alarm while armed: overspeed or unknown speed (abort rule)
         if self.context_alarm is not None:
             for name in self.context_alarm.update(mono, fresh):
                 self.get_logger().error(f'ALARM {name}: the coordinator can no longer decide a yield; '
@@ -70,10 +70,19 @@ class ArchCNodeMixin:
     def arch_c_dispatch_block(self, stop):
         mono = time.monotonic()
         armed = self.arming.armed(mono) if self.arming else True
-        # The H2 alarm latches only when this request would otherwise have been sent.
-        would_send = armed or (stop and self.encounter_armed)
-        why = hs.dispatch_block(stop=stop, armed=armed, encounter_armed=self.encounter_armed,
-                                h2_block=self.h2.block(mono, latch=would_send) if self.h2 is not None else '')
+        protective = bool(stop and self.encounter_armed)
+        h2 = ''
+        if self.h2 is not None:
+            if protective:
+                # Reasserting a stop already placed: never blocked; alarm if the lock condition holds.
+                lock = self.h2.protective(mono)
+                if lock:
+                    self.get_logger().error(f'H2 ALARM: protective stop sent while {lock}; abort per the test card')
+            else:
+                # New behaviour (a new stop or a release): blocked; the alarm latches only if the request
+                # would otherwise have been sent (armed).
+                h2 = self.h2.block(mono, latch=armed)
+        why = hs.dispatch_block(stop=stop, armed=armed, encounter_armed=self.encounter_armed, h2_block=h2)
         if not why and stop and self.arming is not None:
             self.encounter_armed = True
         return why

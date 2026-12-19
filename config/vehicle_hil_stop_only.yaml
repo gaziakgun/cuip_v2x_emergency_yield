@@ -13,8 +13,13 @@
 # Arming (arch_c_node.py): no stop request unless the operator armed the node, for at most
 # arming.window_s (<= 900 s). A stop dispatched while armed keeps its protective retries and its
 # operator-confirmed release after the window closes.
-# H2 lock: ego speed above h2.max_speed_mps (<= 0.5 m/s, default 0.5) or unknown -> nothing is
-# sent by the node OR the supervisor, and a latched operator alarm is raised (while armed).
+# H2 lock: a safety lock blocks STARTING new behaviour; it never blocks an action that makes the
+# vehicle safer. Ego speed above h2.max_speed_mps (<= 0.5 m/s, default 0.5) or unknown ->
+#   - BLOCKED: a new (test-initiated) coordinator stop, and every release (node or supervisor);
+#   - NEVER BLOCKED: supervisor protective stops (watchdog / Y1) and the coordinator's reassertion
+#     of a stop it already placed;
+#   - in every case the latched alarm h2_speed_lock is raised (test-card abort rule: unexpected
+#     motion or lost speed -> abort, the safety driver takes control).
 # An H3 (moving) variant will be a SEPARATE file; it does not exist yet.
 # Y1: the supervisor alarms on (and, armed, backs up) coordinator stop faults.
 # Y2: an automatic release needs a supervisor heartbeat no older than
@@ -275,7 +280,7 @@
     arming:
       enabled: true
       window_s: 300.0
-    # H2 (stationary) lock. bench_override is refused outside an isolated bench domain.
+    # H2 (stationary) lock: blocks new stops and releases, never a protective stop. bench_override is refused outside an isolated bench domain.
     h2:
       max_speed_mps: 0.5
       bench_override: false

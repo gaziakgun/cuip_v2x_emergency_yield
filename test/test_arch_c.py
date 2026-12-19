@@ -4,6 +4,7 @@ HIL test station. Pure logic and mocked ROS boundaries only; the bench campaign 
 import json
 import math
 import os
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -11,6 +12,7 @@ import yaml
 from tier4_control_msgs.msg import IsStopped
 
 from cuip_v2x_emergency_yield import action_authority as aa
+from cuip_v2x_emergency_yield.arch_c_node import ArchCNodeMixin
 from cuip_v2x_emergency_yield import deployment as dep
 from cuip_v2x_emergency_yield import heartbeat as hb
 from cuip_v2x_emergency_yield import hil_safety as hs
@@ -55,18 +57,26 @@ def test_dispatch_block_rules():
     assert d(stop=True, armed=False, encounter_armed=True, h2_block='') == ''
     # A release needs a currently open window.
     assert 'not armed' in d(stop=False, armed=False, encounter_armed=True, h2_block='')
-    # The H2 lock blocks everything.
-    for stop in (True, False):
-        assert 'H2 lock' in d(stop=stop, armed=True, encounter_armed=True, h2_block='ego speed 1 m/s')
+    # H2 lock (2026-12-19): it blocks STARTING new behaviour (a new stop, any release) ...
+    for armed in (True, False):
+        assert 'H2 lock' in d(stop=True, armed=armed, encounter_armed=False, h2_block='ego speed 1 m/s')
+        for enc in (True, False):
+            assert 'H2 lock' in d(stop=False, armed=armed, encounter_armed=enc, h2_block='ego speed 1 m/s')
+    # ... but never a protective stop (reasserting the stop of an armed encounter).
+    for armed in (True, False):
+        assert d(stop=True, armed=armed, encounter_armed=True, h2_block='ego speed unknown') == ''
 
 
 # ================================================================ H2 lock
 def test_h2_lock_blocks_overspeed_and_unknown_speed_and_latches():
     h = hs.H2Lock(.5, 1.)
-    assert 'unknown' in h.block(0.)                         # no speed yet
+    assert 'unknown' in h.block(0., latch=False) and h.latched is None   # no speed yet
+    assert 'unknown' in h.block(0.) and h.latched is not None           # unknown speed latches too
+    h.observe(0., 0.)
+    assert h.acknowledge(0.)[0] and h.latched is None
     h.observe(0., .3)
     assert h.block(.5) == '' and h.latched is None
-    assert 'unknown' in h.block(1.6)                        # stale
+    assert 'unknown' in h.block(1.6, latch=False)           # stale
     h.observe(2., .51)
     assert '0.51' in h.block(2.) and h.latched is not None
     h.observe(3., 0.)
@@ -247,15 +257,104 @@ def test_node_alarms_are_reported_by_the_supervisor():
     assert 'context_lost_route' in w.status(.05)['operator_alarms']
 
 
-def test_supervisor_h2_lock_sends_nothing_while_moving():
+@pytest.mark.parametrize('speed', [3., None])        # speed > max, speed unknown
+def test_supervisor_protective_stop_is_never_blocked_by_h2(speed):
     h = hs.H2Lock(.5)
     w = wd(h2=h)
-    h.observe(0., 3.)
+    if speed is not None:
+        h.observe(0., speed)
     w.heartbeat(0., node_hb(1, armed=True))
-    assert w.step(.6) is None and w.latched and w.h2_blocked     # stop wanted, H2 sends nothing
+    assert w.step(.6) is True and w.latched                        # heartbeat lost: the stop goes out
+    assert w.h2_protective and not w.h2_blocked and h.latched is not None
     assert hs.H2_SPEED_LOCK in w.status(.6)['operator_alarms']
-    h.observe(.7, 0.)
-    assert w.step(.7) is True                                      # stationary again: the stop goes out
+    assert w.status(.6)['arch_c']['h2_protective_override']
+    assert any('H2 ALARM' in text for _, text in w.events)
+
+
+@pytest.mark.parametrize('speed', [3., None])
+def test_supervisor_y1_stop_on_coordinator_fault_is_never_blocked_by_h2(speed):
+    h = hs.H2Lock(.5)
+    w = wd(h2=h)
+    if speed is not None:
+        h.observe(0., speed)
+    w.heartbeat(0., node_hb(1, stop_faults=['stop_response_timeout'], armed=True, encounter=True))
+    assert w.step(.05) is True and w.h2_protective
+    assert hs.H2_SPEED_LOCK in w.status(.05)['operator_alarms']
+
+
+@pytest.mark.parametrize('speed', [3., None])
+def test_supervisor_release_is_blocked_by_h2(speed):
+    h = hs.H2Lock(.5)
+    w = wd(h2=h)
+    h.observe(0., 0.)
+    w.heartbeat(0., node_hb(1, armed=True))
+    assert w.step(.6) is True                                      # stationary: stop placed, no alarm
+    assert not w.h2_protective and h.latched is None
+    w._step = lambda now: False                                    # the watchdog now wants its stop released
+    if speed is not None:
+        h.observe(.7, speed)
+    assert w.step(1.5) is None and w.h2_blocked and h.latched is not None
+    assert any('release not sent' in text for _, text in w.events)
+
+
+def test_supervisor_h2_stationary_stop_raises_no_alarm():
+    h = hs.H2Lock(.5)
+    w = wd(h2=h)
+    h.observe(0., 0.)
+    w.heartbeat(0., node_hb(1, armed=True))
+    assert w.step(.6) is True and not w.h2_protective and h.latched is None
+
+
+class _FakeLog:
+    def __init__(self):
+        self.lines = []
+
+    def error(self, text):
+        self.lines.append(text)
+
+    info = warning = error
+
+
+class _FakeCoord(ArchCNodeMixin):
+    def __init__(self, speed, encounter_armed, armed=True):
+        self.arming = hs.Arming(300.)
+        if armed:
+            self.arming.arm(time.monotonic())
+        self.h2 = hs.H2Lock(.5)
+        if speed is not None:
+            self.h2.observe(time.monotonic(), speed)
+        self.encounter_armed = encounter_armed
+        self.log = _FakeLog()
+
+    def get_logger(self):
+        return self.log
+
+
+@pytest.mark.parametrize('speed', [3., None])
+def test_coordinator_new_stop_blocked_by_h2_and_alarm_raised(speed):
+    c = _FakeCoord(speed, encounter_armed=False)
+    assert 'H2 lock' in c.arch_c_dispatch_block(True)
+    assert not c.encounter_armed and c.h2.latched is not None
+
+
+@pytest.mark.parametrize('speed', [3., None])
+def test_coordinator_reasserting_an_active_stop_is_never_blocked_by_h2(speed):
+    for armed in (True, False):                     # also after the arming window closed
+        c = _FakeCoord(speed, encounter_armed=True, armed=armed)
+        assert c.arch_c_dispatch_block(True) == ''
+        assert c.h2.latched is not None and any('H2 ALARM' in line for line in c.log.lines)
+
+
+@pytest.mark.parametrize('speed', [3., None])
+def test_coordinator_release_blocked_by_h2_with_an_active_stop(speed):
+    c = _FakeCoord(speed, encounter_armed=True)
+    assert 'H2 lock' in c.arch_c_dispatch_block(False)
+
+
+def test_coordinator_stationary_dispatch_unaffected_by_h2():
+    c = _FakeCoord(0., encounter_armed=False)
+    assert c.arch_c_dispatch_block(True) == '' and c.encounter_armed and c.h2.latched is None
+    assert c.arch_c_dispatch_block(False) == ''
 
 
 # ================================================================ heartbeat fields

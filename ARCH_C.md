@@ -41,9 +41,17 @@ existing profile was changed; `test_existing_profiles_are_unchanged` checks this
   - A release always needs an open window.
   - The supervisor's watchdog stop also requires the node to have reported itself armed. An unarmed loss is
     a WARN or an operator alarm, not a stop.
-- **H2 lock:** if the ego speed is above `h2.max_speed_mps` (≤ 0.5 m/s; default 0.5) or unknown, neither
-  the coordinator nor the supervisor sends anything.
-  - While armed, this raises the latched alarm `h2_speed_lock`.
+- **H2 lock** (principle, decided 2026-12-19): a safety lock blocks *starting* new behaviour; it never blocks
+  an action that makes the vehicle safer. It applies when the ego speed is above `h2.max_speed_mps`
+  (≤ 0.5 m/s; default 0.5) or unknown (no fresh localization for `h2.speed_timeout_s`).
+  - Blocked: a new, test-initiated coordinator stop, and every release (coordinator or supervisor).
+  - Never blocked, also with the speed unknown: the supervisor's protective stops (watchdog stop, Y1
+    stop on a coordinator fault, reassertion of its own stop) and the coordinator's reassertion of a stop
+    it already placed for the armed encounter.
+  - In every case the latched alarm `h2_speed_lock` is raised (also while merely armed), and the test
+    card's abort rule applies: unexpected motion or lost speed means abort, and the safety driver takes
+    control. When a protective stop goes out despite the condition, the supervisor reports it as
+    `h2_protective_override` and logs `H2 ALARM`.
   - `h2.bench_override` exists only so that bench campaigns with a moving simulated vehicle can run. It is
     refused outside an isolated bench domain.
   - An H3 (moving) variant will be a separate file. It does not exist yet.
