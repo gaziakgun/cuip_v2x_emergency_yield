@@ -112,9 +112,12 @@ class Injector:
                     remaining_s=round(t['until']-now, 1))
 
 
+NODE_NAME = 'cuip_emergency_yield_hil_test_station'
+
+
 class Station(StopReset):
     def __init__(self):
-        super().__init__()
+        super().__init__(NODE_NAME)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.latest = {}
         for key, topic in (('coordinator', '/v2x/emergency_yield/status'),

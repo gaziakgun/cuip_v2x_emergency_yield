@@ -95,20 +95,21 @@ class H2Lock:
         if speed is not None and math.isfinite(speed):
             self.speed, self.speed_time = abs(speed), now
 
-    def block(self, now):
-        """Why nothing may be sent now ('' = the lock allows it). Latches the alarm on overspeed."""
+    def block(self, now, latch=True):
+        """Why nothing may be sent now ('' = the lock allows it). Latches the alarm on overspeed unless
+        ``latch`` is False (status and precondition queries never latch)."""
         if self.speed is None or self.speed_time is None or now-self.speed_time > self.speed_timeout_s:
             return 'ego speed unknown (localization stale)'
         if self.speed > self.max_speed_mps:
             detail = f'ego speed {self.speed:.2f} m/s > h2.max_speed_mps {self.max_speed_mps:g}'
-            if self.latched is None:
+            if latch and self.latched is None:
                 self.latched = dict(since=round(now, 3), detail=detail)
             return detail
         return ''
 
     def acknowledge(self, now):
         """Operator acknowledgment: clears the alarm only while the speed is known and within the limit."""
-        why = self.block(now)
+        why = self.block(now, latch=False)
         if why:
             return False, 'h2 lock still active: '+why
         self.latched = None
@@ -116,7 +117,7 @@ class H2Lock:
 
     def status(self, now):
         return dict(max_speed_mps=self.max_speed_mps, speed_mps=None if self.speed is None else round(self.speed, 3),
-                    blocking=self.block(now) or None, alarm=self.latched)
+                    blocking=self.block(now, latch=False) or None, alarm=self.latched)
 
 
 class ContextAlarm:

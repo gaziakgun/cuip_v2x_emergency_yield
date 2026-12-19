@@ -75,6 +75,16 @@ def test_h2_lock_blocks_overspeed_and_unknown_speed_and_latches():
     assert ok and h.latched is None
 
 
+def test_h2_status_and_queries_never_latch():
+    h = hs.H2Lock(.5)
+    h.observe(0., 3.)
+    assert h.status(0.)['blocking'] and h.latched is None
+    assert h.block(0., latch=False) and h.latched is None
+    assert h.acknowledge(0.)[0] is False and h.latched is None
+    h.block(0.)
+    assert h.latched is not None
+
+
 def test_h2_acknowledge_refused_while_moving():
     h = hs.H2Lock(.5)
     h.observe(0., 2.)
@@ -372,7 +382,7 @@ def test_authority_is_set_stop_only():
 
 def test_existing_profiles_are_unchanged():
     import subprocess
-    out = subprocess.run(['git', 'diff', '--name-only', '7bccd21', '--', 'config/', 'launch/'], cwd=PACKAGE,
+    out = subprocess.run(['git', 'diff', '--name-only', '--diff-filter=MDR', '7bccd21', '--', 'config/', 'launch/'], cwd=PACKAGE,
                          capture_output=True, text=True)
     if out.returncode != 0:
         pytest.skip('not a git checkout')

@@ -17,8 +17,8 @@ WATCHDOG_SOURCE = 'cuip_v2x_emergency_yield_watchdog'
 
 
 class StopReset(Node):
-    def __init__(self):
-        super().__init__('cuip_emergency_yield_stop_reset')
+    def __init__(self, name='cuip_emergency_yield_stop_reset'):
+        super().__init__(name)
         self.state = None
         self.sub = self.create_subscription(IsStopped, '/control/vehicle_cmd_gate/is_stopped',
             self.observe, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))

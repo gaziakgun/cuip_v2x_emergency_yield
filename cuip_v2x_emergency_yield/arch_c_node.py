@@ -69,9 +69,11 @@ class ArchCNodeMixin:
 
     def arch_c_dispatch_block(self, stop):
         mono = time.monotonic()
-        why = hs.dispatch_block(stop=stop, armed=self.arming.armed(mono) if self.arming else True,
-                                encounter_armed=self.encounter_armed,
-                                h2_block=self.h2.block(mono) if self.h2 is not None else '')
+        armed = self.arming.armed(mono) if self.arming else True
+        # The H2 alarm latches only when this request would otherwise have been sent.
+        would_send = armed or (stop and self.encounter_armed)
+        why = hs.dispatch_block(stop=stop, armed=armed, encounter_armed=self.encounter_armed,
+                                h2_block=self.h2.block(mono, latch=would_send) if self.h2 is not None else '')
         if not why and stop and self.arming is not None:
             self.encounter_armed = True
         return why
@@ -134,8 +136,9 @@ class ArchCNodeMixin:
             why.append('latched alarms: '+', '.join(self.arch_c_alarms()))
         if self.context_alarm is not None and not self.context_alarm.all_fresh():
             why.append('context not fresh: '+', '.join(k for k, v in self.context_alarm.fresh.items() if not v))
-        if self.h2 is not None and self.h2.block(mono):
-            why.append('H2 lock: '+self.h2.block(mono))
+        h2 = self.h2.block(mono, latch=False) if self.h2 is not None else ''
+        if h2:
+            why.append('H2 lock: '+h2)
         if self.p['watchdog.enabled'] and not self.supervisor.usable_for_release(mono):
             why.append('supervisor not usable (alive, no alarm, fresh heartbeat)')
         if self.adapter.outcome_unknown:
