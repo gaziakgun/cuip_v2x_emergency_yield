@@ -19,6 +19,15 @@ vehicle team performs every XM1 step with its normal access; this project does n
 - **Panel repository:** `github.com/gaziakgun/fake_srm_ws`, private.
   - XM1 runs 2dbcc68 (`feature/vehicle-shadow-integration`, draft PR #1).
   - `feature/arch-c-native` (local only) = 0974c7a + 5 observer commits.
+- **Panel commit to install on XM1: `3e4fd59fe40ab72f4d02d1918805c488d4b110db`** (3e4fd59, the HEAD of panel
+  `feature/arch-c-native`). It satisfies both requirements:
+  - **H2 observer:** 3e4fd59 is the commit that adds the observer's coordinator DBW block (verdict, blocking,
+    last arm refusal) and the A11 banner. H2 needs 3e4fd59 or later.
+  - **Shadow relay:** 572d9bf (the relay accepts yield ≥ 48912c7's latched `/v2x/emergency_yield/faults`) is an
+    ancestor of 3e4fd59 (`git merge-base --is-ancestor 572d9bf 3e4fd59` succeeds). The relay code
+    (`vehicle_test_tools/vehicle_shadow.py`), its test and `deployment/` are byte-identical between 572d9bf and
+    3e4fd59, so the relay that was checked at 572d9bf is the relay installed.
+  - 2dbcc68 (XM1 today) satisfies neither. 572d9bf alone satisfies only the relay; it has no Arch C observer.
 - **XM1 paths** (from the shadow integration): Autoware workspace `/home/cav/autoware`; the repositories are in
   `/home/cav/autoware/src/external/{cuip_v2x_emergency_yield,fake_srm_ws}`.
 - **Profiles:** only `vehicle_hil_stop_only` and `hil_stop_only` were added since 638e278 (config and launch).
@@ -50,6 +59,10 @@ vehicle team performs every XM1 step with its normal access; this project does n
       merge commits as the owner prefers. Do not squash across PR boundaries: the review signatures name
       commit ids.
 - [ ] Tag the merged result, for example `h2-candidate-YYYYMMDD` (yield), and tag the panel the same way.
+      The panel tag must point at 3e4fd59 itself, or, if the merge created new commits, at a commit that has
+      3e4fd59 as an ancestor and no later change to `vehicle_test_tools` (check with
+      `git merge-base --is-ancestor 3e4fd59 <tag>` and `git diff 3e4fd59 <tag> -- src/vehicle_test_tools`,
+      which must be empty). Anything else needs its own review.
 - [ ] Record the tag and commit ids here: yield ____________  panel ____________
 
 ## 3. Install on XM1 (vehicle team; normal access; the vehicle parked, Autoware may be down)
@@ -69,15 +82,32 @@ Pre-install:
 Install:
 
 - [ ] `git fetch origin && git checkout <yield tag>` (a detached tag is fine; no local edits).
-- [ ] `git checkout <panel tag>` in `fake_srm_ws`. The panel **must** move to at least 572d9bf: yield ≥ 48912c7
-      adds the latched `/v2x/emergency_yield/faults` topic, which the 2dbcc68 shadow relay rejects.
+- [ ] `git checkout <panel tag>` in `fake_srm_ws` (the tag recorded in §2, which is 3e4fd59 or satisfies the
+      §2 check). The panel moves together with the yield package: yield ≥ 48912c7 adds the latched
+      `/v2x/emergency_yield/faults` topic, which the 2dbcc68 shadow relay rejects, and H2 needs the 3e4fd59
+      observer. Verify before building, in `fake_srm_ws`:
+      `git merge-base --is-ancestor 572d9bf HEAD && git merge-base --is-ancestor 3e4fd59 HEAD && echo OK`
+      must print `OK`.
 - [ ] Build only these packages, with the vehicle team's usual flags, from `/home/cav/autoware`:
       `colcon build --packages-select cuip_v2x_emergency_yield vehicle_test_tools`. Do not rebuild anything else.
 
 Post-install checks (no domain-5 participant is started by these):
 
-- [ ] `sha256sum install/cuip_v2x_emergency_yield/share/cuip_v2x_emergency_yield/config/vehicle_hil_stop_only.yaml`
-      equals the hash signed in `H2_REVIEW_PACKAGE.md` item 1.
+- [ ] Verify the SHA-256 hashes of the installed profile and launch file against `H2_REVIEW_PACKAGE.md`
+      item 1 (the full hashes are listed there). From `/home/cav/autoware`:
+
+      ```
+      cd install/cuip_v2x_emergency_yield/share/cuip_v2x_emergency_yield
+      sha256sum -c - <<'H'
+      e82f38778891f74a7e13568f84f486b1aedba136e9294c05c231015360c7103b  config/vehicle_hil_stop_only.yaml
+      24d34121f61aabbd40d296e95073466dc497e9d60eeb42ace29009f4e22be0fc  launch/vehicle_hil_stop_only.launch.py
+      H
+      ```
+
+      Both lines must say `OK`. Compare the two hashes above with the signed copy of the package as well,
+      not only with this plan. If either file fails: stop, do not start anything, and roll back (§4).
+      (With `--symlink-install` the files are links into the source tree; `sha256sum` follows them, and the
+      check then also confirms the checked-out source.)
 - [ ] `config/vehicle_shadow.yaml` hash unchanged (the shadow procedure's pin).
 - [ ] The installed `H2_TEST_CARD.md`, `PARTICIPANTS_DOMAIN5.md`, `GATE_MANUAL_MODE.md` and `ARCH_C.md` are the
       signed versions (`diff` against the tag).

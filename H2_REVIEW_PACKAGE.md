@@ -19,6 +19,9 @@ Sign every item **1–6** before an H2 session. The N-items in §7 must be close
 - **Paths:** `config/vehicle_hil_stop_only.yaml` (sha256 `e82f3877…7103b`) and
   `launch/vehicle_hil_stop_only.launch.py` (sha256 `24d34121…be0fc`). Last changed in 35af4ab. History:
   989be2c, 3258337, 11e72a6, f8c0cf6, b0febde, 35af4ab.
+- **Full SHA-256** (checked after install, `A2_DEPLOYMENT_PLAN.md` §3):
+  - `e82f38778891f74a7e13568f84f486b1aedba136e9294c05c231015360c7103b  config/vehicle_hil_stop_only.yaml`
+  - `24d34121f61aabbd40d296e95073466dc497e9d60eeb42ace29009f4e22be0fc  launch/vehicle_hil_stop_only.launch.py`
 - **Summary:** a new, separate profile; no existing profile is changed (test `test_existing_profiles_are_unchanged`).
   - **Authority:** `set_stop` only. No velocity limit, route, lateral motion or pull-over.
   - **Inputs:** only `/v2x_hil/*` with the reserved synthetic station `0xF0000001`.
