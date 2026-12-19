@@ -1,0 +1,113 @@
+# Architecture C: DDS participants proposed for domain 5 (for the vehicle team)
+
+**REQUIRES VEHICLE TEAM REVIEW — not deployable until approved.** Nothing here has run in domain 5 or on XM1.
+All figures were measured on the development bench, in isolated localhost domain 146, with
+`vehicle_hil_stop_only` (yield `feature/arch-c-native`), by
+`validation/arch_c_20261218/participants_probe.py` (rclpy graph API, raw-byte subscriptions, 10 s windows).
+
+- **Target: 3 participants.** Each process is one ROS 2 node and one DDS participant.
+- **Nothing else joins domain 5.** The observer GUI is not a participant; it reads the station's local,
+  read-only Unix socket. The A components (relay, bridges, monitor) are bench and shadow tools only.
+
+| # | Process (node name) | Role | Lifetime |
+|---|---|---|---|
+| 1 | `emergency_yield` | Coordinator: in-lane stop decision; `set_stop` writer, source `cuip_v2x_emergency_yield` | Started by the operator for the test session (`vehicle_hil_stop_only.launch.py`); respawned by launch after a crash; stopped at session end |
+| 2 | `emergency_yield_supervisor` | Watchdog: own `set_stop` source `cuip_v2x_emergency_yield_watchdog`; Y1 and Y2 | Same launch and lifetime as #1 (separate process by design) |
+| 3 | `cuip_emergency_yield_hil_test_station` | Operator tool (arm, disarm, confirm, acknowledge, reset) **and** synthetic injector, merged | Started by the operator for the session. The injector **publisher** exists only between `inject start` and `inject stop` (or its duration, ≤ 600 s); verified on the bench: absent idle, present during the test, absent after |
+
+## 1. Coordinator `emergency_yield`
+
+### Publishes
+
+| Topic | Type | QoS | Rate (bench) | Payload | Bandwidth |
+|---|---|---|---|---|---|
+| `/v2x/emergency_yield/status` | std_msgs/String (JSON) | RELIABLE, TRANSIENT_LOCAL, depth 1 | 10 Hz (every tick) | 13–18 KB | **130–176 KB/s**, the largest item |
+| `/v2x/emergency_yield/heartbeat` | std_msgs/String | RELIABLE, VOLATILE, 10 | 10 Hz | 260–406 B | 2.6–4.0 KB/s |
+| `/v2x/emergency_yield/faults` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | 1 Hz + on change | 96 B | 0.1 KB/s |
+| `/planning/planning_factors/v2x_emergency_yield` | autoware_internal_planning_msgs/PlanningFactorArray | RELIABLE, VOLATILE, 1 | 10 Hz | 24–332 B | 0.2–3.3 KB/s |
+| `/v2x/emergency_yield/virtual_wall` | visualization_msgs/MarkerArray | RELIABLE, VOLATILE, 1 | 10 Hz | 248–1372 B | 2.5–13.7 KB/s |
+| `/v2x/emergency_yield/shoulder_candidates` | visualization_msgs/MarkerArray | RELIABLE, TRANSIENT_LOCAL, 1 | 0 (pull-over off) | — | — |
+| `/rosout`, `/parameter_events` | standard | standard | on events | — | negligible |
+
+**Review points:**
+
+- **The planning-factors topic is Autoware-facing.** It is existing `hil_stop_only` behaviour while the stop
+  authority is active, and it is visible to Autoware's planning-factor consumers (API, RViz).
+- **The status rate and size are the largest load.** Throttling or slimming the status is a candidate change if
+  the vehicle team asks for it; it is not made.
+
+### Subscribes
+
+| Topic | Type | QoS |
+|---|---|---|
+| `/localization/kinematic_state` | nav_msgs/Odometry | BEST_EFFORT, VOLATILE, 1 |
+| `/planning/scenario_planning/trajectory` | autoware_planning_msgs/Trajectory | BEST_EFFORT, VOLATILE, 1 |
+| `/planning/mission_planning/route` | autoware_planning_msgs/LaneletRoute | RELIABLE, TRANSIENT_LOCAL, 1 |
+| `/api/routing/state` | autoware_adapi_v1_msgs/RouteState | RELIABLE, TRANSIENT_LOCAL, 1 |
+| `/api/operation_mode/state` | autoware_adapi_v1_msgs/OperationModeState | RELIABLE, TRANSIENT_LOCAL, 1 |
+| `/map/map_projector_info` | autoware_map_msgs/MapProjectorInfo | RELIABLE, TRANSIENT_LOCAL, 1 |
+| `/map/vector_map` | autoware_map_msgs/LaneletMapBin | RELIABLE, TRANSIENT_LOCAL, 1 (**one transfer of the whole map at start**: the size of the vehicle's map) |
+| `/control/vehicle_cmd_gate/is_stopped` | tier4_control_msgs/IsStopped | RELIABLE, TRANSIENT_LOCAL, 1 |
+| `/v2x/emergency_yield/supervisor/status` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 |
+| `/v2x/emergency_yield/supervisor/heartbeat` | std_msgs/String | RELIABLE, VOLATILE, 10 |
+| `/v2x_hil/observations/bsm`, `/v2x_hil/observations/srm` | std_msgs/String | BEST_EFFORT, VOLATILE, 20 |
+
+**The operational OBU SRM/BSM topics are not subscribed.** Start is refused unless both inputs are under
+`/v2x_hil/` and the only station is `0xF0000001`. The probe found no operational `/v2x` topic.
+
+### Services and clients
+
+- **Servers:**
+  - `/v2x/emergency_yield/{arm, disarm, acknowledge_alarms, confirm_resume, prepare_reset, clear_failure}`;
+  - `/emergency_yield/release_yield`;
+  - standard parameter services (parameter updates are rejected at runtime).
+- **Clients:** **`/control/vehicle_cmd_gate/set_stop` only.** No velocity-limit, route or operation-mode client
+  exists (`action_authority`, locked at start). Request rate: a stop or release only on a decision, with retries
+  limited to 1 request/s by the retry policy (F5).
+
+## 2. Supervisor `emergency_yield_supervisor`
+
+| Direction | Topic | Type | QoS | Rate | Bandwidth |
+|---|---|---|---|---|---|
+| pub | `/v2x/emergency_yield/supervisor/heartbeat` (Y2) | std_msgs/String | RELIABLE, VOLATILE, 10 | 10 Hz (10.0 Hz measured after the fix) | ≈ 1 KB/s (100 B) |
+| pub | `/v2x/emergency_yield/supervisor/status` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | 1 Hz idle, on change (up to 14 Hz in an encounter) | 1.4–22 KB/s |
+| pub | `/diagnostics` | diagnostic_msgs/DiagnosticArray | RELIABLE, VOLATILE, 10 | 13–25 Hz | 5–26 KB/s |
+| sub | `/v2x/emergency_yield/heartbeat` | std_msgs/String | RELIABLE, VOLATILE, 10 | — | — |
+| sub | `/control/vehicle_cmd_gate/is_stopped` | tier4_control_msgs/IsStopped | RELIABLE, TRANSIENT_LOCAL, 1 | — | — |
+| sub | `/localization/kinematic_state` (H2 lock) | nav_msgs/Odometry | BEST_EFFORT, VOLATILE, 1 | — | — |
+
+- **Services:** `/emergency_yield_supervisor/reset`, plus parameter services.
+- **Clients:** **`/control/vehicle_cmd_gate/set_stop` only.**
+- **Review point:** `/diagnostics` is a shared Autoware topic.
+- **Heartbeat rate note:** the first bench measurement gave 7.9 Hz (timer-phase slip, mean period 0.127 s). This
+  was fixed in 6aa340c (half-tick tolerance); the re-probe measured 10.07 Hz idle and 9.97 Hz in an encounter
+  (`validation/arch_c_20261218/participants_after_fix/`).
+
+## 3. Station `cuip_emergency_yield_hil_test_station`
+
+| Direction | Topic | Type | QoS | Rate | Bandwidth | When |
+|---|---|---|---|---|---|---|
+| pub | `/v2x_hil/observations/bsm` | std_msgs/String (J2735-shaped JSON, station `0xF0000001`, emergency, siren + lights) | BEST_EFFORT, VOLATILE, 1 | 10 Hz | ≈ 4.1 KB/s (416 B) | **only during a test** |
+| sub | `/control/vehicle_cmd_gate/is_stopped` | tier4_control_msgs/IsStopped | RELIABLE, TRANSIENT_LOCAL, 1 | — | — | always |
+| sub | `/v2x/emergency_yield/status` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | — | receives 130–176 KB/s | always |
+| sub | `/v2x/emergency_yield/supervisor/status` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | — | — | always |
+
+- **Service clients (temporary):** created only for an operator command, then destroyed:
+  - `std_srvs/Trigger` to the coordinator's and supervisor's services;
+  - `set_stop` **only** during `reset --confirm-scene-clear` (R1: own sources only).
+  - At idle the station has **no** clients (verified).
+- **Injector guard:** it refuses to start if another publisher exists on `/v2x_hil/observations/bsm`.
+- **Bench-only setting:** the bench H2 override is refused outside an isolated bench domain.
+
+## 4. Totals (bench, one encounter)
+
+| | Steady state, armed, no encounter | During an encounter |
+|---|---|---|
+| Published by the three participants | ≈ 140 KB/s (coordinator status ≈ 129 KB/s) | ≈ 230 KB/s |
+| Topics added to domain 5 | 8 `/v2x/emergency_yield/*`, 1 `/v2x_hil/*` (only during a test), 1 planning-factors topic | same |
+| Writers on `set_stop` | 2 (coordinator, supervisor), plus the station's temporary R1 client | same |
+
+The figures are payload bytes. DDS overhead and the local versus network transport depend on the vehicle's
+CycloneDDS configuration, which this project does not change. On XM1, all three participants would run on the
+same host as Autoware; whether domain-5 traffic between them leaves the host depends on that configuration
+(vehicle team).
