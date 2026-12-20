@@ -1,11 +1,33 @@
 # Architecture C: native stop-only research layout (EXPERIMENTAL)
 
 **REQUIRES VEHICLE TEAM REVIEW — not deployable until approved.**
-The approval lives in its own data-only file, `vehicle_hil_approval.py` (`VEHICLE_HIL_APPROVED = False`,
-`APPROVED_DOMAIN_ID = None`). Not approved, the profile refuses anything except an isolated localhost bench
-domain in [128, 232], the same isolation as `hil_stop_only`. Approved, it runs only in `APPROVED_DOMAIN_ID`
-(domain match only); approved without a domain refuses every domain; a missing or malformed file is not
-approved. Only the separate, reviewed approval commit changes that file (A2_DEPLOYMENT_PLAN.md §1a).
+The approval lives in its own data-only file, `vehicle_hil_approval.py`: `VEHICLE_HIL_APPROVED = False` and six
+values, all `None` (`APPROVED_DOMAIN_ID`, `APPROVED_STAGE`, `APPROVED_UNTIL`, `APPROVED_HOSTNAME`,
+`APPROVED_MACHINE_ID_SHA256`, `APPROVED_CYCLONEDDS_SHA256`). Not approved, the profile refuses anything except an
+isolated localhost bench domain in [128, 232], the same isolation as `hil_stop_only`. A missing or malformed
+file is not approved; approved with any value unset refuses every start. Only the separate, reviewed approval
+commit changes that file (A2_DEPLOYMENT_PLAN.md §1a).
+
+**Approved-mode start rules** (`deployment.vehicle_hil_approved_refusal`; decided by the vehicle team
+2026-12-19 from XM1 facts: domain 5 spans XM1 and the separate control computer that runs the Raptor and CAN
+nodes). Every rule is checked by the launch, the coordinator, the supervisor and the station; each failure has
+its own message (H2_TEST_CARD.md §4a):
+
+| Rule | Passes when |
+|---|---|
+| Stage | `APPROVED_STAGE == 'H2'` for this profile. A future H2b or H3 profile must require its own stage value |
+| Expiry | today (UTC) ≤ `APPROVED_UNTIL` |
+| Clock | today is not before 2026-12-19 (this code's review date) and not more than 365 days after `APPROVED_UNTIL`; otherwise "clock not trustworthy" |
+| Host | `hostname` == `APPROVED_HOSTNAME` and sha256 of `/etc/machine-id` (all whitespace removed) == `APPROVED_MACHINE_ID_SHA256` |
+| Localhost | `ROS_LOCALHOST_ONLY` is not `1` (unset or 0) |
+| RMW | `RMW_IMPLEMENTATION` is exactly `rmw_cyclonedds_cpp` (unset means Fast DDS, which ignores `CYCLONEDDS_URI`) |
+| CycloneDDS | `CYCLONEDDS_URI` is inline XML (not empty, not a path or URI) and the sha256 of its normalized text equals `APPROVED_CYCLONEDDS_SHA256`; a mismatch names the differing NetworkInterface, FragmentSize or socket buffers |
+| Domain | `ROS_DOMAIN_ID` and the domain actually joined equal `APPROVED_DOMAIN_ID` |
+| (warning only) | `FASTRTPS_DEFAULT_PROFILES_FILE` set |
+
+Normalization of `CYCLONEDDS_URI`: every whitespace run becomes one space, leading and trailing whitespace is
+removed, then every `> <` becomes `><`. `tools/vehicle_hil_approval_values.py` prints the hostname, both hashes and
+a suggested approval file on the host where it runs; it starts nothing.
 
 - Branch: `feature/arch-c-native`, from 7bccd21. Local only.
 - Decision: ADOPT C for research testing, conditional on Y1/Y2/Y6 being implemented and bench-validated.
@@ -273,7 +295,8 @@ H2 showed only that the software integrates. H2b is the first stage where our st
    exist yet. It would be identical to `vehicle_hil_stop_only` except:
    - the H2 lock limit is replaced by the H2b creep-speed cap that the vehicle team sets;
    - `hil_trigger_without_autonomous: false`, because Autoware is engaged, so the trigger needs real AUTONOMOUS;
-   - still no automatic release.
+   - still no automatic release;
+   - it requires its own approval stage (`APPROVED_STAGE == 'H2b'`), so that an H2 approval can never start it.
 4. A closed area with a straight, flat segment and no traffic. A safety driver in the seat with hands and foot
    ready. The vehicle team's e-stop is tested at the start of the session. Abort means briefed.
 5. Logging agreed and tested:

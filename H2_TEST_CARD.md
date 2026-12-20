@@ -2,6 +2,11 @@
 
 **REQUIRES VEHICLE TEAM REVIEW — not deployable until approved. DRAFT for review; not an authorization.**
 
+Revision 2026-12-19g (approved-mode start rules, decided 2026-12-19): an approved start also needs stage `H2`, a
+valid approval date and a trustworthy clock, the approved host (hostname and machine-id), `ROS_LOCALHOST_ONLY`
+not 1, `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`, and XM1's inline CycloneDDS XML (by hash). New precondition P14,
+abort rule A12 and the troubleshooting table §4a.
+
 Revision 2026-12-19f (no behaviour change): the approval moved out of `deployment.py` into its own data-only file,
 `vehicle_hil_approval.py`, so the separate approval commit does not change any signed file
 (A2_DEPLOYMENT_PLAN.md §1a). Approved, the profile runs only in the approved domain.
@@ -107,6 +112,7 @@ refuses to run outside an isolated bench domain. After approval it runs only in 
 | P11 | Decided 2026-12-19: option (a), no automatic release in H2 | This card |
 | P12 | **HIL integration mode visible:** after `arm`, `status` shows the integration note (station and observer) | Station output |
 | P13 | **DBW monitor and interlock live:** the station and the coordinator both show the three Raptor reports (topic namespace confirmed by the vehicle team: profile `dbw_interlock.namespace`, station `--dbw-namespace`, default `/raptor_dbw_interface`), each at most 0.5 s old, and the coordinator's interlock verdict `DBW DISABLED`. `raptor_dbw_msgs` is installed where both run. Without it the coordinator refuses every `arm` ("raptor_dbw_msgs not installed") and the session does not start | Station output (`dbw` block and `coordinator.dbw_interlock`) |
+| P14 | **Approved-mode start check passes** on XM1, in the shell that will start our 3 processes: `ros2 run cuip_v2x_emergency_yield vehicle_hil_approval_values.py --check` prints `all approved-mode rules pass` (read-only; starts no participant). The approval is for stage `H2`, this host, and today is not after `APPROVED_UNTIL` | Tool output |
 
 ## 2. Start and arming
 
@@ -191,6 +197,32 @@ Both are recorded, not treated as failures.
 | **A9** | **Autoware engaged (AUTONOMOUS) during the session for any reason** | ABORT. If our stop is held, **do not run R1**: on the bench, the release lets the plan move the vehicle at once (GATE_MANUAL_MODE.md G3c). The vehicle team disengages first, then R1 |
 | A10 | The integration note is missing while Autoware is not in AUTONOMOUS, or present while it is | ABORT; investigate (status/mode mismatch). The note is about Autoware's mode only; it says nothing about the DBW state, which is P4/A11 |
 | **A11** | **Any of the three Raptor reports shows `enabled: true`, or any DBW fault flag** (station/observer banner `DBW ENABLED OR FAULT: ABORT`; while armed also the coordinator alarm `dbw_not_disabled` and the observer's A11 banner). Also: the DBW state becomes UNKNOWN during the session (a report missing or older than 0.5 s) | ABORT. The coordinator already sends no new stop or release; its protective stops and the supervisor's continue, and it stays armed (no automatic disarm) until the operator disarms; the safety driver presses **B** and takes control. The code-verified "no physical effect" (Q1) no longer holds while the DBW is enabled. **Do not run R1 until the DBW is disabled again** and the station shows `DBW DISABLED` on all three reports (a release while enabled could let a command through). If the state is only UNKNOWN: hold, inject stop, disarm, and run R1 only after the reports are back and disabled; if it stays unknown, follow **R3** (§5). R1 is refused by the software in either state. After B, `ack` clears `dbw_not_disabled` (refused while the DBW is not verified disabled). Record as a finding; the station keeps a per-session record (`seen_this_session`) |
+
+| **A12** | **Any start refusal** of the coordinator, the supervisor or the station (`refuses to start`, including every approved-mode reason in §4a) | Do not start. Nothing was sent. Do not work around it: never edit `vehicle_hil_approval.py`, the environment or the profile on XM1 to make a start pass. Fix the cause listed in §4a or end the session |
+
+## 4a. Start refusals in approved mode (troubleshooting)
+
+Every reason starts with `deployment profile 'vehicle_hil_stop_only' refuses to start (approved mode):`.
+Several reasons are separated by ` | `. Nothing has been started or sent when any of them appears.
+`ros2 run cuip_v2x_emergency_yield vehicle_hil_approval_values.py --check` shows the same reasons without
+starting anything.
+
+| Reason (text) | Meaning | What to do |
+|---|---|---|
+| `approved with unset …; every start is refused` | The approval commit left a value `None` | End the session; the approval commit is incomplete (A2_DEPLOYMENT_PLAN.md §1a) |
+| `approval file lacks …` / `… must be None or …; not approved` | The installed approval file is missing a field or has a wrong type. It counts as not approved, so only the bench rule applies | End the session; reinstall the signed approval commit and redo the post-install checks |
+| `this profile accepts only APPROVED_STAGE 'H2'` | The approval is for another stage | End the session. Each stage needs its own approval |
+| `approval expired: APPROVED_UNTIL …, today (UTC) …` | The approval date has passed | End the session; a new approval commit is needed |
+| `clock not trustworthy: …` | The UTC date is before 2026-12-19, more than 365 days after `APPROVED_UNTIL`, or unreadable | End the session; the vehicle team checks the system clock (time sync). Do not set the clock to make a start pass |
+| `this approval is for XM1, running on <host>` | Wrong computer (hostname) | Start on the approved host only |
+| `this approval is for the machine of XM1 (machine-id sha256 …), running on …` | Same or different hostname, but a different machine (`/etc/machine-id`) | End the session; a reinstalled or replaced computer needs a new approval |
+| `/etc/machine-id unreadable` | The host cannot be verified | End the session; the vehicle team checks the file |
+| `ROS_LOCALHOST_ONLY=1 refused: domain 5 spans XM1 and the control computer; localhost-only would hide the Raptor reports` | The shell is set up for the bench | Use the vehicle's own environment (`ROS_LOCALHOST_ONLY` unset or 0) |
+| `RMW_IMPLEMENTATION must be exactly rmw_cyclonedds_cpp` | Unset (Fast DDS by default, which ignores `CYCLONEDDS_URI`) or another RMW | Use the vehicle's own environment |
+| `CYCLONEDDS_URI is unset or empty` / `is a file path or URI` / `is not inline XML` | Not the vehicle's inline XML configuration | Use the vehicle's own environment |
+| `CYCLONEDDS_URI does not match the approved configuration (…); differences from the approved XM1 configuration: NetworkInterface expected [...] found [...]` | The DDS configuration differs from the one approved (the hint names the differing interface, fragment size or socket buffers) | Use the approved configuration. If XM1's configuration was changed on purpose, a new approval is needed |
+| `ROS_DOMAIN_ID '…' is not the approved domain 5` / `the process joined DDS domain …` | Wrong DDS domain | Use the vehicle's own environment |
+| Warning only: `FASTRTPS_DEFAULT_PROFILES_FILE is set` | Not used with CycloneDDS | Note it; ask the vehicle team why it is set |
 
 ## 5. Operator recovery
 

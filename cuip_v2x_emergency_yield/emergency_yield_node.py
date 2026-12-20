@@ -159,6 +159,10 @@ class EmergencyYieldNode(ArchCNodeMixin, EvNodeMixin, PulloverNodeMixin, Node):
             except Exception:     # noqa: BLE001 - unknown domain refuses
                 domain = None
             refusal = vehicle_hil_domain_refusal(domain)
+            if not refusal:
+                from .deployment import vehicle_hil_approval_warnings
+                for text in vehicle_hil_approval_warnings():
+                    self.get_logger().warning('approved mode: ' + text)
         if refusal:
             raise ValueError(refusal)
         for key in ('srm_timeout_s', 'control_update_rate_hz', 'input_timeout_s'):

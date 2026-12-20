@@ -396,10 +396,12 @@ def main(args=None):
     parser.add_argument('--dbw-namespace', default=DBW_NAMESPACE,
                         help='namespace of the Raptor {brake,accelerator_pedal,steering}_report topics (subscribe only)')
     o = parser.parse_args(args)
-    from .deployment import vehicle_hil_isolation_refusal
+    from .deployment import vehicle_hil_approval_warnings, vehicle_hil_isolation_refusal
     refusal = vehicle_hil_isolation_refusal(os.environ)
     if refusal:
         raise SystemExit(refusal)
+    for text in vehicle_hil_approval_warnings(os.environ):
+        print('WARNING (approved mode): ' + text, file=sys.stderr, flush=True)
     rclpy.init()
     node = Station(o.dbw_namespace)
     commands = queue.Queue()

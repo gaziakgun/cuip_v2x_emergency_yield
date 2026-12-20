@@ -34,7 +34,8 @@ vehicle team performs every XM1 step with its normal access; this project does n
   No existing profile changed. `config/vehicle_shadow.yaml` is byte-identical to 05ccd09, so the panel's pinned
   shadow-profile hash still matches.
 - **Runtime gate:** the approval is its own data-only file, `cuip_v2x_emergency_yield/vehicle_hil_approval.py`
-  (`VEHICLE_HIL_APPROVED = False`, `APPROVED_DOMAIN_ID = None` on this branch). Not approved,
+  (`VEHICLE_HIL_APPROVED = False` and six values, all `None`, on this branch). Approved, a start also needs the
+  approved stage, date, host and DDS environment (`H2_REVIEW_PACKAGE.md` item 1). Not approved,
   `vehicle_hil_stop_only` refuses to start anywhere except an isolated localhost bench domain. Installing this
   branch therefore does not by itself make H2 runnable in domain 5; that takes the approval commit (§1a).
 
@@ -49,7 +50,7 @@ vehicle team performs every XM1 step with its normal access; this project does n
       everything after it (48912c7 … HEAD) is new on the vehicle.
 - [ ] CI or a reviewer's own machine runs the package tests (an isolated domain, `ROS_LOCALHOST_ONLY=1`;
       `test/test_ros_integration.py` needs `ROS_DOMAIN_ID=128`). **Never `colcon test` on XM1.**
-      Expected: about 2416 passed, 1 skipped.
+      Expected: about 2489 passed, 1 skipped.
 - [ ] The **approval commit** (§1a) is written, reviewed and signed on its own. It is not part of this branch,
       and the vehicle team decides who writes it.
 
@@ -62,13 +63,64 @@ Two signed things, kept apart so that approving does not change a signed file:
 | **X**, the review | the commit that items 1–6 name | profile, launch file, `deployment.py` (sha256 in `H2_REVIEW_PACKAGE.md` item 1) | `H2_REVIEW_PACKAGE.md` |
 | **Y**, the approval | a child of X | `vehicle_hil_approval.py` (sha256 recorded below) | the block below |
 
-The approval commit Y:
+### Values from XM1 (vehicle team; read-only; before writing Y)
 
-- [ ] Changes exactly two files, and only these lines:
-  - `cuip_v2x_emergency_yield/vehicle_hil_approval.py`: `VEHICLE_HIL_APPROVED = True` and
-    `APPROVED_DOMAIN_ID = 5`;
-  - `test/test_vehicle_hil_approval.py`: the value test asserts the same two values and
-    `deployment.vehicle_hil_approval() == (True, 5, '')`.
+The approval binds to XM1's host and DDS environment. The values are read on XM1 with the helper from X,
+without changing XM1's checkout (it stays at 638e278 until §3) and without starting any ROS node.
+
+1. Get the helper and the code it uses from the reviewed commit X (needs X pushed, §1):
+
+   ```
+   cd /home/cav/autoware/src/external/cuip_v2x_emergency_yield
+   git fetch origin                # remote refs only: HEAD and the working tree are unchanged
+   rm -rf /tmp/yield_approval_values && mkdir /tmp/yield_approval_values
+   git archive <X> cuip_v2x_emergency_yield/__init__.py cuip_v2x_emergency_yield/deployment.py \
+       tools/vehicle_hil_approval_values.py | tar -x -C /tmp/yield_approval_values
+   ```
+
+2. In the shell environment that will run the H2 session (XM1's normal Autoware shell, with its
+   `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION` and inline `CYCLONEDDS_URI`):
+
+   ```
+   python3 -I /tmp/yield_approval_values/tools/vehicle_hil_approval_values.py --until <YYYY-MM-DD>
+   ```
+
+   It prints the hostname, the machine-id sha256, the DDS environment, the normalized `CYCLONEDDS_URI` and its
+   sha256 (and whether it equals the XM1 reference reported on 2026-12-19), today's UTC date, and a suggested
+   approval file. `--until` is the last valid day (UTC) the vehicle team chooses.
+3. Cross-check the two hashes with plain shell tools (same results expected):
+
+   ```
+   hostname
+   tr -d '[:space:]' < /etc/machine-id | sha256sum
+   printf '%s' "$CYCLONEDDS_URI" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//' -e 's/> </></g' | sha256sum
+   echo "ROS_DOMAIN_ID=$ROS_DOMAIN_ID ROS_LOCALHOST_ONLY=$ROS_LOCALHOST_ONLY RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION"
+   date -u +%F
+   ```
+
+4. `rm -rf /tmp/yield_approval_values`. Copy the printed values into the signature block below.
+
+Expected for XM1 as reported: `APPROVED_DOMAIN_ID = 5`, `ROS_LOCALHOST_ONLY=0`, `rmw_cyclonedds_cpp`, and
+`APPROVED_CYCLONEDDS_SHA256 = '3a43ae337e37fd121e7bc44dd208ee3500cb4da2022aea3137b7d0c78ce0d665'` if XM1's XML is
+unchanged. The hostname and machine-id hash are whatever XM1 prints; the hostname is not necessarily "XM1".
+
+### The approval commit Y
+
+- [ ] Changes exactly two files:
+  - `cuip_v2x_emergency_yield/vehicle_hil_approval.py`: the seven fields, in the same order, literal values:
+
+    ```
+    VEHICLE_HIL_APPROVED = True
+    APPROVED_DOMAIN_ID = 5
+    APPROVED_STAGE = 'H2'
+    APPROVED_UNTIL = '<YYYY-MM-DD>'
+    APPROVED_HOSTNAME = '<hostname printed on XM1>'
+    APPROVED_MACHINE_ID_SHA256 = '<64 hex printed on XM1>'
+    APPROVED_CYCLONEDDS_SHA256 = '<64 hex printed on XM1>'
+    ```
+
+  - `test/test_vehicle_hil_approval.py`: the value test asserts the same seven values, and
+    `deployment.vehicle_hil_approval()` returns approved with no problem.
 - [ ] **The two-file rule:** `git diff --name-only X Y` must print exactly these two lines, and nothing else:
 
   ```
@@ -81,9 +133,15 @@ The approval commit Y:
   `deployment.py`, the profile or the launch file).
 - [ ] The package tests pass at Y on a reviewer's machine (isolated domain; never on XM1). The structural test
       `test_approval_file_holds_exactly_the_allowed_literal_assignments` (unchanged by Y) confirms the approval
-      file is still two literal assignments.
+      file is still the seven literal assignments with valid types. (The host and DDS rules are not exercised
+      there: the reviewer's machine is not XM1. They are checked on XM1 by the start check, §3 and card P14.)
+      The tests do not depend on the approval values: only `test/test_vehicle_hil_approval.py` and the
+      structural test read the real file; every other test sees a not-approved approval unless it sets its own.
+- [ ] Note for the bench rehearsal (card P10): an installation of Y is approved for XM1 only and refuses the
+      isolated bench domains, by design. Rehearse on the bench with X (the same signed item-1 files).
 - [ ] Record the hash: `git show Y:cuip_v2x_emergency_yield/vehicle_hil_approval.py | sha256sum`.
-      For reference, the not-approved file shipped at X has sha256 `46f959ccd3bc3f64728b3aba30dc129d511bece040dbf6e192c865dfac5b9b9c`.
+      For reference, the not-approved file shipped at X has sha256
+      `c887ae49e885dd239d8e8c4298a1314ae5641051c73ea30f97ea76848fc777d4`.
 
 **Approval signature (shipped empty; filled in by the vehicle team):**
 
@@ -91,9 +149,19 @@ The approval commit Y:
 Review commit X (items 1–6 signed):        ________________________________________
 Approval commit Y:                         ________________________________________
 git diff --name-only X Y = the two files:  ☐ yes
-vehicle_hil_approval.py at Y: VEHICLE_HIL_APPROVED = True, APPROVED_DOMAIN_ID = 5   ☐ confirmed
 sha256 of vehicle_hil_approval.py at Y:    ________________________________________________________________
-Isolation-policy open question (H2_REVIEW_PACKAGE.md item 1): ☐ domain match only accepted for H2  ☐ other: ____
+
+Values in vehicle_hil_approval.py at Y (human-readable; must match the file):
+  VEHICLE_HIL_APPROVED        True
+  APPROVED_DOMAIN_ID          ____
+  APPROVED_STAGE              'H2'
+  APPROVED_UNTIL (UTC)        ____-__-__
+  APPROVED_HOSTNAME           ______________________
+  APPROVED_MACHINE_ID_SHA256  ________________________________________________________________
+  APPROVED_CYCLONEDDS_SHA256  ________________________________________________________________
+Read on XM1 with tools/vehicle_hil_approval_values.py from X, on (UTC date) ____-__-__, by ______________
+Shell cross-check (hostname, machine-id, CYCLONEDDS_URI hashes) agreed:  ☐ yes
+CYCLONEDDS_URI equals the XM1 reference of 2026-12-19:  ☐ yes  ☐ no (attach the normalized XML printed)
 Approved by (vehicle team): ______________________   Date: ____________
 Reviewed by (second person): _____________________   Date: ____________
 ```
@@ -150,7 +218,7 @@ With `--symlink-install` the installed files are links into the source tree; `sh
       sha256sum -c - <<'H'
       54ca216929008045d839baffd7ae342d9633a052d2e30753a4077eae3ae82881  share/cuip_v2x_emergency_yield/config/vehicle_hil_stop_only.yaml
       24d34121f61aabbd40d296e95073466dc497e9d60eeb42ace29009f4e22be0fc  share/cuip_v2x_emergency_yield/launch/vehicle_hil_stop_only.launch.py
-      a387bb52c37c1998542a2761c6729b212e9db800a958b45cdf65e0fdcc41b860  local/lib/python3.10/dist-packages/cuip_v2x_emergency_yield/deployment.py
+      ea29bc60c7b49f6311895b5c98f2fbd5eaa024da11cd7cadad8d624b7fcb1a15  local/lib/python3.10/dist-packages/cuip_v2x_emergency_yield/deployment.py
       H
       ```
 
@@ -163,6 +231,10 @@ With `--symlink-install` the installed files are links into the source tree; `sh
 - [ ] **(3) The source is the approval commit.** In `/home/cav/autoware/src/external/cuip_v2x_emergency_yield`:
       `git rev-parse HEAD` equals Y from the §1a signature (and `git rev-parse <yield tag>^{commit}` equals Y);
       `git status --porcelain` is empty.
+- [ ] Optional, read-only, after the three checks (starts no participant): in the H2 session's shell,
+      `ros2 run cuip_v2x_emergency_yield vehicle_hil_approval_values.py --check` prints
+      `all approved-mode rules pass in this environment`. This is card precondition P14; any reason it prints is
+      explained in `H2_TEST_CARD.md` §4a.
 - [ ] `config/vehicle_shadow.yaml` hash unchanged (the shadow procedure's pin).
 - [ ] The installed `H2_TEST_CARD.md`, `PARTICIPANTS_DOMAIN5.md`, `GATE_MANUAL_MODE.md` and `ARCH_C.md` are the
       signed versions (`diff` against the tag).
@@ -188,7 +260,7 @@ With `--symlink-install` the installed files are links into the source tree; `sh
       before.
 - [ ] **Withdrawing only the approval** (keep the reviewed X installed, but not approved): `git checkout X`,
       the same clean rebuild as above, then check (1) of §3 passes and the installed `vehicle_hil_approval.py`
-      has the not-approved sha256 `46f959ccd3bc3f64728b3aba30dc129d511bece040dbf6e192c865dfac5b9b9c`. The profile then refuses domain 5 again.
+      has the not-approved sha256 `c887ae49e885dd239d8e8c4298a1314ae5641051c73ea30f97ea76848fc777d4`. The profile then refuses domain 5 again.
 - [ ] Record the rollback and its reason here: ____________
 
 ## 5. Not part of A2

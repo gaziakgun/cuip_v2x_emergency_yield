@@ -671,6 +671,9 @@ def main(args=None):
                 refusal = supervisor_vehicle_hil_refusal(p) or vehicle_hil_domain_refusal(self.context.get_domain_id())
                 if refusal:
                     raise ValueError(refusal)
+                from .deployment import vehicle_hil_approval_warnings
+                for text in vehicle_hil_approval_warnings():
+                    self.get_logger().warning('approved mode: ' + text)
             # Same fixed, fail-closed authority as the yield node (action_authority.py):
             # without the stop grant the watchdog raises alarms only and has no stop client.
             self.authority = ActionAuthority(p['deployment_profile'], p['execute_actions'])

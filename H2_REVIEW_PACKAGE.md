@@ -20,17 +20,23 @@ Sign every item **1–6** before an H2 session. The N-items in §7 must be close
   - `config/vehicle_hil_stop_only.yaml`. History: 989be2c, 3258337, 11e72a6, f8c0cf6, b0febde, 35af4ab; its
     header comment was reworded in the review-baseline commit so that the signed file states no approval value.
   - `launch/vehicle_hil_stop_only.launch.py`, last changed in 35af4ab.
-  - `cuip_v2x_emergency_yield/deployment.py`: the profile's start rules (isolation, the approved-domain rule,
-    the invariants). Signed because it holds the gate logic; it holds no approval value.
+  - `cuip_v2x_emergency_yield/deployment.py`: the profile's start rules (the bench isolation, every
+    approved-mode rule below, the invariants). Signed because it holds the gate logic; it holds no approval
+    value.
 - **Full SHA-256 of the installed files** (checked after install, `A2_DEPLOYMENT_PLAN.md` §3; paths relative
   to `install/cuip_v2x_emergency_yield`):
   - `54ca216929008045d839baffd7ae342d9633a052d2e30753a4077eae3ae82881  share/cuip_v2x_emergency_yield/config/vehicle_hil_stop_only.yaml`
   - `24d34121f61aabbd40d296e95073466dc497e9d60eeb42ace29009f4e22be0fc  share/cuip_v2x_emergency_yield/launch/vehicle_hil_stop_only.launch.py`
-  - `a387bb52c37c1998542a2761c6729b212e9db800a958b45cdf65e0fdcc41b860  local/lib/python3.10/dist-packages/cuip_v2x_emergency_yield/deployment.py`
-- **Not covered by these hashes:** `cuip_v2x_emergency_yield/vehicle_hil_approval.py`, the approval itself. It
-  is data only (`VEHICLE_HIL_APPROVED`, `APPROVED_DOMAIN_ID`) and is hashed and signed separately in the
-  approval step (`A2_DEPLOYMENT_PLAN.md` §1a). As shipped here it is not approved (sha256
-  `46f959ccd3bc3f64728b3aba30dc129d511bece040dbf6e192c865dfac5b9b9c`).
+  - `ea29bc60c7b49f6311895b5c98f2fbd5eaa024da11cd7cadad8d624b7fcb1a15  local/lib/python3.10/dist-packages/cuip_v2x_emergency_yield/deployment.py`
+- **Not covered by these hashes:**
+  - `cuip_v2x_emergency_yield/vehicle_hil_approval.py`, the approval itself. It is data only, seven literal
+    fields (`VEHICLE_HIL_APPROVED`, `APPROVED_DOMAIN_ID`, `APPROVED_STAGE`, `APPROVED_UNTIL`,
+    `APPROVED_HOSTNAME`, `APPROVED_MACHINE_ID_SHA256`, `APPROVED_CYCLONEDDS_SHA256`), and is hashed and signed
+    separately in the approval step (`A2_DEPLOYMENT_PLAN.md` §1a). As shipped here it is not approved, every
+    value `None` (sha256 `c887ae49e885dd239d8e8c4298a1314ae5641051c73ea30f97ea76848fc777d4`).
+  - `tools/vehicle_hil_approval_values.py`, the read-only helper that prints the values for the approval file.
+    It is not a start gate: it computes the hashes with `deployment.py`'s own functions, and a wrong value in
+    the approval file only makes the start check refuse.
 - **Summary:** a new, separate profile; no existing profile is changed (test `test_existing_profiles_are_unchanged`).
   - **Authority:** `set_stop` only. No velocity limit, route, lateral motion or pull-over.
   - **Inputs:** only `/v2x_hil/*` with the reserved synthetic station `0xF0000001`.
@@ -47,26 +53,51 @@ Sign every item **1–6** before an H2 session. The N-items in §7 must be close
   - **Where it may run** (`deployment.py`, values from `vehicle_hil_approval.py`; the launch, the coordinator,
     the supervisor and the station all check it, the node and supervisor against the domain actually joined):
     - not approved: only an isolated localhost bench domain in [128, 232], as `hil_stop_only`;
-    - approved: only the DDS domain `APPROVED_DOMAIN_ID`. **Domain match only**; no further isolation rule;
-    - approved with `APPROVED_DOMAIN_ID = None`: every domain refused;
-    - module missing or unloadable, or a value of the wrong type: not approved (fails closed), and the refusal
-      says why.
+    - approved: every approved-mode rule must pass (decided 2026-12-19, below); each failure has its own
+      message (`H2_TEST_CARD.md` §4a), and several are reported together;
+    - approved with any value `None`: every start refused;
+    - module missing or unloadable, a field missing, or a value of the wrong type: not approved (fails closed),
+      and the refusal says why.
+  - **Approved-mode rules** (`deployment.vehicle_hil_approved_refusal`):
+    - **Stage:** `APPROVED_STAGE == 'H2'`. A future H2b or H3 profile must require its own stage value.
+    - **Expiry and clock:** refused if today (UTC) is after `APPROVED_UNTIL`. "Clock not trustworthy" if the UTC
+      date is before 2026-12-19 or more than 365 days after `APPROVED_UNTIL`, or cannot be read.
+    - **Host:** `hostname` must equal `APPROVED_HOSTNAME` ("this approval is for XM1, running on …"), and the
+      sha256 of `/etc/machine-id` with all whitespace removed must equal `APPROVED_MACHINE_ID_SHA256`.
+    - **`ROS_LOCALHOST_ONLY`:** refused if `1` ("domain 5 spans XM1 and the control computer; localhost-only
+      would hide the Raptor reports"). Unset or 0 passes.
+    - **`RMW_IMPLEMENTATION`:** exactly `rmw_cyclonedds_cpp`; unset is refused (Fast DDS by default, which
+      silently ignores `CYCLONEDDS_URI`). `FASTRTPS_DEFAULT_PROFILES_FILE` set: a warning only.
+    - **`CYCLONEDDS_URI`:** present and inline XML (refused if empty, a file path or a URI). The sha256 of its
+      normalized text must equal `APPROVED_CYCLONEDDS_SHA256`. On a mismatch the message names the found
+      NetworkInterface, FragmentSize and socket buffers, and, when the approved hash is the XM1 reference's,
+      the expected ones too.
+    - **Domain:** `ROS_DOMAIN_ID`, and the domain actually joined, equal `APPROVED_DOMAIN_ID`.
+  - **Normalization of `CYCLONEDDS_URI`** (exact, so it can be reproduced on XM1): (1) every run of whitespace
+    (space, tab, line break) becomes one space, and leading and trailing whitespace is removed; (2) then every
+    `> <` becomes `><`. Nothing else changes. sha256 over the UTF-8 bytes. Shell equivalent:
+    `printf '%s' "$CYCLONEDDS_URI" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//' -e 's/> </></g' | sha256sum`.
+    XM1's reported XML (2026-12-19) gives `3a43ae337e37fd121e7bc44dd208ee3500cb4da2022aea3137b7d0c78ce0d665`.
 - **Open questions:**
   - Approve the values: arming window 300 s, H2 lock 0.5 m/s, DBW report max age 0.5 s, Y2 heartbeat 0.1 s
     period / 0.2 s window.
   - Confirm the Raptor report namespace (`/raptor_dbw_interface`) and that 0.5 s is comfortably above the report
     period on XM1.
   - Who makes and reviews the approval commit (`A2_DEPLOYMENT_PLAN.md` §1a; deliberately not made here)?
-  - **OPEN QUESTION, isolation policy in approved mode (not implemented; the approved mode checks the domain
-    only).** For the vehicle team to decide:
-    - `ROS_LOCALHOST_ONLY`: must our three participants run with it set to 1 in domain 5, or is the vehicle's
-      DDS configuration used as is?
-    - `CYCLONEDDS_URI`: must it be set, and must it name XM1's vehicle configuration file? Should that file be
-      pinned by hash?
-    - Other: the RMW implementation (`RMW_IMPLEMENTATION` must be CycloneDDS?), `FASTRTPS_DEFAULT_PROFILES_FILE`
-      unset, binding the approval to the XM1 host, and whether an approval should expire.
-    - Any rule chosen here is new code in `deployment.py`. It changes a signed hash and needs a new signature
-      of this item; it cannot go into the two-file approval commit.
+  - **DECIDED 2026-12-19 (vehicle team): isolation policy in approved mode.** Implemented as the approved-mode
+    rules above, on the XM1 facts: the Raptor interface and CAN nodes run on a separate control computer, so
+    domain 5 spans XM1 and that computer; XM1 uses `ROS_DOMAIN_ID=5`, `ROS_LOCALHOST_ONLY=0`,
+    `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp` and an inline-XML `CYCLONEDDS_URI`.
+    - `ROS_LOCALHOST_ONLY`: decided, must not be 1.
+    - `CYCLONEDDS_URI`: decided, inline XML pinned by the hash of its normalized text.
+    - RMW: decided, exactly `rmw_cyclonedds_cpp`; `FASTRTPS_DEFAULT_PROFILES_FILE`: decided, warning only.
+    - Host binding: decided, hostname and machine-id hash. Expiry: decided, `APPROVED_UNTIL` plus the clock
+      plausibility check. Stage: decided, `H2` for this profile.
+  - Still to confirm with this item: the clock floor (2026-12-19, the date of this reviewed code) and the
+    365-day plausibility window. The approval commit's own date is not available at run time; the floor is a
+    lower bound for it.
+  - Any further rule is new code in `deployment.py`. It changes a signed hash and needs a new signature of this
+    item; it cannot go into the two-file approval commit.
 
 Reviewed and signed (vehicle team): ______________________  Date: ____________
 

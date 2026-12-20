@@ -120,38 +120,241 @@ VEHICLE_HIL_WATCHDOG_SOURCE = 'cuip_v2x_emergency_yield_watchdog'
 SUPERVISOR_HEARTBEAT_MAX_WINDOW_S = .5
 ROS_DOMAIN_ID_MAX = 232
 APPROVAL_MODULE = 'cuip_v2x_emergency_yield.vehicle_hil_approval'
+# The stage this profile is approved for. A future H2b or H3 profile must require its OWN stage value
+# ('H2b', 'H3'), so that an H2 approval can never start it, and vice versa.
+VEHICLE_HIL_STAGE = 'H2'
+# The approval file's fields, in order, and the type each must have when set (vehicle_hil_approval.py).
+APPROVAL_FIELDS = ('VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID', 'APPROVED_STAGE', 'APPROVED_UNTIL',
+                   'APPROVED_HOSTNAME', 'APPROVED_MACHINE_ID_SHA256', 'APPROVED_CYCLONEDDS_SHA256')
+# Clock plausibility. The approval commit cannot be older than this reviewed code, so a UTC date before
+# CLOCK_NOT_BEFORE means the clock is wrong. A date more than CLOCK_MAX_DAYS_AFTER_UNTIL after
+# APPROVED_UNTIL is also treated as a wrong clock, not as a mere expiry.
+CLOCK_NOT_BEFORE = '2026-12-19'
+CLOCK_MAX_DAYS_AFTER_UNTIL = 365
+REQUIRED_RMW = 'rmw_cyclonedds_cpp'
+MACHINE_ID_PATH = '/etc/machine-id'
+# XM1's CycloneDDS configuration as reported by the vehicle team (read-only, 2026-12-19). It is used only
+# for a readable hint when the found configuration does not match an approval whose hash equals this
+# reference's hash. The approval itself is the hash, never this text.
+XM1_CYCLONEDDS_REFERENCE = (
+    '<CycloneDDS><Domain><General><Interfaces><NetworkInterface name="enp3s0f3"/></Interfaces>'
+    '<FragmentSize>1400B</FragmentSize></General><Internal><SocketSendBufferSize min="64MB" max="64MB"/>'
+    '<SocketReceiveBufferSize min="64MB" max="64MB"/></Internal></Domain></CycloneDDS>')
+
+
+def normalize_cyclonedds_xml(text):
+    """The normalization the approval hash is computed on (H2_REVIEW_PACKAGE.md item 1):
+    1. every run of whitespace (spaces, tabs, line breaks) becomes one space, and leading and trailing
+       whitespace is removed;
+    2. then every '> <' (one space between two tags) becomes '><'.
+    Nothing else changes: no reordering, no case change, attribute values kept as written."""
+    return ' '.join(text.split()).replace('> <', '><')
+
+
+def cyclonedds_sha256(text):
+    """SHA-256 (hex) of the normalized CYCLONEDDS_URI text, UTF-8 encoded."""
+    import hashlib
+    return hashlib.sha256(normalize_cyclonedds_xml(text).encode('utf-8')).hexdigest()
+
+
+def machine_id_sha256(content):
+    """SHA-256 (hex) of /etc/machine-id's content with ALL whitespace removed, ASCII. On the shell:
+    tr -d '[:space:]' < /etc/machine-id | sha256sum"""
+    import hashlib
+    return hashlib.sha256(''.join(content.split()).encode('ascii')).hexdigest()
+
+
+def _read_hostname():
+    import socket
+    return socket.gethostname()
+
+
+def _read_machine_id():
+    with open(MACHINE_ID_PATH) as handle:
+        return handle.read()
+
+
+def _utc_today():
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).date()
+
+
+def _sha256_hex(value):
+    import re
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+
+def _iso_date(value):
+    import datetime
+    import re
+    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+        return None
+    try:
+        return datetime.date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _field_problem(name, value):
+    """Text if ``value`` (not None) has the wrong type for field ``name``, else ''."""
+    if name == 'APPROVED_DOMAIN_ID':
+        ok = type(value) is int and 0 <= value <= ROS_DOMAIN_ID_MAX
+        want = f'an int in [0, {ROS_DOMAIN_ID_MAX}]'
+    elif name == 'APPROVED_UNTIL':
+        ok, want = _iso_date(value) is not None, 'an ISO date string YYYY-MM-DD (UTC)'
+    elif name in ('APPROVED_STAGE', 'APPROVED_HOSTNAME'):
+        ok, want = isinstance(value, str) and value.strip() == value and value != '', 'a non-empty string'
+    else:
+        ok, want = _sha256_hex(value), '64 lowercase hex digits (a SHA-256)'
+    return '' if ok else f'{name} must be None or {want} (got {value!r})'
 
 
 def vehicle_hil_approval():
-    """The vehicle approval as (approved, domain_id, problem).
+    """The vehicle approval as (approved, values, problem).
 
     The values live in vehicle_hil_approval.py (data only), which only the separate, reviewed approval
-    commit changes (A2_DEPLOYMENT_PLAN.md §1a). Fails closed: a missing or unloadable module, or a value of
-    the wrong type, is NOT approved, and ``problem`` says why. ``approved`` True with ``domain_id`` None is
-    returned as is: the refusals below refuse every domain for it."""
+    commit changes (A2_DEPLOYMENT_PLAN.md §1a). Fails closed: a missing or unloadable module, a missing
+    field, or a value of the wrong type is NOT approved: (False, {}, problem). Otherwise ``values`` maps
+    every field after VEHICLE_HIL_APPROVED to its value (None where unset). ``approved`` True with a None
+    value is returned as is: vehicle_hil_approved_refusal refuses every start for it."""
     import importlib
     try:
         module = importlib.import_module(APPROVAL_MODULE)
     except Exception as exc:     # noqa: BLE001 - any failure to load is not approved
-        return False, None, f'approval module {APPROVAL_MODULE} unavailable ({type(exc).__name__}); not approved'
-    approved = getattr(module, 'VEHICLE_HIL_APPROVED', None)
-    domain = getattr(module, 'APPROVED_DOMAIN_ID', 'missing')
+        return False, {}, f'approval module {APPROVAL_MODULE} unavailable ({type(exc).__name__}); not approved'
+    missing = [name for name in APPROVAL_FIELDS if not hasattr(module, name)]
+    if missing:
+        return False, {}, f'approval file lacks {", ".join(missing)}; not approved'
+    approved = module.VEHICLE_HIL_APPROVED
     if type(approved) is not bool:
-        return False, None, f'VEHICLE_HIL_APPROVED must be True or False (got {approved!r}); not approved'
-    if domain is not None and (type(domain) is not int or not 0 <= domain <= ROS_DOMAIN_ID_MAX):
-        return False, None, (f'APPROVED_DOMAIN_ID must be None or an int in [0, {ROS_DOMAIN_ID_MAX}] '
-                             f'(got {domain!r}); not approved')
-    return approved, domain, ''
+        return False, {}, f'VEHICLE_HIL_APPROVED must be True or False (got {approved!r}); not approved'
+    values = {name: getattr(module, name) for name in APPROVAL_FIELDS[1:]}
+    wrong = [_field_problem(n, v) for n, v in values.items() if v is not None and _field_problem(n, v)]
+    if wrong:
+        return False, {}, '; '.join(wrong) + '; not approved'
+    return approved, values, ''
 
 
-def _approved_domain_refusal(domain_id, approved_domain, what):
-    if approved_domain is None:
-        return (f'deployment profile {VEHICLE_HIL_PROFILE!r} refuses to start: approved without '
-                f'APPROVED_DOMAIN_ID (vehicle_hil_approval.py); every domain is refused.')
-    if isinstance(domain_id, bool) or not isinstance(domain_id, int) or domain_id != approved_domain:
-        return (f'deployment profile {VEHICLE_HIL_PROFILE!r} refuses to start: {what} {domain_id!r} is not the '
-                f'approved domain {approved_domain} (vehicle_hil_approval.py).')
-    return ''
+def _cyclonedds_hint(found_text, approved_hash):
+    """Readable difference for a CYCLONEDDS_URI hash mismatch."""
+    import re
+
+    def summary(text):
+        pick = {'NetworkInterface': re.findall(r'<NetworkInterface\b[^>]*\bname="([^"]*)"', text),
+                'FragmentSize': re.findall(r'<FragmentSize>([^<]*)</FragmentSize>', text),
+                'SocketSendBufferSize': re.findall(r'<SocketSendBufferSize\b([^>]*)/?>', text),
+                'SocketReceiveBufferSize': re.findall(r'<SocketReceiveBufferSize\b([^>]*)/?>', text)}
+        return {k: [' '.join(x.split()).rstrip('/').strip() for x in v] for k, v in pick.items()}
+    found = summary(normalize_cyclonedds_xml(found_text))
+    if approved_hash == cyclonedds_sha256(XM1_CYCLONEDDS_REFERENCE):
+        expected = summary(normalize_cyclonedds_xml(XM1_CYCLONEDDS_REFERENCE))
+        diffs = [f'{k} expected {expected[k]} found {found[k]}' for k in expected if expected[k] != found[k]]
+        return ('differences from the approved XM1 configuration: ' + ('; '.join(diffs) if diffs else
+                'none in NetworkInterface, FragmentSize or socket buffers (another element or attribute differs)'))
+    return 'found ' + ', '.join(f'{k} {v}' for k, v in found.items())
+
+
+_DOMAIN_FROM_ENVIRONMENT = object()
+
+
+def vehicle_hil_approved_refusal(environ=None, domain_id=_DOMAIN_FROM_ENVIRONMENT):
+    """Approved mode: every rule (H2_REVIEW_PACKAGE.md item 1), each failure with its own text, joined by ' | ';
+    '' if all pass. ``domain_id``: the DDS domain actually joined (None when it could not be read: refused);
+    left out, ROS_DOMAIN_ID is checked instead. Callers use it only when vehicle_hil_approval() says approved."""
+    approved, values, problem = vehicle_hil_approval()
+    head = f'deployment profile {VEHICLE_HIL_PROFILE!r} refuses to start (approved mode): '
+    if not approved:
+        return head + (problem or 'not approved')
+    unset = [name for name, value in values.items() if value is None]
+    if unset:
+        return head + (f'approved with unset {", ".join(unset)} (vehicle_hil_approval.py); every start is '
+                       'refused')
+    env = os.environ if environ is None else environ
+    bad = []
+    # Stage.
+    if values['APPROVED_STAGE'] != VEHICLE_HIL_STAGE:
+        bad.append(f'this profile accepts only APPROVED_STAGE {VEHICLE_HIL_STAGE!r} '
+                   f'(the approval is for {values["APPROVED_STAGE"]!r})')
+    # Clock, then expiry.
+    import datetime
+    until = _iso_date(values['APPROVED_UNTIL'])
+    try:
+        today = _utc_today()
+    except Exception:     # noqa: BLE001 - no date: not trustworthy
+        today = None
+    floor = _iso_date(CLOCK_NOT_BEFORE)
+    if not isinstance(today, datetime.date):
+        bad.append('clock not trustworthy: the UTC date could not be read')
+    elif today < floor:
+        bad.append(f'clock not trustworthy: UTC date {today} is before {CLOCK_NOT_BEFORE}, the date of the '
+                   'reviewed code (the approval cannot be older)')
+    elif today > until + datetime.timedelta(days=CLOCK_MAX_DAYS_AFTER_UNTIL):
+        bad.append(f'clock not trustworthy: UTC date {today} is more than {CLOCK_MAX_DAYS_AFTER_UNTIL} days '
+                   f'after APPROVED_UNTIL {until}')
+    elif today > until:
+        bad.append(f'approval expired: APPROVED_UNTIL {until}, today (UTC) {today}')
+    # Host binding.
+    try:
+        host = _read_hostname()
+    except Exception as exc:     # noqa: BLE001
+        host = f'<unreadable: {type(exc).__name__}>'
+    if host != values['APPROVED_HOSTNAME']:
+        bad.append(f'this approval is for {values["APPROVED_HOSTNAME"]}, running on {host}')
+    try:
+        machine = machine_id_sha256(_read_machine_id())
+    except Exception as exc:     # noqa: BLE001
+        machine = None
+        bad.append(f'{MACHINE_ID_PATH} unreadable ({type(exc).__name__}); the host cannot be verified')
+    if machine is not None and machine != values['APPROVED_MACHINE_ID_SHA256']:
+        bad.append(f'this approval is for the machine of {values["APPROVED_HOSTNAME"]} (machine-id sha256 '
+                   f'{values["APPROVED_MACHINE_ID_SHA256"][:12]}…), running on {host} (machine-id sha256 '
+                   f'{machine[:12]}…)')
+    # DDS environment.
+    if env.get('ROS_LOCALHOST_ONLY', '').strip() == '1':
+        bad.append(f'ROS_LOCALHOST_ONLY=1 refused: domain {values["APPROVED_DOMAIN_ID"]} spans '
+                   f'{values["APPROVED_HOSTNAME"]} and the control computer; localhost-only would hide the '
+                   'Raptor reports')
+    rmw = env.get('RMW_IMPLEMENTATION', '')
+    if rmw != REQUIRED_RMW:
+        bad.append(f'RMW_IMPLEMENTATION must be exactly {REQUIRED_RMW} (got {rmw!r}'
+                   + ('; unset defaults to Fast DDS, which silently ignores CYCLONEDDS_URI)' if not rmw else ')'))
+    uri = env.get('CYCLONEDDS_URI', '')
+    stripped = uri.strip()
+    if not stripped:
+        bad.append('CYCLONEDDS_URI is unset or empty; the approval needs the inline CycloneDDS XML')
+    elif not stripped.startswith('<'):
+        kind = 'a file path or URI' if (stripped.startswith(('/', '.', '~', 'file:')) or '://' in stripped) \
+            else 'not inline XML'
+        bad.append(f'CYCLONEDDS_URI is {kind} ({stripped[:60]!r}); the approval needs the inline CycloneDDS XML')
+    else:
+        found = cyclonedds_sha256(uri)
+        if found != values['APPROVED_CYCLONEDDS_SHA256']:
+            bad.append(f'CYCLONEDDS_URI does not match the approved configuration (normalized sha256 found '
+                       f'{found[:12]}…, approved {values["APPROVED_CYCLONEDDS_SHA256"][:12]}…); '
+                       + _cyclonedds_hint(uri, values['APPROVED_CYCLONEDDS_SHA256']))
+    # Domain.
+    want = values['APPROVED_DOMAIN_ID']
+    if domain_id is _DOMAIN_FROM_ENVIRONMENT:
+        raw = env.get('ROS_DOMAIN_ID', '')
+        try:
+            number = int(raw)
+        except ValueError:
+            number = None
+        if number != want:
+            bad.append(f'ROS_DOMAIN_ID {raw!r} is not the approved domain {want}')
+    elif isinstance(domain_id, bool) or not isinstance(domain_id, int) or domain_id != want:
+        bad.append(f'the process joined DDS domain {domain_id!r}, not the approved domain {want}')
+    return (head + ' | '.join(bad) + ' (vehicle_hil_approval.py; H2_TEST_CARD.md §4a)') if bad else ''
+
+
+def vehicle_hil_approval_warnings(environ=None):
+    """Approved mode only: conditions that are reported but do not refuse a start."""
+    approved, _, _ = vehicle_hil_approval()
+    env = os.environ if environ is None else environ
+    if approved and env.get('FASTRTPS_DEFAULT_PROFILES_FILE', '').strip():
+        return ['FASTRTPS_DEFAULT_PROFILES_FILE is set; it has no effect with rmw_cyclonedds_cpp, but check '
+                'why it is set on this host']
+    return []
 
 
 def _not_approved(text, problem):
@@ -162,26 +365,19 @@ def _not_approved(text, problem):
 
 
 def vehicle_hil_isolation_refusal(environ=None):
-    """Not approved: the same isolation as hil_stop_only. Approved: ROS_DOMAIN_ID must equal
-    APPROVED_DOMAIN_ID (domain match only; any further isolation policy is an open question for the
-    vehicle team, H2_REVIEW_PACKAGE.md item 1). Text, else ''."""
-    approved, approved_domain, problem = vehicle_hil_approval()
+    """Not approved: the same isolation as hil_stop_only. Approved: every approved-mode rule
+    (vehicle_hil_approved_refusal), with ROS_DOMAIN_ID as the domain. Text, else ''."""
+    approved, _, problem = vehicle_hil_approval()
     if approved:
-        env = os.environ if environ is None else environ
-        raw = env.get('ROS_DOMAIN_ID', '')
-        try:
-            number = int(raw)
-        except ValueError:
-            number = None
-        return _approved_domain_refusal(number, approved_domain, f'ROS_DOMAIN_ID {raw!r} ->')
+        return vehicle_hil_approved_refusal(environ)
     return _not_approved(hil_isolation_refusal(environ), problem)
 
 
-def vehicle_hil_domain_refusal(domain_id):
-    """The DDS domain the process actually joined, by the same rule as vehicle_hil_isolation_refusal."""
-    approved, approved_domain, problem = vehicle_hil_approval()
+def vehicle_hil_domain_refusal(domain_id, environ=None):
+    """The DDS domain the process actually joined, by the same rules as vehicle_hil_isolation_refusal."""
+    approved, _, problem = vehicle_hil_approval()
     if approved:
-        return _approved_domain_refusal(domain_id, approved_domain, 'the process joined DDS domain')
+        return vehicle_hil_approved_refusal(environ, domain_id=domain_id)
     return _not_approved(hil_domain_refusal(domain_id), problem)
 
 

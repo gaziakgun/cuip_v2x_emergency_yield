@@ -1274,123 +1274,317 @@ def test_flag_cannot_be_enabled_at_runtime():
 
 
 # ---- Vehicle approval in its own data-only file (vehicle_hil_approval.py, A2_DEPLOYMENT_PLAN.md §1a) ----
+# Approved-mode rules (H2_REVIEW_PACKAGE.md item 1, decided 2026-12-19): stage, expiry and clock, host binding,
+# ROS_LOCALHOST_ONLY, RMW, CycloneDDS inline XML by hash, and the domain.
+
+import datetime as _dt
+import sys as _sys
+import types as _types
 
 APPROVAL_FILE = os.path.join(PACKAGE, 'cuip_v2x_emergency_yield', 'vehicle_hil_approval.py')
-
-
-def test_approval_file_holds_exactly_the_allowed_literal_assignments():
-    """Structural: whatever the values, the file is exactly two literal assignments, in this order. This test
-    is not changed by the approval commit (that changes the file and test_vehicle_hil_approval.py only)."""
-    import ast
-    tree = ast.parse(open(APPROVAL_FILE).read())
-    assert [type(n) for n in tree.body] == [ast.Assign, ast.Assign]
-    names = []
-    for node in tree.body:
-        assert len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
-        assert isinstance(node.value, ast.Constant), 'literal values only'
-        names.append((node.targets[0].id, node.value.value))
-    (n1, approved), (n2, domain) = names
-    assert (n1, n2) == ('VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID')
-    assert type(approved) is bool
-    assert domain is None or (type(domain) is int and 0 <= domain <= dep.ROS_DOMAIN_ID_MAX)
-    assert not hasattr(dep, 'VEHICLE_HIL_APPROVED'), 'deployment.py must not keep its own approval value'
+XM1_XML = dep.XM1_CYCLONEDDS_REFERENCE
+XM1_MACHINE_ID = '0123456789abcdef0123456789abcdef\n'
+XM1_ENV = {'ROS_DOMAIN_ID': '5', 'ROS_LOCALHOST_ONLY': '0', 'RMW_IMPLEMENTATION': 'rmw_cyclonedds_cpp',
+           'CYCLONEDDS_URI': XM1_XML}
+XM1_APPROVAL = dict(VEHICLE_HIL_APPROVED=True, APPROVED_DOMAIN_ID=5, APPROVED_STAGE='H2',
+                    APPROVED_UNTIL='2027-01-15', APPROVED_HOSTNAME='XM1',
+                    APPROVED_MACHINE_ID_SHA256=dep.machine_id_sha256(XM1_MACHINE_ID),
+                    APPROVED_CYCLONEDDS_SHA256=dep.cyclonedds_sha256(XM1_XML))
+NOT_APPROVED = dict.fromkeys(dep.APPROVAL_FIELDS[1:], None, ) | {'VEHICLE_HIL_APPROVED': False}
 
 
 def _approval(monkeypatch, **values):
-    import sys
-    import types
-    module = types.ModuleType(dep.APPROVAL_MODULE)
+    module = _types.ModuleType(dep.APPROVAL_MODULE)
     for k, v in values.items():
         setattr(module, k, v)
-    monkeypatch.setitem(sys.modules, dep.APPROVAL_MODULE, module)
+    monkeypatch.setitem(_sys.modules, dep.APPROVAL_MODULE, module)
+
+
+def _host(monkeypatch, host='XM1', machine_id=XM1_MACHINE_ID, today=_dt.date(2027, 1, 10)):
+    def read_machine_id():
+        if isinstance(machine_id, Exception):
+            raise machine_id
+        return machine_id
+
+    def utc_today():
+        if isinstance(today, Exception):
+            raise today
+        return today
+    monkeypatch.setattr(dep, '_read_hostname', lambda: host)
+    monkeypatch.setattr(dep, '_read_machine_id', read_machine_id)
+    monkeypatch.setattr(dep, '_utc_today', utc_today)
+
+
+@pytest.fixture(autouse=True)
+def _not_approved_by_default(monkeypatch):
+    """Every test in this file sees a NOT approved approval unless it installs its own (_approval, xm1). The real
+    vehicle_hil_approval.py is read only by the structural test (from disk) and by test_vehicle_hil_approval.py,
+    so the approval commit (which changes only those values) changes no result here, on any machine."""
+    _approval(monkeypatch, **NOT_APPROVED)
+
+
+def test_this_file_does_not_depend_on_the_real_approval_values():
+    # The autouse fixture replaces the module: no file behind it, and not approved.
+    assert not hasattr(_sys.modules[dep.APPROVAL_MODULE], '__file__')
+    assert dep.vehicle_hil_approval() == (False, dict.fromkeys(dep.APPROVAL_FIELDS[1:]), '')
+
+
+@pytest.fixture
+def xm1(monkeypatch):
+    """An approved, complete XM1-like approval on an XM1-like host; tests deviate one thing."""
+    _approval(monkeypatch, **XM1_APPROVAL)
+    _host(monkeypatch)
+    return monkeypatch
+
+
+def test_approval_file_holds_exactly_the_allowed_literal_assignments():
+    """Structural: whatever the values, the file is exactly the seven allowed literal assignments, in this
+    order. This test is not changed by the approval commit (that changes the file and
+    test_vehicle_hil_approval.py only)."""
+    import ast
+    tree = ast.parse(open(APPROVAL_FILE).read())
+    assert [type(n) for n in tree.body] == [ast.Assign] * len(dep.APPROVAL_FIELDS)
+    values = {}
+    for node in tree.body:
+        assert len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+        assert isinstance(node.value, ast.Constant), 'literal values only'
+        values[node.targets[0].id] = node.value.value
+    assert tuple(values) == dep.APPROVAL_FIELDS == (
+        'VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID', 'APPROVED_STAGE', 'APPROVED_UNTIL', 'APPROVED_HOSTNAME',
+        'APPROVED_MACHINE_ID_SHA256', 'APPROVED_CYCLONEDDS_SHA256')
+    assert type(values['VEHICLE_HIL_APPROVED']) is bool
+    for name in dep.APPROVAL_FIELDS[1:]:
+        assert values[name] is None or dep._field_problem(name, values[name]) == '', name
+    assert not hasattr(dep, 'VEHICLE_HIL_APPROVED'), 'deployment.py must not keep its own approval value'
 
 
 def test_not_approved_keeps_the_isolated_bench_rule(monkeypatch):
-    _approval(monkeypatch, VEHICLE_HIL_APPROVED=False, APPROVED_DOMAIN_ID=None)
-    assert dep.vehicle_hil_approval() == (False, None, '')
-    assert dep.vehicle_hil_isolation_refusal(ISOLATED) == ''
-    assert dep.vehicle_hil_domain_refusal(150) == ''
+    _approval(monkeypatch, **NOT_APPROVED)
+    assert dep.vehicle_hil_approval() == (False, dict.fromkeys(dep.APPROVAL_FIELDS[1:]), '')
+    assert dep.vehicle_hil_isolation_refusal(ISOLATED) == '' and dep.vehicle_hil_domain_refusal(150) == ''
     for domain in (5, None, 0, 127, 233, True):
         assert dep.vehicle_hil_domain_refusal(domain)
-    assert dep.vehicle_hil_isolation_refusal({'ROS_LOCALHOST_ONLY': '1', 'ROS_DOMAIN_ID': '5'})
-    # A domain value without approval changes nothing.
-    _approval(monkeypatch, VEHICLE_HIL_APPROVED=False, APPROVED_DOMAIN_ID=5)
-    assert dep.vehicle_hil_domain_refusal(5) and dep.vehicle_hil_domain_refusal(150) == ''
+    assert dep.vehicle_hil_isolation_refusal(XM1_ENV)
+    # Values without approval change nothing, even XM1's.
+    _approval(monkeypatch, **dict(XM1_APPROVAL, VEHICLE_HIL_APPROVED=False))
+    _host(monkeypatch)
+    assert dep.vehicle_hil_isolation_refusal(XM1_ENV) and dep.vehicle_hil_domain_refusal(5)
+    assert dep.vehicle_hil_domain_refusal(150) == '' and dep.vehicle_hil_approval_warnings(XM1_ENV) == []
 
 
-def test_approved_runs_only_in_the_approved_domain(monkeypatch):
-    _approval(monkeypatch, VEHICLE_HIL_APPROVED=True, APPROVED_DOMAIN_ID=5)
-    assert dep.vehicle_hil_approval() == (True, 5, '')
-    assert dep.vehicle_hil_domain_refusal(5) == ''
-    assert dep.vehicle_hil_isolation_refusal({'ROS_DOMAIN_ID': '5'}) == ''
-    for domain in (150, 4, 0, None, True, '5', 5.0):
-        assert 'approved domain 5' in dep.vehicle_hil_domain_refusal(domain), domain
-    for env in ({}, {'ROS_DOMAIN_ID': ''}, {'ROS_DOMAIN_ID': 'x'}, ISOLATED, {'ROS_DOMAIN_ID': '6'}):
-        assert 'approved domain 5' in dep.vehicle_hil_isolation_refusal(env), env
-    # The profile invariants still apply in the approved domain, and pass for the reviewed profile.
+def test_all_rules_pass_with_xm1_values(xm1):
+    assert dep.vehicle_hil_approval() == (True, {k: v for k, v in XM1_APPROVAL.items()
+                                                 if k != 'VEHICLE_HIL_APPROVED'}, '')
+    assert dep.vehicle_hil_approved_refusal(XM1_ENV) == ''
+    assert dep.vehicle_hil_isolation_refusal(XM1_ENV) == ''
+    assert dep.vehicle_hil_domain_refusal(5, XM1_ENV) == ''
+    assert dep.vehicle_hil_isolation_refusal({k: v for k, v in XM1_ENV.items() if k != 'ROS_LOCALHOST_ONLY'}) == ''
     params, flat = profile_params()
-    env5 = {'ROS_DOMAIN_ID': '5'}
-    assert dep.vehicle_hil_refusal(flat, env5) == '' and dep.supervisor_vehicle_hil_refusal(flat, env5) == ''
-    assert dep.deployment_profile_refusal(flat, env5) == ''
-    assert 'stop_service' in dep.vehicle_hil_refusal(dict(flat, stop_service='/x'), env5)
-    assert dep.vehicle_hil_refusal(flat, ISOLATED) != ''
-    # Bench-only overrides stay bench-only in the approved domain.
+    assert dep.vehicle_hil_refusal(flat, XM1_ENV) == '' and dep.supervisor_vehicle_hil_refusal(flat, XM1_ENV) == ''
+    assert dep.deployment_profile_refusal(flat, XM1_ENV) == ''
+    # The profile invariants still apply, and bench-only overrides stay bench-only.
+    assert 'stop_service' in dep.vehicle_hil_refusal(dict(flat, stop_service='/x'), XM1_ENV)
     bench = dict(flat, **{'h2.max_speed_mps': 3.0, 'h2.bench_override': True})
-    assert dep.vehicle_hil_refusal(bench, env5) != ''
+    assert dep.vehicle_hil_refusal(bench, XM1_ENV) != ''
+    assert dep.vehicle_hil_refusal(dict(flat, **{'status.detail_enabled': True}), XM1_ENV) != ''
+    # The approval date itself is still valid; the bench environment is not.
+    _host(xm1, today=_dt.date(2027, 1, 15))
+    assert dep.vehicle_hil_approved_refusal(XM1_ENV) == ''
+    assert 'ROS_DOMAIN_ID' in dep.vehicle_hil_isolation_refusal(dict(XM1_ENV, ROS_DOMAIN_ID='150'))
 
 
-def test_approved_without_a_domain_refuses_every_domain(monkeypatch):
-    _approval(monkeypatch, VEHICLE_HIL_APPROVED=True, APPROVED_DOMAIN_ID=None)
-    assert dep.vehicle_hil_approval() == (True, None, '')
-    for domain in (5, 150, 0, None):
-        assert 'without APPROVED_DOMAIN_ID' in dep.vehicle_hil_domain_refusal(domain)
-    for env in (ISOLATED, {'ROS_DOMAIN_ID': '5'}, {}):
-        assert 'without APPROVED_DOMAIN_ID' in dep.vehicle_hil_isolation_refusal(env)
+def test_cyclonedds_normalization_is_whitespace_only():
+    messy = '  ' + XM1_XML.replace('><', '>\n\t <').replace(' max=', '   max=') + '\n'
+    assert dep.normalize_cyclonedds_xml(messy) == XM1_XML
+    assert dep.cyclonedds_sha256(messy) == dep.cyclonedds_sha256(XM1_XML)
+    assert dep.cyclonedds_sha256(XM1_XML.replace('enp3s0f3', 'ENP3S0F3')) != dep.cyclonedds_sha256(XM1_XML)
+    assert dep.machine_id_sha256('ab cd\n') == dep.machine_id_sha256('abcd')
 
 
-@pytest.mark.parametrize('values', [
-    {},                                                          # both missing
-    {'APPROVED_DOMAIN_ID': 5},                                   # flag missing
-    {'VEHICLE_HIL_APPROVED': 'True', 'APPROVED_DOMAIN_ID': 5},
-    {'VEHICLE_HIL_APPROVED': 1, 'APPROVED_DOMAIN_ID': 5},
-    {'VEHICLE_HIL_APPROVED': None, 'APPROVED_DOMAIN_ID': 5},
-    {'VEHICLE_HIL_APPROVED': True},                              # domain missing
-    {'VEHICLE_HIL_APPROVED': True, 'APPROVED_DOMAIN_ID': '5'},
-    {'VEHICLE_HIL_APPROVED': True, 'APPROVED_DOMAIN_ID': 5.0},
-    {'VEHICLE_HIL_APPROVED': True, 'APPROVED_DOMAIN_ID': True},
-    {'VEHICLE_HIL_APPROVED': True, 'APPROVED_DOMAIN_ID': -1},
-    {'VEHICLE_HIL_APPROVED': True, 'APPROVED_DOMAIN_ID': 233},
-    {'VEHICLE_HIL_APPROVED': True, 'APPROVED_DOMAIN_ID': [5]},
-])
-def test_malformed_approval_fails_closed(monkeypatch, values):
-    _approval(monkeypatch, **values)
-    approved, domain, problem = dep.vehicle_hil_approval()
-    assert (approved, domain) == (False, None) and 'not approved' in problem
-    for refusal in (dep.vehicle_hil_domain_refusal(5),
-                    dep.vehicle_hil_isolation_refusal({'ROS_DOMAIN_ID': '5'})):
-        assert refusal and problem in refusal and dep.VEHICLE_HIL_REVIEW_NOTE in refusal
+def test_reformatted_cyclonedds_xml_still_passes(xm1):
+    messy = XM1_XML.replace('><', '>\n    <')
+    assert dep.vehicle_hil_approved_refusal(dict(XM1_ENV, CYCLONEDDS_URI=messy)) == ''
+
+
+ENV_DEVIATIONS = [
+    ({'ROS_LOCALHOST_ONLY': '1'}, 'ROS_LOCALHOST_ONLY=1 refused: domain 5 spans XM1 and the control computer; '
+                                  'localhost-only would hide the Raptor reports'),
+    ({'CYCLONEDDS_URI': None}, 'CYCLONEDDS_URI is unset or empty'),
+    ({'CYCLONEDDS_URI': '   '}, 'CYCLONEDDS_URI is unset or empty'),
+    ({'CYCLONEDDS_URI': 'file:///etc/cyclonedds.xml'}, 'CYCLONEDDS_URI is a file path or URI'),
+    ({'CYCLONEDDS_URI': '/etc/cyclonedds.xml'}, 'CYCLONEDDS_URI is a file path or URI'),
+    ({'CYCLONEDDS_URI': 'CycloneDDS'}, 'CYCLONEDDS_URI is not inline XML'),
+    ({'CYCLONEDDS_URI': XM1_XML.replace('enp3s0f3', 'eth0')},
+     "NetworkInterface expected ['enp3s0f3'] found ['eth0']"),
+    ({'CYCLONEDDS_URI': XM1_XML.replace('1400B', '8000B')}, "FragmentSize expected ['1400B'] found ['8000B']"),
+    ({'CYCLONEDDS_URI': XM1_XML.replace('<Domain>', '<Domain id="any">')},
+     'none in NetworkInterface, FragmentSize or socket buffers'),
+    ({'RMW_IMPLEMENTATION': None}, 'unset defaults to Fast DDS, which silently ignores CYCLONEDDS_URI'),
+    ({'RMW_IMPLEMENTATION': 'rmw_fastrtps_cpp'}, "RMW_IMPLEMENTATION must be exactly rmw_cyclonedds_cpp (got 'rmw_fastrtps_cpp')"),
+    ({'ROS_DOMAIN_ID': '6'}, "ROS_DOMAIN_ID '6' is not the approved domain 5"),
+    ({'ROS_DOMAIN_ID': None}, "ROS_DOMAIN_ID '' is not the approved domain 5"),
+]
+
+
+@pytest.mark.parametrize('change,expected', ENV_DEVIATIONS)
+def test_each_environment_deviation_refuses(xm1, change, expected):
+    env = dict(XM1_ENV)
+    for k, v in change.items():
+        if v is None:
+            env.pop(k)
+        else:
+            env[k] = v
+    refusal = dep.vehicle_hil_isolation_refusal(env)
+    assert expected in refusal, refusal
+    assert refusal.startswith("deployment profile 'vehicle_hil_stop_only' refuses to start (approved mode): ")
+    assert ' | ' not in refusal, 'exactly one reason'
+
+
+HOST_DEVIATIONS = [
+    ({'host': 'ri-eric'}, 'this approval is for XM1, running on ri-eric'),
+    ({'machine_id': 'ffffffffffffffffffffffffffffffff\n'}, 'this approval is for the machine of XM1 (machine-id sha256'),
+    ({'machine_id': FileNotFoundError(2, 'missing')}, '/etc/machine-id unreadable (FileNotFoundError)'),
+    ({'today': _dt.date(2027, 1, 16)}, 'approval expired: APPROVED_UNTIL 2027-01-15, today (UTC) 2027-01-16'),
+    ({'today': _dt.date(2026, 12, 18)}, 'clock not trustworthy: UTC date 2026-12-18 is before 2026-12-19'),
+    ({'today': _dt.date(2028, 1, 16)}, 'clock not trustworthy: UTC date 2028-01-16 is more than 365 days after'),
+    ({'today': RuntimeError('no clock')}, 'clock not trustworthy: the UTC date could not be read'),
+]
+
+
+@pytest.mark.parametrize('change,expected', HOST_DEVIATIONS)
+def test_each_host_or_clock_deviation_refuses(xm1, change, expected):
+    _host(xm1, **change)
+    for refusal in (dep.vehicle_hil_isolation_refusal(XM1_ENV), dep.vehicle_hil_domain_refusal(5, XM1_ENV)):
+        assert expected in refusal, refusal
+
+
+def test_expiry_boundary_and_one_year_window(xm1):
+    _host(xm1, today=_dt.date(2028, 1, 15))          # exactly 365 days after: expired, clock still plausible
+    assert 'approval expired' in dep.vehicle_hil_approved_refusal(XM1_ENV)
+    _host(xm1, today=_dt.date(2026, 12, 19))         # the floor itself is plausible
+    assert dep.vehicle_hil_approved_refusal(XM1_ENV) == ''
+
+
+@pytest.mark.parametrize('stage', ['H2b', 'H3', 'h2', 'H2 '.strip() + 'x'])
+def test_only_stage_h2_starts_this_profile(xm1, stage):
+    _approval(xm1, **dict(XM1_APPROVAL, APPROVED_STAGE=stage))
+    assert f"this profile accepts only APPROVED_STAGE 'H2' (the approval is for {stage!r})" in \
+        dep.vehicle_hil_isolation_refusal(XM1_ENV)
+
+
+@pytest.mark.parametrize('domain', [6, 150, None, True, '5', 5.0])
+def test_joined_domain_must_be_the_approved_one(xm1, domain):
+    assert f'the process joined DDS domain {domain!r}, not the approved domain 5' in \
+        dep.vehicle_hil_domain_refusal(domain, XM1_ENV)
+
+
+def test_approved_values_other_than_xm1_need_their_own_host(xm1):
+    _approval(xm1, **dict(XM1_APPROVAL, APPROVED_DOMAIN_ID=7))
+    refusal = dep.vehicle_hil_isolation_refusal(XM1_ENV)
+    assert "ROS_DOMAIN_ID '5' is not the approved domain 7" in refusal
+    assert dep.vehicle_hil_isolation_refusal(dict(XM1_ENV, ROS_DOMAIN_ID='7')) == ''
+
+
+def test_fastrtps_profiles_file_warns_only(xm1):
+    env = dict(XM1_ENV, FASTRTPS_DEFAULT_PROFILES_FILE='/opt/fastdds.xml')
+    assert dep.vehicle_hil_isolation_refusal(env) == ''
+    assert dep.vehicle_hil_approval_warnings(env) and 'FASTRTPS_DEFAULT_PROFILES_FILE' in dep.vehicle_hil_approval_warnings(env)[0]
+    assert dep.vehicle_hil_approval_warnings(XM1_ENV) == []
+
+
+@pytest.mark.parametrize('field', dep.APPROVAL_FIELDS[1:])
+def test_approved_with_an_unset_value_refuses_every_start(xm1, field):
+    _approval(xm1, **dict(XM1_APPROVAL, **{field: None}))
+    approved, values, problem = dep.vehicle_hil_approval()
+    assert approved is True and values[field] is None and problem == ''
+    for refusal in (dep.vehicle_hil_isolation_refusal(XM1_ENV), dep.vehicle_hil_isolation_refusal(ISOLATED),
+                    dep.vehicle_hil_domain_refusal(5, XM1_ENV), dep.vehicle_hil_domain_refusal(150, ISOLATED)):
+        assert f'approved with unset {field}' in refusal and 'every start is refused' in refusal
+
+
+@pytest.mark.parametrize('field', dep.APPROVAL_FIELDS)
+def test_missing_field_fails_closed(xm1, field):
+    _approval(xm1, **{k: v for k, v in XM1_APPROVAL.items() if k != field})
+    approved, values, problem = dep.vehicle_hil_approval()
+    assert (approved, values) == (False, {}) and f'lacks {field}' in problem
+    assert problem in dep.vehicle_hil_isolation_refusal(XM1_ENV)
+    assert dep.vehicle_hil_isolation_refusal(ISOLATED) == '' and dep.vehicle_hil_domain_refusal(150) == ''
+
+
+WRONG_TYPES = [
+    ('VEHICLE_HIL_APPROVED', v) for v in ('True', 1, None, 0)] + [
+    ('APPROVED_DOMAIN_ID', v) for v in ('5', 5.0, True, -1, 233, [5])] + [
+    ('APPROVED_STAGE', v) for v in ('', 2, ' H2', b'H2')] + [
+    ('APPROVED_UNTIL', v) for v in ('2027-1-15', '2027-02-30', '15.01.2027', 20270115, '2027-01-15T00:00',
+                                    _dt.date(2027, 1, 15))] + [
+    ('APPROVED_HOSTNAME', v) for v in ('', 'XM1\n', 5)] + [
+    (name, v) for name in ('APPROVED_MACHINE_ID_SHA256', 'APPROVED_CYCLONEDDS_SHA256')
+    for v in ('abc', 'A' * 64, 'g' * 64, 'a' * 63, 'a' * 65, 1)]
+
+
+@pytest.mark.parametrize('field,value', WRONG_TYPES)
+def test_wrong_type_fails_closed(xm1, field, value):
+    _approval(xm1, **dict(XM1_APPROVAL, **{field: value}))
+    approved, values, problem = dep.vehicle_hil_approval()
+    assert (approved, values) == (False, {}) and field in problem and problem.endswith('not approved')
+    refusal = dep.vehicle_hil_isolation_refusal(XM1_ENV)
+    assert refusal and problem in refusal and dep.VEHICLE_HIL_REVIEW_NOTE in refusal
+    assert dep.vehicle_hil_domain_refusal(5, XM1_ENV)
     # Not approved means the isolated bench rule, which is unaffected.
     assert dep.vehicle_hil_domain_refusal(150) == '' and dep.vehicle_hil_isolation_refusal(ISOLATED) == ''
 
 
 @pytest.mark.parametrize('how', ['blocked', 'absent'])
 def test_missing_approval_module_fails_closed(monkeypatch, how):
-    import sys
     if how == 'blocked':
-        monkeypatch.setitem(sys.modules, dep.APPROVAL_MODULE, None)      # import raises ImportError
+        monkeypatch.setitem(_sys.modules, dep.APPROVAL_MODULE, None)      # import raises ImportError
     else:
         monkeypatch.setattr(dep, 'APPROVAL_MODULE', 'cuip_v2x_emergency_yield.no_such_approval_module')
-    approved, domain, problem = dep.vehicle_hil_approval()
-    assert (approved, domain) == (False, None) and 'unavailable' in problem
+    approved, values, problem = dep.vehicle_hil_approval()
+    assert (approved, values) == (False, {}) and 'unavailable' in problem
     assert problem in dep.vehicle_hil_domain_refusal(5)
     assert dep.vehicle_hil_domain_refusal(150) == ''
 
 
 def test_approval_module_that_raises_on_import_fails_closed(monkeypatch, tmp_path):
-    import sys
     (tmp_path / 'broken_approval_mod.py').write_text('raise RuntimeError("boom")\n')
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.delitem(sys.modules, 'broken_approval_mod', raising=False)
+    monkeypatch.delitem(_sys.modules, 'broken_approval_mod', raising=False)
     monkeypatch.setattr(dep, 'APPROVAL_MODULE', 'broken_approval_mod')
-    approved, domain, problem = dep.vehicle_hil_approval()
-    assert (approved, domain) == (False, None) and 'RuntimeError' in problem
+    approved, values, problem = dep.vehicle_hil_approval()
+    assert (approved, values) == (False, {}) and 'RuntimeError' in problem
+
+
+def test_approval_values_helper_prints_the_hashes_and_checks(xm1, capsys):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('approval_values_tool',
+                                                  os.path.join(PACKAGE, 'tools', 'vehicle_hil_approval_values.py'))
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    for k in ('FASTRTPS_DEFAULT_PROFILES_FILE',):
+        xm1.delenv(k, raising=False)
+    for k, v in XM1_ENV.items():
+        xm1.setenv(k, v)
+    assert tool.main(['--check', '--until', '2027-01-15']) == 0
+    out = capsys.readouterr().out
+    assert XM1_APPROVAL['APPROVED_MACHINE_ID_SHA256'] in out and XM1_APPROVAL['APPROVED_CYCLONEDDS_SHA256'] in out
+    assert 'hostname:                    XM1' in out and 'equals the XM1 reference' in out
+    assert "APPROVED_UNTIL = '2027-01-15'" in out and 'all approved-mode rules pass' in out
+    xm1.setenv('ROS_LOCALHOST_ONLY', '1')
+    assert tool.main(['--check']) == 1 and 'hide the Raptor reports' in capsys.readouterr().out
+
+
+def test_several_failures_are_all_reported(xm1):
+    _host(xm1, host='ri-eric', today=_dt.date(2027, 2, 1))
+    refusal = dep.vehicle_hil_isolation_refusal(dict(XM1_ENV, ROS_LOCALHOST_ONLY='1', RMW_IMPLEMENTATION=''))
+    reasons = refusal.split(' | ')
+    assert len(reasons) == 4, refusal       # the machine-id still matches: only the hostname differs
+    for text in ('approval expired', 'running on ri-eric', 'ROS_LOCALHOST_ONLY=1', 'RMW_IMPLEMENTATION'):
+        assert text in refusal
+    assert 'machine-id' not in refusal
+
+
+def test_approval_warnings_are_reported_by_every_vehicle_participant():
+    for name in ('emergency_yield_node.py', 'yield_supervisor.py', 'hil_test_station.py'):
+        text = open(os.path.join(PACKAGE, 'cuip_v2x_emergency_yield', name)).read()
+        assert 'vehicle_hil_approval_warnings(' in text, name

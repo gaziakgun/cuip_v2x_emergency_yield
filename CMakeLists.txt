@@ -15,6 +15,7 @@ install(PROGRAMS
   scripts/reset_stop
   scripts/hil_test_station
   scripts/yield_supervisor
+  tools/vehicle_hil_approval_values.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
