@@ -699,7 +699,8 @@ def test_profile_file_is_new_and_marked_for_review():
     text = open(os.path.join(PACKAGE, 'config', 'vehicle_hil_stop_only.yaml')).read()
     assert 'REQUIRES VEHICLE TEAM REVIEW — not deployable until approved' in text
     assert 'OUT OF SCOPE' in text and 'not preclude' in text
-    assert dep.VEHICLE_HIL_APPROVED is False
+    # The signed profile states no current approval value (the approval lives in its own file).
+    assert 'VEHICLE_HIL_APPROVED' not in text and 'vehicle_hil_approval.py' in text
 
 
 def test_profile_passes_its_invariants_on_an_isolated_bench_only():
@@ -1270,3 +1271,126 @@ def test_flag_cannot_be_enabled_at_runtime():
     assert result.successful is False and 'hil_trigger_without_autonomous' in log.lines[0]
     node_src = open(os.path.join(PACKAGE, 'cuip_v2x_emergency_yield', 'emergency_yield_node.py')).read()
     assert "reject_parameter_updates(self, 'the emergency yield node')" in node_src
+
+
+# ---- Vehicle approval in its own data-only file (vehicle_hil_approval.py, A2_DEPLOYMENT_PLAN.md §1a) ----
+
+APPROVAL_FILE = os.path.join(PACKAGE, 'cuip_v2x_emergency_yield', 'vehicle_hil_approval.py')
+
+
+def test_approval_file_holds_exactly_the_allowed_literal_assignments():
+    """Structural: whatever the values, the file is exactly two literal assignments, in this order. This test
+    is not changed by the approval commit (that changes the file and test_vehicle_hil_approval.py only)."""
+    import ast
+    tree = ast.parse(open(APPROVAL_FILE).read())
+    assert [type(n) for n in tree.body] == [ast.Assign, ast.Assign]
+    names = []
+    for node in tree.body:
+        assert len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+        assert isinstance(node.value, ast.Constant), 'literal values only'
+        names.append((node.targets[0].id, node.value.value))
+    (n1, approved), (n2, domain) = names
+    assert (n1, n2) == ('VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID')
+    assert type(approved) is bool
+    assert domain is None or (type(domain) is int and 0 <= domain <= dep.ROS_DOMAIN_ID_MAX)
+    assert not hasattr(dep, 'VEHICLE_HIL_APPROVED'), 'deployment.py must not keep its own approval value'
+
+
+def _approval(monkeypatch, **values):
+    import sys
+    import types
+    module = types.ModuleType(dep.APPROVAL_MODULE)
+    for k, v in values.items():
+        setattr(module, k, v)
+    monkeypatch.setitem(sys.modules, dep.APPROVAL_MODULE, module)
+
+
+def test_not_approved_keeps_the_isolated_bench_rule(monkeypatch):
+    _approval(monkeypatch, VEHICLE_HIL_APPROVED=False, APPROVED_DOMAIN_ID=None)
+    assert dep.vehicle_hil_approval() == (False, None, '')
+    assert dep.vehicle_hil_isolation_refusal(ISOLATED) == ''
+    assert dep.vehicle_hil_domain_refusal(150) == ''
+    for domain in (5, None, 0, 127, 233, True):
+        assert dep.vehicle_hil_domain_refusal(domain)
+    assert dep.vehicle_hil_isolation_refusal({'ROS_LOCALHOST_ONLY': '1', 'ROS_DOMAIN_ID': '5'})
+    # A domain value without approval changes nothing.
+    _approval(monkeypatch, VEHICLE_HIL_APPROVED=False, APPROVED_DOMAIN_ID=5)
+    assert dep.vehicle_hil_domain_refusal(5) and dep.vehicle_hil_domain_refusal(150) == ''
+
+
+def test_approved_runs_only_in_the_approved_domain(monkeypatch):
+    _approval(monkeypatch, VEHICLE_HIL_APPROVED=True, APPROVED_DOMAIN_ID=5)
+    assert dep.vehicle_hil_approval() == (True, 5, '')
+    assert dep.vehicle_hil_domain_refusal(5) == ''
+    assert dep.vehicle_hil_isolation_refusal({'ROS_DOMAIN_ID': '5'}) == ''
+    for domain in (150, 4, 0, None, True, '5', 5.0):
+        assert 'approved domain 5' in dep.vehicle_hil_domain_refusal(domain), domain
+    for env in ({}, {'ROS_DOMAIN_ID': ''}, {'ROS_DOMAIN_ID': 'x'}, ISOLATED, {'ROS_DOMAIN_ID': '6'}):
+        assert 'approved domain 5' in dep.vehicle_hil_isolation_refusal(env), env
+    # The profile invariants still apply in the approved domain, and pass for the reviewed profile.
+    params, flat = profile_params()
+    env5 = {'ROS_DOMAIN_ID': '5'}
+    assert dep.vehicle_hil_refusal(flat, env5) == '' and dep.supervisor_vehicle_hil_refusal(flat, env5) == ''
+    assert dep.deployment_profile_refusal(flat, env5) == ''
+    assert 'stop_service' in dep.vehicle_hil_refusal(dict(flat, stop_service='/x'), env5)
+    assert dep.vehicle_hil_refusal(flat, ISOLATED) != ''
+    # Bench-only overrides stay bench-only in the approved domain.
+    bench = dict(flat, **{'h2.max_speed_mps': 3.0, 'h2.bench_override': True})
+    assert dep.vehicle_hil_refusal(bench, env5) != ''
+
+
+def test_approved_without_a_domain_refuses_every_domain(monkeypatch):
+    _approval(monkeypatch, VEHICLE_HIL_APPROVED=True, APPROVED_DOMAIN_ID=None)
+    assert dep.vehicle_hil_approval() == (True, None, '')
+    for domain in (5, 150, 0, None):
+        assert 'without APPROVED_DOMAIN_ID' in dep.vehicle_hil_domain_refusal(domain)
+    for env in (ISOLATED, {'ROS_DOMAIN_ID': '5'}, {}):
+        assert 'without APPROVED_DOMAIN_ID' in dep.vehicle_hil_isolation_refusal(env)
+
+
+@pytest.mark.parametrize('values', [
+    {},                                                          # both missing
+    {'APPROVED_DOMAIN_ID': 5},                                   # flag missing
+    {'VEHICLE_HIL_APPROVED': 'True', 'APPROVED_DOMAIN_ID': 5},
+    {'VEHICLE_HIL_APPROVED': 1, 'APPROVED_DOMAIN_ID': 5},
+    {'VEHICLE_HIL_APPROVED': None, 'APPROVED_DOMAIN_ID': 5},
+    {'VEHICLE_HIL_APPROVED': True},                              # domain missing
+    {'VEHICLE_HIL_APPROVED': True, 'APPROVED_DOMAIN_ID': '5'},
+    {'VEHICLE_HIL_APPROVED': True, 'APPROVED_DOMAIN_ID': 5.0},
+    {'VEHICLE_HIL_APPROVED': True, 'APPROVED_DOMAIN_ID': True},
+    {'VEHICLE_HIL_APPROVED': True, 'APPROVED_DOMAIN_ID': -1},
+    {'VEHICLE_HIL_APPROVED': True, 'APPROVED_DOMAIN_ID': 233},
+    {'VEHICLE_HIL_APPROVED': True, 'APPROVED_DOMAIN_ID': [5]},
+])
+def test_malformed_approval_fails_closed(monkeypatch, values):
+    _approval(monkeypatch, **values)
+    approved, domain, problem = dep.vehicle_hil_approval()
+    assert (approved, domain) == (False, None) and 'not approved' in problem
+    for refusal in (dep.vehicle_hil_domain_refusal(5),
+                    dep.vehicle_hil_isolation_refusal({'ROS_DOMAIN_ID': '5'})):
+        assert refusal and problem in refusal and dep.VEHICLE_HIL_REVIEW_NOTE in refusal
+    # Not approved means the isolated bench rule, which is unaffected.
+    assert dep.vehicle_hil_domain_refusal(150) == '' and dep.vehicle_hil_isolation_refusal(ISOLATED) == ''
+
+
+@pytest.mark.parametrize('how', ['blocked', 'absent'])
+def test_missing_approval_module_fails_closed(monkeypatch, how):
+    import sys
+    if how == 'blocked':
+        monkeypatch.setitem(sys.modules, dep.APPROVAL_MODULE, None)      # import raises ImportError
+    else:
+        monkeypatch.setattr(dep, 'APPROVAL_MODULE', 'cuip_v2x_emergency_yield.no_such_approval_module')
+    approved, domain, problem = dep.vehicle_hil_approval()
+    assert (approved, domain) == (False, None) and 'unavailable' in problem
+    assert problem in dep.vehicle_hil_domain_refusal(5)
+    assert dep.vehicle_hil_domain_refusal(150) == ''
+
+
+def test_approval_module_that_raises_on_import_fails_closed(monkeypatch, tmp_path):
+    import sys
+    (tmp_path / 'broken_approval_mod.py').write_text('raise RuntimeError("boom")\n')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, 'broken_approval_mod', raising=False)
+    monkeypatch.setattr(dep, 'APPROVAL_MODULE', 'broken_approval_mod')
+    approved, domain, problem = dep.vehicle_hil_approval()
+    assert (approved, domain) == (False, None) and 'RuntimeError' in problem

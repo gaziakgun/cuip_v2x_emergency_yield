@@ -1,7 +1,7 @@
 """Architecture C safety functions for the vehicle_hil_stop_only profile (pure; no ROS imports).
 
 EXPERIMENTAL (branch feature/arch-c-native). REQUIRES VEHICLE TEAM REVIEW — not deployable until
-approved (deployment.VEHICLE_HIL_APPROVED). Every function here is OFF unless its parameter enables
+approved (vehicle_hil_approval.py). Every function here is OFF unless its parameter enables
 it; only config/vehicle_hil_stop_only.yaml enables them, so every existing profile keeps its
 behaviour.
 

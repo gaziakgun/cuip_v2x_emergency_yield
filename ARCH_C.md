@@ -1,8 +1,11 @@
 # Architecture C: native stop-only research layout (EXPERIMENTAL)
 
 **REQUIRES VEHICLE TEAM REVIEW — not deployable until approved.**
-`deployment.VEHICLE_HIL_APPROVED` is `False`. Until a reviewed change sets it, the profile refuses anything
-except an isolated localhost bench domain in [128, 232]. That is the same isolation as `hil_stop_only`.
+The approval lives in its own data-only file, `vehicle_hil_approval.py` (`VEHICLE_HIL_APPROVED = False`,
+`APPROVED_DOMAIN_ID = None`). Not approved, the profile refuses anything except an isolated localhost bench
+domain in [128, 232], the same isolation as `hil_stop_only`. Approved, it runs only in `APPROVED_DOMAIN_ID`
+(domain match only); approved without a domain refuses every domain; a missing or malformed file is not
+approved. Only the separate, reviewed approval commit changes that file (A2_DEPLOYMENT_PLAN.md §1a).
 
 - Branch: `feature/arch-c-native`, from 7bccd21. Local only.
 - Decision: ADOPT C for research testing, conditional on Y1/Y2/Y6 being implemented and bench-validated.
@@ -234,7 +237,7 @@ Nothing here authorizes a vehicle test.
 |---|---|---|---|
 | H0 | Read-only XM1 review | none | Done; baseline frozen 2026-12-14 (F6, D1/D3 open). 2026-12-19 follow-up (XM1_DBW_FINDINGS.md): GATE_MANUAL_MODE.md Q1, Q2, Q4 answered, Q3 partly (H2b); N3 resolved; D1 and D3 confirmed in the code; D12 and D13 found |
 | H1 / H1b | Bench validation on the development machine (real gate, simulated plant); C campaign and MATRIX.md | none | Done on the bench |
-| **H2** | **Software integration** on the real gate in domain 5. The vehicle is in park with **the DBW not enabled** (three Raptor report `enabled` flags; arming refused and new stops blocked otherwise by the coordinator's DBW interlock; shown by the station and observer) and Autoware not engaged; HIL integration mode (`hil_trigger_without_autonomous`); every stop cleared by R1/R2 | **none, code-verified while the DBW is disabled (Q1)** | Card H2_TEST_CARD.md (draft, rev 2026-12-19e); not approved |
+| **H2** | **Software integration** on the real gate in domain 5. The vehicle is in park with **the DBW not enabled** (three Raptor report `enabled` flags; arming refused and new stops blocked otherwise by the coordinator's DBW interlock; shown by the station and observer) and Autoware not engaged; HIL integration mode (`hil_trigger_without_autonomous`); every stop cleared by R1/R2 | **none, code-verified while the DBW is disabled (Q1)** | Card H2_TEST_CARD.md (draft, rev 2026-12-19f); not approved |
 | **H2b** | **Physical brake effect** of a stop: closed area, very low speed, safety driver, coordinated with the vehicle team. Part 1: a normal Autoware stop (D1 reference). Part 2: our stop | yes: creep speed only | Outline below. Documentation only; nothing implemented |
 | H3 | First controlled physical encounter (ambulance from behind) at low speed on a closed course, including the operator-confirmed automatic release path | yes | Not started. **Hard blocker beyond creep speed: D3 + D12** (§8.2). Also needs a separate moving profile (not made), F11 (§6) and trigger margins re-derived from the H2b deceleration measurement (D1) |
 

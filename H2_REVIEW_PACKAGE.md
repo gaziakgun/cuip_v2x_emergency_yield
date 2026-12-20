@@ -16,12 +16,21 @@ Sign every item **1–6** before an H2 session. The N-items in §7 must be close
 
 ## 1. The profile `vehicle_hil_stop_only`
 
-- **Paths:** `config/vehicle_hil_stop_only.yaml` (sha256 `e82f3877…7103b`) and
-  `launch/vehicle_hil_stop_only.launch.py` (sha256 `24d34121…be0fc`). Last changed in 35af4ab. History:
-  989be2c, 3258337, 11e72a6, f8c0cf6, b0febde, 35af4ab.
-- **Full SHA-256** (checked after install, `A2_DEPLOYMENT_PLAN.md` §3):
-  - `e82f38778891f74a7e13568f84f486b1aedba136e9294c05c231015360c7103b  config/vehicle_hil_stop_only.yaml`
-  - `24d34121f61aabbd40d296e95073466dc497e9d60eeb42ace29009f4e22be0fc  launch/vehicle_hil_stop_only.launch.py`
+- **Paths:**
+  - `config/vehicle_hil_stop_only.yaml`. History: 989be2c, 3258337, 11e72a6, f8c0cf6, b0febde, 35af4ab; its
+    header comment was reworded in the review-baseline commit so that the signed file states no approval value.
+  - `launch/vehicle_hil_stop_only.launch.py`, last changed in 35af4ab.
+  - `cuip_v2x_emergency_yield/deployment.py`: the profile's start rules (isolation, the approved-domain rule,
+    the invariants). Signed because it holds the gate logic; it holds no approval value.
+- **Full SHA-256 of the installed files** (checked after install, `A2_DEPLOYMENT_PLAN.md` §3; paths relative
+  to `install/cuip_v2x_emergency_yield`):
+  - `54ca216929008045d839baffd7ae342d9633a052d2e30753a4077eae3ae82881  share/cuip_v2x_emergency_yield/config/vehicle_hil_stop_only.yaml`
+  - `24d34121f61aabbd40d296e95073466dc497e9d60eeb42ace29009f4e22be0fc  share/cuip_v2x_emergency_yield/launch/vehicle_hil_stop_only.launch.py`
+  - `a387bb52c37c1998542a2761c6729b212e9db800a958b45cdf65e0fdcc41b860  local/lib/python3.10/dist-packages/cuip_v2x_emergency_yield/deployment.py`
+- **Not covered by these hashes:** `cuip_v2x_emergency_yield/vehicle_hil_approval.py`, the approval itself. It
+  is data only (`VEHICLE_HIL_APPROVED`, `APPROVED_DOMAIN_ID`) and is hashed and signed separately in the
+  approval step (`A2_DEPLOYMENT_PLAN.md` §1a). As shipped here it is not approved (sha256
+  `46f959ccd3bc3f64728b3aba30dc129d511bece040dbf6e192c865dfac5b9b9c`).
 - **Summary:** a new, separate profile; no existing profile is changed (test `test_existing_profiles_are_unchanged`).
   - **Authority:** `set_stop` only. No velocity limit, route, lateral motion or pull-over.
   - **Inputs:** only `/v2x_hil/*` with the reserved synthetic station `0xF0000001`.
@@ -34,14 +43,30 @@ Sign every item **1–6** before an H2 session. The N-items in §7 must be close
   - **DBW interlock:** arming refused unless the three Raptor reports show the DBW verified disabled (0.5 s max
     age). While armed, a DBW that is not disabled blocks new stops and every release, including the operator's
     R1. Protective stops are never blocked, and nothing is disarmed or removed automatically.
-  - **Launch:** refuses without `authorize_hil:=vehicle_hil_stop_only`, outside its invariants, and outside an
-    isolated bench domain while `deployment.VEHICLE_HIL_APPROVED` is `False`.
+  - **Launch:** refuses without `authorize_hil:=vehicle_hil_stop_only` and outside its invariants.
+  - **Where it may run** (`deployment.py`, values from `vehicle_hil_approval.py`; the launch, the coordinator,
+    the supervisor and the station all check it, the node and supervisor against the domain actually joined):
+    - not approved: only an isolated localhost bench domain in [128, 232], as `hil_stop_only`;
+    - approved: only the DDS domain `APPROVED_DOMAIN_ID`. **Domain match only**; no further isolation rule;
+    - approved with `APPROVED_DOMAIN_ID = None`: every domain refused;
+    - module missing or unloadable, or a value of the wrong type: not approved (fails closed), and the refusal
+      says why.
 - **Open questions:**
   - Approve the values: arming window 300 s, H2 lock 0.5 m/s, DBW report max age 0.5 s, Y2 heartbeat 0.1 s
     period / 0.2 s window.
   - Confirm the Raptor report namespace (`/raptor_dbw_interface`) and that 0.5 s is comfortably above the report
     period on XM1.
-  - Who makes and reviews the change that sets `VEHICLE_HIL_APPROVED = True` (deliberately not made here)?
+  - Who makes and reviews the approval commit (`A2_DEPLOYMENT_PLAN.md` §1a; deliberately not made here)?
+  - **OPEN QUESTION, isolation policy in approved mode (not implemented; the approved mode checks the domain
+    only).** For the vehicle team to decide:
+    - `ROS_LOCALHOST_ONLY`: must our three participants run with it set to 1 in domain 5, or is the vehicle's
+      DDS configuration used as is?
+    - `CYCLONEDDS_URI`: must it be set, and must it name XM1's vehicle configuration file? Should that file be
+      pinned by hash?
+    - Other: the RMW implementation (`RMW_IMPLEMENTATION` must be CycloneDDS?), `FASTRTPS_DEFAULT_PROFILES_FILE`
+      unset, binding the approval to the XM1 host, and whether an approval should expire.
+    - Any rule chosen here is new code in `deployment.py`. It changes a signed hash and needs a new signature
+      of this item; it cannot go into the two-file approval commit.
 
 Reviewed and signed (vehicle team): ______________________  Date: ____________
 
@@ -78,7 +103,7 @@ Reviewed and signed (vehicle team): ______________________  Date: ____________
 
 Reviewed and signed (vehicle team): ______________________  Date: ____________
 
-## 4. `H2_TEST_CARD.md` (revision 2026-12-19e or later)
+## 4. `H2_TEST_CARD.md` (revision 2026-12-19f or later)
 
 - **Path:** `H2_TEST_CARD.md`.
 - **Summary:** H2 is a **software-integration test on the real gate, not a braking test**. The vehicle is in
@@ -142,7 +167,7 @@ Signed (vehicle team): ______________________  Date: ____________
 | N1 | XM1's local longitudinal-controller (PID) modification | NOT VERIFIED | The diff (`git diff HEAD` of that package on XM1, as in HIL_VALIDATION.md §9.5 step F1), reviewed by the vehicle team. For H2 it matters only as a record; for H2b/H3 it is part of the stop profile |
 | N2 | XM1's 3 local `autoware_launch` modifications | NOT VERIFIED | The diff (§9.5 F2). Confirm that none touches `vehicle_cmd_gate`, the operation-mode transition manager or the Raptor launch |
 | N4 | Raptor DBW: field consumed, and the 1 local diff | PARTLY: XM1 source read (D1, D3 confirmed) | The local diff of `raptor_dbw_interface` / `raptor_dbw_can` on XM1 (§9.5 F3), reviewed. No change is requested |
-| N5 / A2 | XM1 runs yield 638e278; this branch is reviewed by nobody and merged nowhere | FAIL for H2 | Items 1–6 signed, then `A2_DEPLOYMENT_PLAN.md` executed by the vehicle team: review, merge, installation on XM1, and a verified rollback path to 638e278 |
+| N5 / A2 | XM1 runs yield 638e278; this branch is reviewed by nobody and merged nowhere | FAIL for H2 | Items 1–6 signed, then `A2_DEPLOYMENT_PLAN.md` executed by the vehicle team: review, the separately signed approval commit (§1a), merge, installation on XM1 with the three post-install checks, and a verified rollback path to 638e278 |
 | N3 | Map projector on XM1 | **RESOLVED** 2026-12-19 | — |
 
 Also open (no change requested for H2): F6 (per-message publisher identity; publisher identity validation is

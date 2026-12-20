@@ -114,29 +114,75 @@ def hil_domain_refusal(domain_id):
 # Architecture C stop-only profile for the vehicle's own DDS domain (ARCH_C.md). EXPERIMENTAL.
 VEHICLE_HIL_PROFILE = 'vehicle_hil_stop_only'
 VEHICLE_HIL_REVIEW_NOTE = 'REQUIRES VEHICLE TEAM REVIEW — not deployable until approved'
-# Becomes True only by a reviewed source change after the vehicle team approves the profile
-# (PARTICIPANTS_DOMAIN5.md, H2_TEST_CARD.md). While False the profile runs only in an isolated
-# localhost bench domain, exactly like hil_stop_only.
-VEHICLE_HIL_APPROVED = False
 VEHICLE_HIL_STOP_SERVICE = '/control/vehicle_cmd_gate/set_stop'
 VEHICLE_HIL_SOURCE = 'cuip_v2x_emergency_yield'
 VEHICLE_HIL_WATCHDOG_SOURCE = 'cuip_v2x_emergency_yield_watchdog'
 SUPERVISOR_HEARTBEAT_MAX_WINDOW_S = .5
+ROS_DOMAIN_ID_MAX = 232
+APPROVAL_MODULE = 'cuip_v2x_emergency_yield.vehicle_hil_approval'
+
+
+def vehicle_hil_approval():
+    """The vehicle approval as (approved, domain_id, problem).
+
+    The values live in vehicle_hil_approval.py (data only), which only the separate, reviewed approval
+    commit changes (A2_DEPLOYMENT_PLAN.md §1a). Fails closed: a missing or unloadable module, or a value of
+    the wrong type, is NOT approved, and ``problem`` says why. ``approved`` True with ``domain_id`` None is
+    returned as is: the refusals below refuse every domain for it."""
+    import importlib
+    try:
+        module = importlib.import_module(APPROVAL_MODULE)
+    except Exception as exc:     # noqa: BLE001 - any failure to load is not approved
+        return False, None, f'approval module {APPROVAL_MODULE} unavailable ({type(exc).__name__}); not approved'
+    approved = getattr(module, 'VEHICLE_HIL_APPROVED', None)
+    domain = getattr(module, 'APPROVED_DOMAIN_ID', 'missing')
+    if type(approved) is not bool:
+        return False, None, f'VEHICLE_HIL_APPROVED must be True or False (got {approved!r}); not approved'
+    if domain is not None and (type(domain) is not int or not 0 <= domain <= ROS_DOMAIN_ID_MAX):
+        return False, None, (f'APPROVED_DOMAIN_ID must be None or an int in [0, {ROS_DOMAIN_ID_MAX}] '
+                             f'(got {domain!r}); not approved')
+    return approved, domain, ''
+
+
+def _approved_domain_refusal(domain_id, approved_domain, what):
+    if approved_domain is None:
+        return (f'deployment profile {VEHICLE_HIL_PROFILE!r} refuses to start: approved without '
+                f'APPROVED_DOMAIN_ID (vehicle_hil_approval.py); every domain is refused.')
+    if isinstance(domain_id, bool) or not isinstance(domain_id, int) or domain_id != approved_domain:
+        return (f'deployment profile {VEHICLE_HIL_PROFILE!r} refuses to start: {what} {domain_id!r} is not the '
+                f'approved domain {approved_domain} (vehicle_hil_approval.py).')
+    return ''
+
+
+def _not_approved(text, problem):
+    if not text:
+        return ''
+    text = text.replace(repr(HIL_PROFILE), repr(VEHICLE_HIL_PROFILE)) + f' {VEHICLE_HIL_REVIEW_NOTE}.'
+    return text + (f' ({problem})' if problem else '')
 
 
 def vehicle_hil_isolation_refusal(environ=None):
-    """While the profile is not approved: the same isolation as hil_stop_only, else ''."""
-    if VEHICLE_HIL_APPROVED:
-        return ''
-    text = hil_isolation_refusal(environ)
-    return (text.replace(repr(HIL_PROFILE), repr(VEHICLE_HIL_PROFILE)) + f' {VEHICLE_HIL_REVIEW_NOTE}.') if text else ''
+    """Not approved: the same isolation as hil_stop_only. Approved: ROS_DOMAIN_ID must equal
+    APPROVED_DOMAIN_ID (domain match only; any further isolation policy is an open question for the
+    vehicle team, H2_REVIEW_PACKAGE.md item 1). Text, else ''."""
+    approved, approved_domain, problem = vehicle_hil_approval()
+    if approved:
+        env = os.environ if environ is None else environ
+        raw = env.get('ROS_DOMAIN_ID', '')
+        try:
+            number = int(raw)
+        except ValueError:
+            number = None
+        return _approved_domain_refusal(number, approved_domain, f'ROS_DOMAIN_ID {raw!r} ->')
+    return _not_approved(hil_isolation_refusal(environ), problem)
 
 
 def vehicle_hil_domain_refusal(domain_id):
-    if VEHICLE_HIL_APPROVED:
-        return ''
-    text = hil_domain_refusal(domain_id)
-    return (text.replace(repr(HIL_PROFILE), repr(VEHICLE_HIL_PROFILE)) + f' {VEHICLE_HIL_REVIEW_NOTE}.') if text else ''
+    """The DDS domain the process actually joined, by the same rule as vehicle_hil_isolation_refusal."""
+    approved, approved_domain, problem = vehicle_hil_approval()
+    if approved:
+        return _approved_domain_refusal(domain_id, approved_domain, 'the process joined DDS domain')
+    return _not_approved(hil_domain_refusal(domain_id), problem)
 
 
 def vehicle_hil_refusal(parameters, environ=None):

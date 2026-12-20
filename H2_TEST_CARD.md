@@ -2,6 +2,10 @@
 
 **REQUIRES VEHICLE TEAM REVIEW — not deployable until approved. DRAFT for review; not an authorization.**
 
+Revision 2026-12-19f (no behaviour change): the approval moved out of `deployment.py` into its own data-only file,
+`vehicle_hil_approval.py`, so the separate approval commit does not change any signed file
+(A2_DEPLOYMENT_PLAN.md §1a). Approved, the profile runs only in the approved domain.
+
 Revision 2026-12-19e (release blocked while the DBW is not verified disabled; recovery R3):
 
 - Accepted 2026-12-19: while the DBW is not verified disabled, **releases are blocked as well as new stops**,
@@ -53,8 +57,8 @@ Revision 2026-12-19b:
 - The physical brake effect moves to the new stage **H2b** (ARCH_C.md §8).
 - The gate behaviour outside AUTONOMOUS was measured on the bench: GATE_MANUAL_MODE.md.
 
-Until the vehicle team approves (`deployment.VEHICLE_HIL_APPROVED = False`), every step below refuses to run
-outside an isolated bench domain. The card describes what a reviewed H2 session would be.
+Until the vehicle team approves (`vehicle_hil_approval.py`: `VEHICLE_HIL_APPROVED = False`), every step below
+refuses to run outside an isolated bench domain. After approval it runs only in `APPROVED_DOMAIN_ID`. The card describes what a reviewed H2 session would be.
 
 - **Purpose:** show that C's software integrates correctly with the vehicle's real `vehicle_cmd_gate`:
   - the stop request is accepted, our own source is listed and ownership is confirmed;
