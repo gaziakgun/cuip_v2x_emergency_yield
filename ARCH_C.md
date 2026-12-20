@@ -160,6 +160,7 @@ station is specific to the in-lane stop, except the H2 lock, which is stage-spec
 | **F7** | Open. |
 | **F11** | For any **moving** test, see section 6. Not implemented. |
 | Publisher identity | Gate trust (7bccd21) checks the single trusted `is_stopped` publisher. Publisher identity validation is **not** fully resolved. |
+| **K1** rclpy traceback on shutdown (known issue, not a fault) | On ctrl-c (SIGINT) of the launch, the coordinator or supervisor sometimes prints `RuntimeError: Unable to convert call argument to Python object` from `rclpy/executors.py _take_subscription → take_message`, and exits with code 1. A shutdown race inside rclpy; it never happened before the SIGINT and caused no failed check (the H2-9 failure in `h2_bench_dbw_stop/` was the separate logger-severity crash, fixed in 35af4ab). Intermittent: 11 occurrences in 8 of the 32 bench run directories in `validation/arch_c_20261218/` (`logs/c_launch.log`): `c_campaign/`, `c_campaign2/` (2), `c_integ/` (2), `c_split/`, `h2_bench_dbw_stop/` (the supervisor), `h2_bench_dbw_r1_stop/` (2), `h2_bench_policy_auto/`, `h2_bench_policy_stop/`. 24 run directories show none. Card: H2_TEST_CARD.md §4a K1. No fix attempted (outside our code; a shutdown-time handler change would need its own review). |
 
 Source for D1, D3, D12 and D13: `validation/arch_c_20261218/XM1_DBW_FINDINGS.md` (vehicle team, read-only on
 XM1, 2026-12-19).

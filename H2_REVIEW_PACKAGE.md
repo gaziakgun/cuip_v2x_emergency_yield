@@ -93,9 +93,15 @@ Sign every item **1–6** before an H2 session. The N-items in §7 must be close
     - RMW: decided, exactly `rmw_cyclonedds_cpp`; `FASTRTPS_DEFAULT_PROFILES_FILE`: decided, warning only.
     - Host binding: decided, hostname and machine-id hash. Expiry: decided, `APPROVED_UNTIL` plus the clock
       plausibility check. Stage: decided, `H2` for this profile.
-  - Still to confirm with this item: the clock floor (2026-12-19, the date of this reviewed code) and the
-    365-day plausibility window. The approval commit's own date is not available at run time; the floor is a
-    lower bound for it.
+  - **DECIDED 2026-12-20 (confirmed by the owner):**
+    - **Clock floor 2026-12-19**, the date of this reviewed code. The approval commit's own date is not
+      available at run time; the floor is a lower bound for it. The 365-day window after `APPROVED_UNTIL` is
+      the vehicle team's rule of 2026-12-19 ("more than a year after").
+    - **CycloneDDS mismatch hint:** "expected vs found" values are shown only when the approved hash equals the
+      hash of the XML the vehicle team reported (2026-12-19). The approval stores only a hash, so for any other
+      approved configuration the message lists the found values only.
+    - **Bench rehearsal (card P10) runs on X, not Y.** An installation of the approval commit Y is approved for
+      XM1 only and refuses the isolated bench domains by design (`A2_DEPLOYMENT_PLAN.md` §1a).
   - Any further rule is new code in `deployment.py`. It changes a signed hash and needs a new signature of this
     item; it cannot go into the two-file approval commit.
 

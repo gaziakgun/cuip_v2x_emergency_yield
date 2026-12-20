@@ -2,6 +2,9 @@
 
 **REQUIRES VEHICLE TEAM REVIEW — not deployable until approved. DRAFT for review; not an authorization.**
 
+Revision 2026-12-20 (docs only): known issue K1, the rclpy traceback on shutdown (§4a), recorded as expected and
+not a fault.
+
 Revision 2026-12-19g (approved-mode start rules, decided 2026-12-19): an approved start also needs stage `H2`, a
 valid approval date and a trustworthy clock, the approved host (hostname and machine-id), `ROS_LOCALHOST_ONLY`
 not 1, `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`, and XM1's inline CycloneDDS XML (by hash). New precondition P14,
@@ -223,6 +226,17 @@ starting anything.
 | `CYCLONEDDS_URI does not match the approved configuration (…); differences from the approved XM1 configuration: NetworkInterface expected [...] found [...]` | The DDS configuration differs from the one approved (the hint names the differing interface, fragment size or socket buffers) | Use the approved configuration. If XM1's configuration was changed on purpose, a new approval is needed |
 | `ROS_DOMAIN_ID '…' is not the approved domain 5` / `the process joined DDS domain …` | Wrong DDS domain | Use the vehicle's own environment |
 | Warning only: `FASTRTPS_DEFAULT_PROFILES_FILE is set` | Not used with CycloneDDS | Note it; ask the vehicle team why it is set |
+
+### Known issues (not faults)
+
+| # | What you see | Meaning | What to do |
+|---|---|---|---|
+| K1 | **Expected on shutdown; not a fault.** After the launch is stopped with ctrl-c (`[launch]: user interrupted with ctrl-c (SIGINT)`, `sending signal 'SIGINT'`), the coordinator or the supervisor prints a `Traceback` ending in `rclpy/executors.py … _take_subscription … take_message` and `RuntimeError: Unable to convert call argument to Python object`, then `process has died … exit code 1` | An rclpy race: a message is being taken while the process is shutting down on SIGINT. It happens only after the SIGINT and is intermittent | Nothing, if all of these hold: the traceback comes **after** the SIGINT; it ends in `take_message`; our stops were cleared by R1/R2 (or deliberately left for R3) **before** the shutdown. Any other traceback, or one before the SIGINT, is a process crash: A6 |
+
+K1 was seen on the bench in 11 shutdowns across 8 runs, all after the harness's SIGINT and all inside
+`take_message` (10 coordinator, 1 supervisor), first in `c_campaign/` before the approval changes (ARCH_C.md §5).
+It caused no failed check. The one failed check in those runs (`h2_bench_dbw_stop/`, H2-9) was a different,
+separate crash, the rclpy logger-severity error, fixed in 35af4ab.
 
 ## 5. Operator recovery
 
