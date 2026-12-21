@@ -664,10 +664,17 @@ def test_coordinator_ownership_timeout_is_on_time_with_the_real_gate(rig):
         time.sleep(.1)
     dispatched_before_fault = a.dispatch_count - (1 if a.fault_retries else 0)
     fault = a.faults['stop_ownership_timeout']['since']
-    e = dict(response_to_ownership_fault_s=round(fault-t_resp, 3), dispatched_before_fault=dispatched_before_fault,
+    measured = fault - t_resp
+    e = dict(response_to_ownership_fault_s=round(measured, 3), dispatched_before_fault=dispatched_before_fault,
              gate_lists_source=SOURCE in rig.sources())
     EVIDENCE['f5_coordinator_ownership_timeout'] = e
-    assert 1. < e['response_to_ownership_fault_s'] <= 1.1, e
+    # Intent: the fault is never early (the adapter raises it only when the raw elapsed time is > 1.0 s) and
+    # comes at the first poll after the deadline (the loop polls every 0.1 s). The measurement uses the fault's
+    # `since`, which the adapter stores ROUNDED TO 1 ms, against the raw response time, so it equals the raw
+    # elapsed time to within +/- 0.5 ms. Both bounds allow exactly that quantization and nothing more. (The old
+    # strict `1. < round(..., 3)` failed on a correct fault 1.000034 s after the response, read as 1.000.)
+    QUANTUM = .0005
+    assert 1. - QUANTUM <= measured <= 1.1 + QUANTUM, e
     assert dispatched_before_fault == 1 and e['gate_lists_source'], e
 
 

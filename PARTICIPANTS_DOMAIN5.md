@@ -177,7 +177,16 @@ host as Autoware.
 
 ### Session recorder (vehicle team; H2_TEST_CARD.md §6a)
 
-For the pass-criterion-6 evidence the vehicle team records the session with `ros2 bag record` on XM1. The
-recorder is the **vehicle team's own participant** (subscribe only), started and stopped by them; it is not one
-of the 3 project participants. It subscribes to the three Raptor reports, `dbw_enabled`,
-`fault_actions_report`, the gate's `is_stopped` and `control_cmd`, and our status, heartbeat and fault topics.
+| Participant | Owner | Lifetime | Counted in "exactly 3" |
+|---|---|---|---|
+| **Session recorder: vehicle team's own read-only recorder (ros2 bag), session-only, not part of the yield package** | Vehicle team | Started before the first `arm`, stopped after the last R1 | **No.** "Exactly 3" is the rule for the yield package's participants (coordinator, supervisor, station) |
+
+- For the pass-criterion-6 evidence (H2_TEST_CARD.md §6a). It subscribes only (three Raptor reports,
+  `dbw_enabled`, `fault_actions_report`, the gate's `is_stopped` and `control_cmd`, and our status, heartbeat
+  and fault topics); it publishes nothing.
+- **Disk and CPU on XM1 (estimate, not measured; small for a short H2 session):** about 500–700 messages/s,
+  mostly the three Raptor reports at 100 Hz each; payload about 30–40 KB/s (Raptor reports about 12 KB/s, our
+  topics about 15 KB/s, `control_cmd` and the rest a few KB/s), up to about 100 KB/s on disk with the storage
+  overhead. That is **under about 0.4 GB per hour**; a one-hour H2 session needs well under 1 GB of free disk.
+  CPU: one recorder process, a few percent of one core. The vehicle team checks the free disk before the
+  session.

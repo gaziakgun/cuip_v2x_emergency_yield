@@ -120,8 +120,8 @@ Reviewed and signed (vehicle team): ______________________  Date: ____________
     (period 0.008–0.012 s); `brake_report` 40 B, 4.01 KB/s. Received load about 25 KB/s for our 2 readers.
   - **Topology:** XM1 and the control computer (Raptor interface, CAN nodes) are connected by a **direct
     Ethernet link on `enp3s0f3`, with no other devices**.
-  - The session recorder for pass criterion 6 (card §6a) is the vehicle team's own participant, not one of
-    the 3.
+  - Separately, ACCEPTED 2026-12-21: the vehicle team's own read-only recorder (ros2 bag), session-only, not part of the yield package, for pass
+    criterion 6 (card §6a). "Exactly 3" stays the rule for the yield package's participants.
   - The station's injector publisher exists only during a test. Its service clients exist only for an operator
     command.
   - The coordinator and the station *subscribe* (best effort, depth 1) to the three Raptor reports. Nothing is

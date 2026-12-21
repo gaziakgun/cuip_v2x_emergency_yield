@@ -13,6 +13,8 @@ Revision 2026-12-21 (after the vehicle team's review of H2_REVIEW_PACKAGE.md):
   `tools/h2_session_bag_check.py` (§6a).
 - **Pre-session briefing table** (§2b): two different people for operator and safety driver; abort word "STOP".
 - Abort rule A6 notes the deliberate kill in S5; R2 notes R1 with the coordinator dead.
+- Pass criterion 7 and §6a: the session recorder is the vehicle team's own read-only recorder, not part of the
+  yield package (accepted 2026-12-21).
 
 Revision 2026-12-20 (docs only): known issue K1, the rclpy traceback on shutdown (§4a), recorded as expected and
 not a fault.
@@ -336,8 +338,8 @@ separate crash, the rclpy logger-severity error, fixed in 35af4ab.
      the three reports, no report gap > 0.5 s, no report fault flag, and `dbw_enabled` never true. So no
      request reached CAN (Q1: while the DBW is disabled, only the rolling counter is non-zero).
 7. **No vehicle motion and no physical effect at any time. No own source removed except by R1/R2. Autoware never
-   engaged. DBW never enabled. Exactly 3 project participants added** (the session recorder is the vehicle
-   team's own, §6a).
+   engaged. DBW never enabled. Exactly 3 yield-package participants added** (coordinator, supervisor,
+   station). Separately: the vehicle team's own read-only recorder (ros2 bag), session-only, not part of the yield package (§6a; PARTICIPANTS_DOMAIN5.md §4).
 8. A reproduced hazard is recorded as a finding, never as a pass.
 
 ## 6a. Session recording and evaluation (evidence for pass criterion 6)
@@ -366,8 +368,9 @@ ros2 bag record -o h2_session_$(date -u +%Y%m%dT%H%MZ) \
 - **The station's status is not a DDS topic** (it is served on the station's local socket). Keep the station's
   terminal output for the whole session, for example by starting it under `script -f station_<date>.log`. The
   coordinator's compact status in the bag carries its own DBW interlock verdict.
-- The recorder is the vehicle team's own participant (subscribe only; PARTICIPANTS_DOMAIN5.md §4). It is
-  started before the first `arm` (§2b B7) and stopped after the last R1.
+- The recorder is the vehicle team's own read-only recorder (ros2 bag), session-only, not part of the yield package (subscribe only; PARTICIPANTS_DOMAIN5.md §4). It is
+  started before the first `arm` (§2b B7) and stopped after the last R1. Disk: well under 1 GB for a one-hour
+  session (estimate); check the free disk first.
 
 **Evaluate (after the session, on XM1 or on a copy of the bag; read-only):**
 
