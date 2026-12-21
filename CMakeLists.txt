@@ -16,11 +16,12 @@ install(PROGRAMS
   scripts/hil_test_station
   scripts/yield_supervisor
   tools/vehicle_hil_approval_values.py
+  tools/h2_session_bag_check.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME} PATTERN "__pycache__" EXCLUDE)
-install(FILES PHASE1_READINESS.md README.md SHOULDER_PULL_OVER.md NATIVE_PULL_OVER.md DEPLOYMENT.md EV_CLASSIFIER.md ARCH_C.md PARTICIPANTS_DOMAIN5.md H2_TEST_CARD.md GATE_MANUAL_MODE.md H2_REVIEW_PACKAGE.md A2_DEPLOYMENT_PLAN.md DESTINATION share/${PROJECT_NAME})
+install(FILES PHASE1_READINESS.md README.md SHOULDER_PULL_OVER.md NATIVE_PULL_OVER.md DEPLOYMENT.md EV_CLASSIFIER.md ARCH_C.md PARTICIPANTS_DOMAIN5.md H2_TEST_CARD.md GATE_MANUAL_MODE.md H2_REVIEW_PACKAGE.md A2_DEPLOYMENT_PLAN.md docs/XM1_DBW_FINDINGS.md DESTINATION share/${PROJECT_NAME})
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(policy_and_geometry test/test_core.py)
@@ -56,6 +57,7 @@ if(BUILD_TESTING)
   ament_add_pytest_test(supervisor_gate_trust test/test_supervisor_gate_trust.py)
   ament_add_pytest_test(arch_c test/test_arch_c.py)
   ament_add_pytest_test(vehicle_hil_approval test/test_vehicle_hil_approval.py)
+  ament_add_pytest_test(h2_session_bag_check test/test_h2_session_bag_check.py)
   ament_add_pytest_test(real_gate_integration test/test_real_gate_integration.py)
   # Opt-in (H1B_COMPLETE_COORDINATOR=1) and isolated only; skipped otherwise. HIL_VALIDATION.md §11.2.
   ament_add_pytest_test(h1b_complete_coordinator test/test_h1b_complete_coordinator.py TIMEOUT 1800)

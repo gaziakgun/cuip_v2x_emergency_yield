@@ -1,7 +1,8 @@
 # Architecture C: DDS participants proposed for domain 5 (for the vehicle team)
 
 **REQUIRES VEHICLE TEAM REVIEW — not deployable until approved.** Nothing here has run in domain 5 or on XM1.
-All figures were measured on the development bench, in isolated localhost domain 146, with
+The Raptor report rates, sizes and the topology were measured on XM1 by the vehicle team (2026-12-21, read-only;
+§4). All other figures were measured on the development bench, in isolated localhost domain 146, with
 `vehicle_hil_stop_only` (yield `feature/arch-c-native`), by
 `validation/arch_c_20261218/participants_probe.py` (rclpy graph API, raw-byte subscriptions, 10 s windows).
 Figures revised 2026-12-19 after the status split (11e72a6): `validation/arch_c_20261218/participants_split/`
@@ -66,8 +67,8 @@ The pre-split figures are in `participants_after_fix/`.
 **DBW interlock (2026-12-19).** The coordinator reads only `enabled` and the fault flags of the three reports,
 to refuse arming and block new stops while the DBW is not verified disabled (H2_TEST_CARD.md P4/A11). It
 publishes nothing to any Raptor topic. It adds a second reader (after the station's) to each of three existing
-Raptor topics; the participant count is unchanged. Received bandwidth is not measured; at an assumed 50 Hz per
-report it is about 10–15 KB/s (vehicle team to confirm the rates).
+Raptor topics; the participant count is unchanged. Received bandwidth: see "Raptor reports, measured on XM1"
+below (about 25 KB/s for our 2 readers together).
 
 **The operational OBU SRM/BSM topics are not subscribed.** Start is refused unless both inputs are under
 `/v2x_hil/` and the only station is `0xF0000001`. The probe found no operational `/v2x` topic.
@@ -109,7 +110,7 @@ report it is about 10–15 KB/s (vehicle team to confirm the rates).
 | sub | `/v2x/emergency_yield/status` (compact) | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | — | receives 6.5–8.2 KB/s | always |
 | sub | `/v2x/emergency_yield/status_detail` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | — | 0 (no publisher in this profile) | always |
 | sub | `/v2x/emergency_yield/supervisor/status` | std_msgs/String | RELIABLE, TRANSIENT_LOCAL, 1 | — | — | always |
-| sub | `/raptor_dbw_interface/brake_report` | raptor_dbw_msgs/BrakeReport (`enabled`, `fault_brake_system`) | BEST_EFFORT, VOLATILE, 1 | Raptor's report rate (not measured on XM1) | receives; see the note below | always, when `raptor_dbw_msgs` is installed |
+| sub | `/raptor_dbw_interface/brake_report` | raptor_dbw_msgs/BrakeReport (`enabled`, `fault_brake_system`) | BEST_EFFORT, VOLATILE, 1 | 100 Hz (measured on XM1, 2026-12-21) | receives 4.01 KB/s (40 B) | always, when `raptor_dbw_msgs` is installed |
 | sub | `/raptor_dbw_interface/accelerator_pedal_report` | raptor_dbw_msgs/AcceleratorPedalReport (`enabled`, `fault_accel_pedal_system`, `fault_ch1`, `fault_ch2`) | BEST_EFFORT, VOLATILE, 1 | same | same | same |
 | sub | `/raptor_dbw_interface/steering_report` | raptor_dbw_msgs/SteeringReport (`enabled`, `fault_steering_system`) | BEST_EFFORT, VOLATILE, 1 | same | same | same |
 
@@ -122,17 +123,15 @@ report it is about 10–15 KB/s (vehicle team to confirm the rates).
   - **Subscribe only.** The station publishes nothing to any Raptor or vehicle topic and creates no client
     for them (tested: `test_station_dbw_monitor_subscribes_only_and_reads_the_reports`).
   - It reads each report's `enabled` flag and fault flags. The station status (`dbw` block) and the observer
-    GUI show them, with the verdict `DBW DISABLED` only when all three reports are fresh (< 1 s), not enabled
+    GUI show them, with the verdict `DBW DISABLED` only when all three reports are fresh (≤ 0.5 s), not enabled
     and fault-free; otherwise `DBW UNKNOWN: do not arm` or `DBW ENABLED OR FAULT: ABORT (A11)`. It keeps a
     per-session record of any enabled/fault report.
   - It does not use `/vehicle/status/control_mode` (D13). It is display only: it gates no command.
-  - Namespace `--dbw-namespace` (default `/raptor_dbw_interface`; the vehicle team confirms the topic names).
+  - Namespace `--dbw-namespace` (default `/raptor_dbw_interface`; confirmed by the vehicle team 2026-12-21).
   - Best effort, depth 1: compatible with Raptor's reliable publishers. A best-effort reader sends no
     acknowledgments, so Raptor's writers do no resends for it. It adds one reader to each of three existing
     Raptor topics; the participant count is unchanged (still 3).
-  - Received bandwidth not measured (no Raptor on the bench). Estimate: about 60–90 B per report; at an assumed
-    50 Hz per report, about 10–15 KB/s received by the station. The vehicle team should confirm the report
-    rates.
+  - Received bandwidth: measured on XM1 (below), about 12 KB/s for the station's three readers.
   - Without `raptor_dbw_msgs` (the bench) there is no subscription and the station shows UNKNOWN with
     `raptor_dbw_msgs not installed`. The package does not declare a dependency on it (optional import).
 - **Bench-only setting:** the bench H2 override is refused outside an isolated bench domain.
@@ -157,6 +156,28 @@ after is 11e72a6.
 | Writers on `set_stop` | 2 (coordinator, supervisor), plus the station's temporary R1 client | same |
 
 The figures are payload bytes. DDS overhead and the local versus network transport depend on the vehicle's
-CycloneDDS configuration, which this project does not change. On XM1, all three participants would run on the
-same host as Autoware; whether domain-5 traffic between them leaves the host depends on that configuration
-(vehicle team).
+CycloneDDS configuration, which this project does not change. On XM1, all three participants run on the same
+host as Autoware.
+
+### Raptor reports, measured on XM1 (vehicle team, 2026-12-21; docs/XM1_DBW_FINDINGS.md §7)
+
+| Topic | Rate | Period | Size / bandwidth (one reader) |
+|---|---|---|---|
+| `/raptor_dbw_interface/brake_report` | 100 Hz | 0.008–0.012 s | 40 B, 4.01 KB/s |
+| `/raptor_dbw_interface/accelerator_pedal_report` | 100 Hz | 0.008–0.012 s | not given separately |
+| `/raptor_dbw_interface/steering_report` | 100 Hz | 0.008–0.012 s | not given separately |
+
+- **Received load for our 2 readers (coordinator and station) on the three reports: about 25 KB/s.**
+- `dbw_report_max_age_s` 0.5 s is about 40× the measured 0.010 s period.
+- **Topology:** the Raptor interface and the CAN nodes run on the separate control computer. XM1 and the
+  control computer are connected by a **direct Ethernet link on `enp3s0f3`, with no other devices**. Domain-5
+  traffic leaves XM1 only on that link (XM1's `CYCLONEDDS_URI` names `enp3s0f3`). Accepted by the vehicle team
+  2026-12-21. The Raptor reports reach our readers over this link; our own participants' traffic stays on XM1
+  except where a reader on the control computer subscribes to it.
+
+### Session recorder (vehicle team; H2_TEST_CARD.md §6a)
+
+For the pass-criterion-6 evidence the vehicle team records the session with `ros2 bag record` on XM1. The
+recorder is the **vehicle team's own participant** (subscribe only), started and stopped by them; it is not one
+of the 3 project participants. It subscribes to the three Raptor reports, `dbw_enabled`,
+`fault_actions_report`, the gate's `is_stopped` and `control_cmd`, and our status, heartbeat and fault topics.

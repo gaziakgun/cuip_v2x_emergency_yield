@@ -7,8 +7,10 @@
   Any later change to a listed file needs a new signature.
 - **Status:** local commits only. Not pushed, not merged, not on XM1. XM1 runs yield 638e278 (N5).
 - **Deployment of the reviewed commit:** `A2_DEPLOYMENT_PLAN.md`. It is a plan; nothing in it has been done.
-- **Panel side (operator GUI, observer only):** `fake_srm_ws` branch `feature/arch-c-native` (3e4fd59 or later).
-  It is reviewed with the station (item 2); it is not a DDS participant.
+- **Panel side (operator GUI, observer only):** `fake_srm_ws` branch `feature/arch-c-native`, pinned exactly at
+  **3e4fd59** (`3e4fd59fe40ab72f4d02d1918805c488d4b110db`), no other commit. It is reviewed with the station
+  (item 2); it is not a DDS participant.
+- **Vehicle team review:** completed 2026-12-21; its corrections are applied in this revision.
 
 Sign every item **1–6** before an H2 session. The N-items in §7 must be closed or dispositioned first.
 
@@ -78,12 +80,13 @@ Sign every item **1–6** before an H2 session. The N-items in §7 must be close
     `> <` becomes `><`. Nothing else changes. sha256 over the UTF-8 bytes. Shell equivalent:
     `printf '%s' "$CYCLONEDDS_URI" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//' -e 's/> </></g' | sha256sum`.
     XM1's reported XML (2026-12-19) gives `3a43ae337e37fd121e7bc44dd208ee3500cb4da2022aea3137b7d0c78ce0d665`.
-- **Open questions:**
-  - Approve the values: arming window 300 s, H2 lock 0.5 m/s, DBW report max age 0.5 s, Y2 heartbeat 0.1 s
-    period / 0.2 s window.
-  - Confirm the Raptor report namespace (`/raptor_dbw_interface`) and that 0.5 s is comfortably above the report
-    period on XM1.
-  - Who makes and reviews the approval commit (`A2_DEPLOYMENT_PLAN.md` §1a; deliberately not made here)?
+- **Questions (all decided):**
+  - **DECIDED 2026-12-21 (vehicle team):**
+    - **Values approved:** arming window 300 s; H2 lock 0.5 m/s; DBW report max age 0.5 s (about 40× the
+      measured 0.010 s report period, item 2); Y2 heartbeat 0.1 s period / 0.2 s window.
+    - **Raptor report namespace `/raptor_dbw_interface` confirmed.**
+    - **Approval commit** (`A2_DEPLOYMENT_PLAN.md` §1a): author Gazi; reviewer **TO BE NAMED** (a second person,
+      strongly recommended).
   - **DECIDED 2026-12-19 (vehicle team): isolation policy in approved mode.** Implemented as the approved-mode
     rules above, on the XM1 facts: the Raptor interface and CAN nodes run on a separate control computer, so
     domain 5 spans XM1 and that computer; XM1 uses `ROS_DOMAIN_ID=5`, `ROS_LOCALHOST_ONLY=0`,
@@ -109,19 +112,26 @@ Reviewed and signed (vehicle team): ______________________  Date: ____________
 
 ## 2. `PARTICIPANTS_DOMAIN5.md`
 
-- **Path:** `PARTICIPANTS_DOMAIN5.md`, last changed in 35af4ab.
+- **Path:** `PARTICIPANTS_DOMAIN5.md`, last changed in the review-baseline commit (XM1 Raptor measurements).
 - **Summary:** exactly **3 new DDS participants** in domain 5: coordinator, supervisor, and HIL test station.
-  - Every topic, QoS, rate and bandwidth is listed. Measured payload: about 20 KB/s idle-armed and about
+  - Every topic, QoS, rate and bandwidth is listed. Measured payload (bench): about 20 KB/s idle-armed and about
     84 KB/s during an encounter.
+  - **Raptor reports, measured on XM1 (2026-12-21):** brake, accelerator_pedal and steering reports at 100 Hz
+    (period 0.008–0.012 s); `brake_report` 40 B, 4.01 KB/s. Received load about 25 KB/s for our 2 readers.
+  - **Topology:** XM1 and the control computer (Raptor interface, CAN nodes) are connected by a **direct
+    Ethernet link on `enp3s0f3`, with no other devices**.
+  - The session recorder for pass criterion 6 (card §6a) is the vehicle team's own participant, not one of
+    the 3.
   - The station's injector publisher exists only during a test. Its service clients exist only for an operator
     command.
   - The coordinator and the station *subscribe* (best effort, depth 1) to the three Raptor reports. Nothing is
     published to any Raptor or vehicle topic.
   - The observer GUI is not a participant.
-- **Open questions:**
-  - Raptor report rates on XM1 (the received bandwidth is estimated, not measured).
-  - Does domain-5 traffic leave the host under XM1's CycloneDDS configuration?
-  - Approve two extra readers on the three Raptor report topics.
+- **Questions — DECIDED 2026-12-21 (vehicle team):**
+  - Raptor report rates: **measured** (above; docs/XM1_DBW_FINDINGS.md §7.1).
+  - Domain-5 traffic leaves XM1 **only on `enp3s0f3`, a direct Ethernet link to the control computer**:
+    accepted.
+  - **Two extra readers** (coordinator and station) on the three Raptor report topics: **approved**.
 
 Reviewed and signed (vehicle team): ______________________  Date: ____________
 
@@ -129,50 +139,63 @@ Reviewed and signed (vehicle team): ______________________  Date: ____________
 
 - **Path:** `GATE_MANUAL_MODE.md`, last changed in 35af4ab.
 - **Summary:** a bench measurement of the real `vehicle_cmd_gate` outside AUTONOMOUS.
-  - `set_stop` is accepted and our source is listed; at standstill the output is 0 / −1.5.
+  - `set_stop` is accepted and our source is listed. At standstill the **gate** outputs 0 m/s / −1.5 m/s², but
+    **only the 0 m/s target reaches the DBW** (D1): the deceleration is the ECU's own speed-controller profile,
+    not −1.5 m/s².
   - With control disabled, the command tracks the actual state.
   - Engaging AUTONOMOUS with our stop held holds the vehicle from the first cycle.
   - XM1 answers (2026-12-19): Q1, Q2 and Q4 are answered. Q1: no physical effect while the DBW is disabled.
     Q4: no engage during H2. Q3 is answered only partly and is measured in H2b.
-- **Open questions:**
-  - Q3: does the DBW hold at standstill through a MANUAL→AUTONOMOUS transition? (H2b, not H2.)
-  - The transition filter was not exercised on the bench.
+- **Deferred to H2b, not needed for H2** (vehicle team, 2026-12-21):
+  - Q3: does the DBW hold at standstill through a MANUAL→AUTONOMOUS transition?
+  - The transition filter (not exercised on the bench).
 
 Reviewed and signed (vehicle team): ______________________  Date: ____________
 
-## 4. `H2_TEST_CARD.md` (revision 2026-12-19f or later)
+## 4. `H2_TEST_CARD.md`, revision 2026-12-21 (exactly)
 
-- **Path:** `H2_TEST_CARD.md`.
+- **Path:** `H2_TEST_CARD.md`, **revision 2026-12-21** as in the review-baseline commit. Any later revision
+  needs a new signature.
 - **Summary:** H2 is a **software-integration test on the real gate, not a braking test**. The vehicle is in
   park, chocked, with the safety driver in the seat, **the DBW not enabled**, and Autoware never engaged.
-  - **Preconditions:** P1–P13.
-  - **Scenarios S1–S6b:** nominal stop and R1; unarmed (nothing sent); Y2; Y6 per input; Y1; and the H2 lock,
-    which blocks new behaviour and never a protective stop.
-  - **Abort rules A1–A11:** A11 covers a DBW that is enabled, faulted or unknown.
+  - **Preconditions:** P1–P14 (P14: the approved-mode start check passes on XM1).
+  - **Pre-session briefing (§2b):** operator and safety driver are two different people; no E, hand on B; the
+    DBW state read aloud before and after each scenario; the abort word "STOP"; A9/A11/A12; R3; two signatures
+    and the time.
+  - **Scenarios on the vehicle: S1, S2, S3, S5.** S5 kills only our own coordinator (the supervisor must place
+    its stop ≤ 1 s). **Bench only: S4 (H2-5), S6 (H2-1, H2-6), S6b (H2-8)** and the Y1 stop-fault path (H2-7).
+  - **Abort rules A1–A12:** A11 covers a DBW that is enabled, faulted or unknown; A12 any start refusal.
   - **Recovery:** R0–R3. R3 covers a DBW state that stays unknown. Never clear a stop with a direct-to-gate tool.
-  - **Pass criteria:** 1–8.
-  - **Bench rehearsal:** `h2_bench`, 15 checks (H2-0…H2-13), passed with the plant in AUTONOMOUS and in STOP
-    (ARCH_C.md §7).
-- **Open questions:**
-  - The method by which the vehicle team interrupts localization, trajectory and route for S4 and S6b, and
-    whether S5 is executed or skipped on the vehicle.
-  - The DBW log evidence for pass criterion 6.
-  - The briefing record for the E/B procedure (§2a).
+  - **Pass criteria:** 1–8. Criterion 6 is evidenced by a session rosbag on XM1, checked by
+    `tools/h2_session_bag_check.py` (§6a: no `enabled: true`, no report gap > 0.5 s, no DBW fault).
+  - **Bench rehearsal:** `h2_bench`, 16 checks (H2-0…H2-14). H2-0…H2-13 passed with the plant in AUTONOMOUS and
+    in STOP; H2-14 (S5 as on the vehicle) passed in both (ARCH_C.md §7).
+- **Questions — DECIDED 2026-12-21 (vehicle team):**
+  - S5 is executed on the vehicle by killing only our own coordinator process; S4 and S6b are bench-only,
+    because they would need Autoware's localization, trajectory or route interrupted on the vehicle.
+  - Evidence for pass criterion 6: the session rosbag and the evaluation script (card §6a). CAN frames are
+    optional.
+  - The briefing record: card §2b.
 
 Reviewed and signed (vehicle team): ______________________  Date: ____________
 
 ## 5. `XM1_DBW_FINDINGS.md`
 
-- **Path:** `validation/arch_c_20261218/XM1_DBW_FINDINGS.md`. This is outside the git repositories; check it
-  against sha256 `c5d73ce5…381dc2`. IDs renamed 2026-12-19: D4 → D12, D5 → D13.
+- **Path:** `docs/XM1_DBW_FINDINGS.md`, **in this repository since 2026-12-21**, so the signed commit covers it
+  (sha256 `5f77ae40f82953e98ec231574e93d635fb76a6848c72a04a6fc366252cd0d951`). It is the 2026-12-19 document plus §7, "2026-12-21 measurements" (the Raptor
+  rates, the direct-Ethernet topology, N1/N2/N4), and the New Eagle status. The original 2026-12-19 file stays
+  as evidence at `validation/arch_c_20261218/XM1_DBW_FINDINGS.md`, sha256
+  `c5d73ce5be2c293e867a403bb06a5274ba22589a8900da2324e0d3febd381dc2`. IDs renamed 2026-12-19: D4 → D12, D5 → D13.
 - **Summary:** the vehicle team's own read-only XM1 inspection.
   - The Raptor interface always forwards `control_cmd`; `raptor_dbw_can` writes to CAN only while the DBW is
     enabled. So "no physical effect" holds if and only if the DBW is disabled.
   - Mode values on XM1; the transition manager does not block engage.
   - D1, D3 confirmed; D12, D13 new; N3 resolved.
   - The H2 changes it required are implemented in items 1, 2 and 4.
-- **Open questions:** New Eagle (a), the meaning of `SpeedModeDecelLim = 0` and `SpeedModeNegJerkLim = 0`;
-  New Eagle (b), whether the ECU has a command timeout independent of the rolling counter.
+  - 2026-12-21: Raptor reports at 100 Hz; direct Ethernet link on `enp3s0f3`; N1, N2, N4 closed (§7).
+- **New Eagle questions: not needed for H2.** (a), the meaning of `SpeedModeDecelLim = 0` and
+  `SpeedModeNegJerkLim = 0`, is needed **before H2b**; (b), whether the ECU has a command timeout independent of
+  the rolling counter, is needed **before H3**.
 
 Confirmed as the vehicle team's findings: ______________________  Date: ____________
 
@@ -188,11 +211,13 @@ Confirmed as the vehicle team's findings: ______________________  Date: ________
   | D1 | Only `speed_cmd` reaches the DBW; the decel and negative-jerk limits are sent as 0 | Nothing reaches CAN while the DBW is disabled (Q1) | H2b: the real profile must be measured; −1.5 m/s² is unvalidated |
   | D3 | The last command is republished with an advancing rolling counter; no staleness check on the ROS side | Same | H3 beyond creep speed (with D12) |
   | D12 | `/vehicle/engage` has no publisher; Autoware engage never reaches the DBW | H2 never engages; only E enables the DBW, and nobody presses E (§2a) | H3 beyond creep speed (with D3); the H2b card must put B before R1 |
-  | D13 | `control_mode` can report AUTONOMOUS before the DBW is enabled | H2 never uses `control_mode`; it uses the three report `enabled` flags | — |
+  | D13 | `control_mode` can report AUTONOMOUS before the DBW is enabled | H2 never uses `control_mode`; it uses the three report `enabled` flags | H2b/H3: the DBW state must be monitored from the report `enabled` flags |
 
-- **Open questions:** whether the vehicle team accepts the condition, and who holds the B button in each session.
+- **Disposition: ACCEPTED for H2 under the stated condition** (the DBW stays disabled for the whole session;
+  vehicle team, 2026-12-21).
+- **The B button** is held by the safety driver named in the briefing table (card §2b).
 
-Disposition: ☐ accepted for H2 under the condition above   ☐ not accepted
+Disposition: ☒ accepted for H2 under the condition above (vehicle team, 2026-12-21)   ☐ not accepted
 Signed (vehicle team): ______________________  Date: ____________
 
 ---
@@ -201,11 +226,15 @@ Signed (vehicle team): ______________________  Date: ____________
 
 | Item | What | Status | Needed to close |
 |---|---|---|---|
-| N1 | XM1's local longitudinal-controller (PID) modification | NOT VERIFIED | The diff (`git diff HEAD` of that package on XM1, as in HIL_VALIDATION.md §9.5 step F1), reviewed by the vehicle team. For H2 it matters only as a record; for H2b/H3 it is part of the stop profile |
-| N2 | XM1's 3 local `autoware_launch` modifications | NOT VERIFIED | The diff (§9.5 F2). Confirm that none touches `vehicle_cmd_gate`, the operation-mode transition manager or the Raptor launch |
-| N4 | Raptor DBW: field consumed, and the 1 local diff | PARTLY: XM1 source read (D1, D3 confirmed) | The local diff of `raptor_dbw_interface` / `raptor_dbw_can` on XM1 (§9.5 F3), reviewed. No change is requested |
+| N1 | XM1's local longitudinal-controller (PID) modification | **CLOSED** 2026-12-21 | `pid.param.yaml` has only a comment on `max_acc_cmd_diff` (value unchanged, 50.0) and an end-of-file newline on `min_pitch_rad` (value unchanged). No source change to the PID controller in `autoware_universe` |
+| N2 | XM1's 3 local `autoware_launch` modifications | **CLOSED** 2026-12-21 | `pid.param.yaml` (as N1); `autoware.rviz` (display only); `behavior_velocity_planner_common.param.yaml` **`max_jerk` −1.0 → −0.5** (functional: softer planner-module stops). Nothing touches `vehicle_cmd_gate`, the transition manager or the Raptor launch. Not relevant to H2 (our stop goes via `set_stop`); recorded for the H3 margins (ARCH_C.md §8.3), e.g. the stop at a stop line |
+| N4 | Raptor DBW: field consumed, and the local diff | **CLOSED** 2026-12-21 | `raptor_dbw_interface` `vehicle_interface_params.yaml` differs only by the end-of-file newline (`publish_tf: true` unchanged, the line byte-identical); `raptor-dbw-ros2` differs only in `__pycache__` `.pyc` files; the C++ sources equal HEAD. D1, D3 confirmed earlier from the source |
 | N5 / A2 | XM1 runs yield 638e278; this branch is reviewed by nobody and merged nowhere | FAIL for H2 | Items 1–6 signed, then `A2_DEPLOYMENT_PLAN.md` executed by the vehicle team: review, the separately signed approval commit (§1a), merge, installation on XM1 with the three post-install checks, and a verified rollback path to 638e278 |
 | N3 | Map projector on XM1 | **RESOLVED** 2026-12-19 | — |
+
+The only other local change on XM1 (2026-12-21): `autoware_universe` perception
+`object_position_filter.param.yaml` (perception only; not relevant). Source of N1, N2, N4:
+docs/XM1_DBW_FINDINGS.md §7.3 (vehicle team, read-only).
 
 Also open (no change requested for H2): F6 (per-message publisher identity; publisher identity validation is
 **not** resolved) and F7 (ARCH_C.md §5).
@@ -229,6 +258,8 @@ Also open (no change requested for H2): F6 (per-message publisher identity; publ
   evidence only (H2-9…H2-13).
 - The automatic release path (H3), or any moving encounter.
 - Behaviour after a gate or Autoware crash while the DBW is enabled (D3 + D12: hard H3 blocker).
-- Real V2X input (synthetic station only), publisher identity (F6), multi-host DDS, or timing under the
-  vehicle's full CPU load.
+- Real V2X input (synthetic station only), publisher identity (F6), or timing under the vehicle's full CPU
+  load.
+- H2 shows the Raptor reports are received over the two-host DDS link (XM1 ↔ control computer). It does not
+  prove the stop path's timing or failure behaviour under multi-host DDS.
 - **A safety acceptance.** A test that reproduces a hazard is recorded as a finding, never as a pass.

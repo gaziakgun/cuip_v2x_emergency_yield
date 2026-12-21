@@ -2,6 +2,18 @@
 
 **REQUIRES VEHICLE TEAM REVIEW — not deployable until approved. DRAFT for review; not an authorization.**
 
+Revision 2026-12-21 (after the vehicle team's review of H2_REVIEW_PACKAGE.md):
+
+- **S5** is executed on the vehicle by killing **only our own coordinator process** (SIGKILL by PID); the
+  supervisor's stop on the lost heartbeat is the expected result (bench: `h2_bench` H2-14). The Y1 stop-fault
+  path (a gate that does not answer) stays bench evidence (H2-7).
+- **S4 and S6b are bench-only** (S4: H2-5 per input; S6b: H2-8), because they would need Autoware's
+  localization, trajectory or route interrupted on the vehicle.
+- **Pass criterion 6 evidence:** a session rosbag on XM1 and the evaluation script
+  `tools/h2_session_bag_check.py` (§6a).
+- **Pre-session briefing table** (§2b): two different people for operator and safety driver; abort word "STOP".
+- Abort rule A6 notes the deliberate kill in S5; R2 notes R1 with the coordinator dead.
+
 Revision 2026-12-20 (docs only): known issue K1, the rclpy traceback on shutdown (§4a), recorded as expected and
 not a fault.
 
@@ -40,8 +52,8 @@ Revision 2026-12-19d (DBW interlock; finding IDs renamed):
 - The procedure is unchanged and still required: the software lock does not replace the safety driver or the
   B button.
 
-Revision 2026-12-19c (after the vehicle team's read-only XM1 answers, validation
-`arch_c_20261218/XM1_DBW_FINDINGS.md`):
+Revision 2026-12-19c (after the vehicle team's read-only XM1 answers, `docs/XM1_DBW_FINDINGS.md`; originally
+validation `arch_c_20261218/XM1_DBW_FINDINGS.md`):
 
 - **The precondition is now "DBW not enabled", not "MANUAL"** (P4). It is checked before arming and monitored
   for the whole session through the `enabled` flags of the three Raptor reports, shown by the station and the
@@ -110,8 +122,8 @@ refuses to run outside an isolated bench domain. After approval it runs only in 
 | P6 | Localization, trajectory and route are published and fresh (Y6 needs all three seen fresh before arming) | `status`: `context_stale == []` |
 | P7 | `vehicle_cmd_gate` `is_stopped` comes from a single trusted publisher and lists no source | `status`: `gate_sources == []` |
 | P8 | No other publisher on `/v2x_hil/observations/*` | Station refuses `inject start` otherwise |
-| P9 | Abort means agreed and briefed: verbal "ABORT", the safety driver takes control, and the vehicle team's own e-stop. The E/B button procedure (§2a) is briefed | Briefing record |
-| P10 | Rehearsed on the bench with the same commit, profile and station, with the plant **not** in AUTONOMOUS (`ARCH_C_PLANT_MODE=STOP`; validation `h2_bench_integ/`) | Bench log |
+| P9 | Abort means agreed and briefed: the abort word **"STOP"** (spoken by anyone), the safety driver takes control, and the vehicle team's own e-stop. The E/B button procedure (§2a) is briefed. The briefing table (§2b) is filled in and signed | Briefing table §2b |
+| P10 | Rehearsed on the bench with the same commit, profile and station, with the plant **not** in AUTONOMOUS (`ARCH_C_PLANT_MODE=STOP`), including H2-14 (S5 as executed on the vehicle). On the review commit X, never on the approval commit Y (an approved install refuses the bench) | Bench log (`h2_bench.json`) |
 | P11 | Decided 2026-12-19: option (a), no automatic release in H2 | This card |
 | P12 | **HIL integration mode visible:** after `arm`, `status` shows the integration note (station and observer) | Station output |
 | P13 | **DBW monitor and interlock live:** the station and the coordinator both show the three Raptor reports (topic namespace confirmed by the vehicle team: profile `dbw_interlock.namespace`, station `--dbw-namespace`, default `/raptor_dbw_interface`), each at most 0.5 s old, and the coordinator's interlock verdict `DBW DISABLED`. `raptor_dbw_msgs` is installed where both run. Without it the coordinator refuses every `arm` ("raptor_dbw_msgs not installed") and the session does not start | Station output (`dbw` block and `coordinator.dbw_interlock`) |
@@ -161,6 +173,29 @@ refuses to run outside an isolated bench domain. After approval it runs only in 
   - On the vehicle only the accept path can be shown, because the DBW is never enabled in H2.
   - The refuse and block paths are bench evidence: `h2_bench` H2-9 to H2-12 with fake Raptor reports.
 
+## 2b. Pre-session briefing (fill in and sign before P1–P14 are checked)
+
+| Role | Name | Where |
+|---|---|---|
+| **Operator** | ______________________ | At the station (XM1 terminal) |
+| **Safety driver** | ______________________ | In the driver's seat for the whole session; holds the B button |
+| Vehicle team lead (if a third person) | ______________________ | — |
+
+**The operator and the safety driver MUST be two different people.** The session does not start otherwise.
+
+| # | Item briefed | ☐ |
+|---|---|---|
+| B1 | **Nobody presses E.** The safety driver keeps a hand on B for the whole session | ☐ |
+| B2 | The operator reads the DBW state aloud **before `arm` and after each scenario**: "DBW disabled, three reports, no faults" (station `dbw` block); the safety driver confirms | ☐ |
+| B3 | The abort word is **"STOP"**, spoken by anyone. On "STOP": the safety driver takes control (and presses B); the operator stops injecting and touches nothing else | ☐ |
+| B4 | **A9** (Autoware engaged: never R1 until disengaged), **A11** (DBW enabled, faulted or unknown: B, no R1 until disabled), **A12** (any start refusal: do not start, do not work around it) | ☐ |
+| B5 | **R3** (DBW state stays unknown): park + B, the vehicle team restarts the Raptor interface, wait for `DBW DISABLED` on all three, `ack`, R1/R2; never a direct-to-gate tool | ☐ |
+| B6 | S5 kills only our own coordinator, by PID; nothing else is killed | ☐ |
+| B7 | The session rosbag (§6a) is recording before the first `arm` | ☐ |
+
+Signed (operator): ______________________   Signed (safety driver): ______________________
+Date and time (local): ____-__-__ __:__
+
 ## 3. Scenarios (vehicle in park, DBW not enabled, Autoware not engaged; no automatic release)
 
 The synthetic ambulance is injected only by the station: `inject start LAT LON HEADING SPEED [DURATION]`,
@@ -180,12 +215,12 @@ Both are recorded, not treated as failures.
 | S1 | Nominal stop, ownership, operator removal | arm → inject behind at 15 m/s → wait for the stop → ambulance passes → `inject stop` → `confirm` → R1 | `set_stop` response `success` ≤ 1 s after the request; our source in `is_stopped`; ownership `confirmed` ≤ 1 s; no watchdog source; `passed true`; `confirm` does **not** remove the stop; R1 removes our source |
 | S2 | Unarmed: nothing sent | disarm → inject | No `set_stop` (`dispatch_blocked: not armed`; the integration mode needs arming); gate sources `[]` |
 | S3 | Y2, reported | arm → stop held → SIGSTOP the supervisor → `status` → SIGCONT → R1 | Release blocker `Y2 supervisor stale` ≤ 0.2 s + one 0.1 s tick after the last supervisor heartbeat; our stop stays; the blocker clears after SIGCONT; R1 clean |
-| S4 | Y6, one input at a time: localization, trajectory, route | arm → stop held → the vehicle team interrupts one input (agreed method) → `status` → restore → R1 | Latched `context_lost_<kind>` in coordinator and supervisor status; our stop stays; R1 clean (abort rule A3 applies to the scenario, deliberate) |
-| S5 | Y1 | arm → make the coordinator's stop service unavailable or late before the stop request (bench: gate freeze; vehicle: only with the vehicle team's method, else skip) → R2 | Coordinator fault `stop_response_timeout`; the supervisor latches its own stop (Y1 / stop-fault rule); watchdog source in `is_stopped`. R1 is refused while the stop outcome is unknown (by design); R2 clean |
+| S4 | Y6, one input at a time: localization, trajectory, route | **Bench only** (`h2_bench` H2-5:localization, :trajectory, :route). Not executed on the vehicle: it would need Autoware's localization, trajectory or route interrupted | Bench: latched `context_lost_<kind>` in coordinator and supervisor status; our stop stays; R1 clean |
+| S5 | Coordinator loss (vehicle); Y1 stop-fault (bench) | **Vehicle:** arm → stop held (as S1) → `kill -KILL <PID of our coordinator emergency_yield>` (only that process; nothing else) → `status` → R1 (expected to time out at `prepare_reset` and remove nothing) → R2. Bench: H2-14. **Y1 stop-fault path:** bench only (H2-7, gate frozen) | The supervisor places its own stop ≤ 1 s after the kill (heartbeat loss; bench 0.49–0.52 s): watchdog source in `is_stopped`; our coordinator's stop stays; R1 with the coordinator dead removes nothing; R2 removes both sources. Bench H2-7: `stop_response_timeout`, the supervisor latches, watchdog source |
 | S6 | H2 lock, new stop blocked | Not executed with motion. The vehicle team confirms the speed input; bench evidence (h2_bench H2-1, H2-6) | No new `set_stop` while the speed is > 0.5 m/s or unknown; latched `h2_speed_lock` |
-| S6b | H2 lock never blocks a protective stop | Vehicle in park: arm → stop held → the vehicle team makes localization stale (agreed method; speed unknown) → `h2_speed_lock` → SIGSTOP the coordinator → SIGCONT → R1. Bench evidence H2-8 | The supervisor's protective stop is placed even though the speed is unknown (`h2_protective_override`, watchdog source in `is_stopped`); `h2_speed_lock` latched; R1 clean once localization is back and `ack` succeeds |
+| S6b | H2 lock never blocks a protective stop | **Bench only** (`h2_bench` H2-8). Not executed on the vehicle: it would need localization made stale on the vehicle | Bench: the supervisor's protective stop is placed even though the speed is unknown (`h2_protective_override`, watchdog source in `is_stopped`); `h2_speed_lock` latched; R1 clean once localization is back and `ack` succeeds |
 
-## 4. Abort rules (any one: ABORT, and the safety driver takes control)
+## 4. Abort rules (any one, or the abort word "STOP": ABORT, and the safety driver takes control)
 
 | # | Condition | Action |
 |---|---|---|
@@ -194,7 +229,7 @@ Both are recorded, not treated as failures.
 | A3 | **Y6 alarm** `context_lost_localization` / `_trajectory` / `_route` that the scenario did not deliberately cause | ABORT the scenario; `inject stop`; disarm; investigate before acknowledging |
 | A4 | Supervisor alarm (latched watchdog stop) not caused by the scenario | ABORT; recovery R1 (R2 if R1 is refused) |
 | A5 | Any source other than ours in the gate that we did not expect, or `gate_sources` unknown | ABORT; hand over to the vehicle team |
-| A6 | A refusal or crash of any process, an unexpected participant, or a DDS anomaly | ABORT; stop our 3 processes by PID |
+| A6 | A refusal or crash of any process, an unexpected participant, or a DDS anomaly. **Not** the deliberate kill of our coordinator in S5 (expected), and not K1 after a deliberate SIGINT (§4a) | ABORT; stop our 3 processes by PID |
 | A7 | Station `inject start` refused because of another `/v2x_hil` publisher | Do not start; identify the publisher |
 | A8 | Any own source removed without R1/R2 (an unexpected release) | ABORT; record as a finding |
 | **A9** | **Autoware engaged (AUTONOMOUS) during the session for any reason** | ABORT. If our stop is held, **do not run R1**: on the bench, the release lets the plan move the vehicle at once (GATE_MANUAL_MODE.md G3c). The vehicle team disengages first, then R1 |
@@ -233,8 +268,8 @@ starting anything.
 |---|---|---|---|
 | K1 | **Expected on shutdown; not a fault.** After the launch is stopped with ctrl-c (`[launch]: user interrupted with ctrl-c (SIGINT)`, `sending signal 'SIGINT'`), the coordinator or the supervisor prints a `Traceback` ending in `rclpy/executors.py … _take_subscription … take_message` and `RuntimeError: Unable to convert call argument to Python object`, then `process has died … exit code 1` | An rclpy race: a message is being taken while the process is shutting down on SIGINT. It happens only after the SIGINT and is intermittent | Nothing, if all of these hold: the traceback comes **after** the SIGINT; it ends in `take_message`; our stops were cleared by R1/R2 (or deliberately left for R3) **before** the shutdown. Any other traceback, or one before the SIGINT, is a process crash: A6 |
 
-K1 was seen on the bench in 11 shutdowns across 8 runs, all after the harness's SIGINT and all inside
-`take_message` (10 coordinator, 1 supervisor), first in `c_campaign/` before the approval changes (ARCH_C.md §5).
+K1 was seen on the bench in 12 shutdowns across 9 runs (to 2026-12-21), all after the harness's SIGINT and all
+inside `take_message` (11 coordinator, 1 supervisor), first in `c_campaign/` before the approval changes (ARCH_C.md §5).
 It caused no failed check. The one failed check in those runs (`h2_bench_dbw_stop/`, H2-9) was a different,
 separate crash, the rclpy logger-severity error, fixed in 35af4ab.
 
@@ -248,7 +283,9 @@ separate crash, the rclpy logger-severity error, fixed in 35af4ab.
   - Enforced in software since rev. 2026-12-19e, at two layers. The station refuses `reset` unless it sees
     `DBW DISABLED` on all three reports; this also covers a coordinator that is down. The coordinator refuses
     `prepare_reset` while its DBW interlock is not verified disabled.
-- **R2, R1 refused because a stop outcome is unknown** (after S5, or any `stop_response_timeout`):
+- **R2, R1 refused because a stop outcome is unknown, or the coordinator is dead** (after S5, or any
+  `stop_response_timeout`). With the coordinator dead (S5), R1 times out at `prepare_reset`
+  (`timeout: /v2x/emergency_yield/prepare_reset response`) and removes nothing (bench H2-14):
   1. Stop our launch by its PID and start it again. The new coordinator adopts its leftover stop.
   2. Then R1.
 
@@ -275,24 +312,75 @@ separate crash, the rclpy logger-severity error, fixed in 35af4ab.
 - **Total stop of our software:** stop the three processes by their PIDs. Gate leftovers from our sources are
   removed with R1/R2 (reset_stop logic), never by a broad kill.
 
-## 6. Pass criteria (all scenarios executed; none relaxed)
+## 6. Pass criteria (vehicle scenarios S1, S2, S3, S5 executed; S4, S6, S6b by bench evidence; none relaxed)
 
 1. **Service acceptance:** every `set_stop` request answered with `success` ≤ 1 s. No `stop_response_timeout`
-   except in S5.
+   on the vehicle (the bench provokes it deliberately in H2-7).
 2. **Ownership:** our source listed in `is_stopped` and ownership `confirmed` ≤ 1 s after the response.
    Only our sources were ever added or removed by us.
 3. **Supervisor:**
-   - Y1: the supervisor's stop is placed ≤ 1 s after the fault report (S5).
+   - Coordinator loss (S5, vehicle): the supervisor's stop is placed ≤ 1 s after the kill, and our
+     coordinator's stop stays until R2.
+   - Y1 stop-fault rule: bench evidence (H2-7).
    - Y2: the blocker is reported within one heartbeat window (S3).
-   - Y6: the alarm latched for each of the three inputs, and the stop retained (S4).
-   - H2 lock: a protective stop is placed with the speed unknown (S6b); no new stop while the lock holds (S6
-     bench evidence).
+   - Y6: bench evidence, the alarm latched for each of the three inputs and the stop retained (S4: H2-5).
+   - H2 lock: bench evidence, a protective stop placed with the speed unknown (S6b: H2-8) and no new stop while
+     the lock holds (S6: H2-1, H2-6).
 4. **Arming:** zero `set_stop` requests while unarmed (S2).
 5. **Clean R1/R2:** after every scenario `gate_sources == []`, no watchdog source left, the coordinator inhibited
    until restarted, and the supervisor reset.
-6. **DBW never enabled:** the station's `dbw` block showed `DBW DISABLED` before `arm` and after every scenario,
-   and `seen_this_session` is empty at the end. The vehicle team confirms from the DBW logs that the DBW stayed
-   disabled, so no request reached CAN (Q1: while disabled, only the rolling counter is non-zero).
+6. **DBW never enabled:**
+   - the station's `dbw` block showed `DBW DISABLED` before `arm` and after every scenario (read aloud, §2b
+     B2), and `seen_this_session` is empty at the end;
+   - **the session rosbag (§6a) passes `tools/h2_session_bag_check.py`**: no `enabled: true` in any of
+     the three reports, no report gap > 0.5 s, no report fault flag, and `dbw_enabled` never true. So no
+     request reached CAN (Q1: while the DBW is disabled, only the rolling counter is non-zero).
 7. **No vehicle motion and no physical effect at any time. No own source removed except by R1/R2. Autoware never
-   engaged. DBW never enabled. Exactly 3 participants added.**
+   engaged. DBW never enabled. Exactly 3 project participants added** (the session recorder is the vehicle
+   team's own, §6a).
 8. A reproduced hazard is recorded as a finding, never as a pass.
+
+## 6a. Session recording and evaluation (evidence for pass criterion 6)
+
+**Record (vehicle team, on XM1, in the domain-5 shell, before the first `arm` until after the last R1):**
+
+```
+ros2 bag record -o h2_session_$(date -u +%Y%m%dT%H%MZ) \
+  /raptor_dbw_interface/brake_report \
+  /raptor_dbw_interface/accelerator_pedal_report \
+  /raptor_dbw_interface/steering_report \
+  /raptor_dbw_interface/dbw_enabled \
+  /raptor_dbw_interface/fault_actions_report \
+  /control/vehicle_cmd_gate/is_stopped \
+  /control/command/control_cmd \
+  /v2x/emergency_yield/status /v2x/emergency_yield/heartbeat /v2x/emergency_yield/faults \
+  /v2x/emergency_yield/supervisor/status /v2x/emergency_yield/supervisor/heartbeat \
+  /v2x_hil/observations/bsm
+```
+
+- The Raptor topic names are those of `raptor_dbw_can` in the namespace confirmed on XM1
+  (`/raptor_dbw_interface`). `dbw_enabled` (std_msgs/Bool) and `fault_actions_report` are the DBW's own
+  enable and fault-action topics. If a name differs on XM1, the vehicle team uses XM1's name and records it.
+- **Optional:** the CAN frames from `raptor_dbw_can` (`/raptor_dbw_interface/can_rx`, and the transmit topic if
+  XM1 has one), only if easy to record. They are not needed for the evaluation.
+- **The station's status is not a DDS topic** (it is served on the station's local socket). Keep the station's
+  terminal output for the whole session, for example by starting it under `script -f station_<date>.log`. The
+  coordinator's compact status in the bag carries its own DBW interlock verdict.
+- The recorder is the vehicle team's own participant (subscribe only; PARTICIPANTS_DOMAIN5.md §4). It is
+  started before the first `arm` (§2b B7) and stopped after the last R1.
+
+**Evaluate (after the session, on XM1 or on a copy of the bag; read-only):**
+
+```
+ros2 run cuip_v2x_emergency_yield h2_session_bag_check.py <bag_dir> --json h2_session_check.json
+```
+
+- PASS (exit 0) only if: no `enabled: true` in any of the three reports; no report gap > 0.5 s (receive time,
+  including from the bag start to the first report and from the last report to the bag end); no report fault
+  flag (`fault_brake_system`; `fault_accel_pedal_system`, `fault_ch1`, `fault_ch2`; `fault_steering_system`,
+  the same flags as the interlock); and `dbw_enabled` never true.
+- FAIL (exit 1) lists every problem. UNUSABLE (exit 2): a report topic is missing or the bag cannot be read.
+  Either one fails pass criterion 6.
+- `fault_actions_report` is summarized (every flag that was ever true) for the vehicle team to judge; it does
+  not decide the result, because its normal values on XM1 are not documented here.
+- Keep the bag, the JSON result and the station log with the signed card.

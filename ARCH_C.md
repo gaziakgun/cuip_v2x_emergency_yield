@@ -155,15 +155,16 @@ station is specific to the in-lane stop, except the H2 lock, which is stage-spec
 | **D12** (new 2026-12-19) | Unresolved. **`/vehicle/engage` has no publisher on XM1**, so `global_enable` stays `true` and Autoware's engage/disengage **never reaches the DBW** (Autoware publishes `/autoware/engage`; looks like a remap mismatch). The DBW is enabled/disabled only by the E/B buttons and by driver override. There is no software path from Autoware to release the DBW. **No Raptor change** (out of scope). |
 | **D13** (new 2026-12-19) | Unresolved. `global_enable_active_` starts `true`, so `/vehicle/status/control_mode` can report AUTONOMOUS right after the node starts, before the DBW is enabled (not observed, possible by construction). **`control_mode` is not a reliable "DBW disabled" indicator**; H2 uses the three Raptor reports' `enabled` flags instead (H2_TEST_CARD.md P4/A11). No Raptor change. |
 | **D3 + D12 together** | **Hard blocker for H3 beyond creep speed.** While the DBW is enabled, no software component can make the DBW release, and nothing times out a stale command. F8 (gate down) or any Autoware crash during motion leaves only the safety driver. |
-| New Eagle questions | **(a)** What do `SpeedModeDecelLim = 0` and `SpeedModeNegJerkLim = 0` mean to the ECU (default, unlimited, or something else)? **(b)** Does the ECU have a command timeout independent of the rolling counter? Both open; to be asked by the vehicle team. |
+| New Eagle questions | **(a)** What do `SpeedModeDecelLim = 0` and `SpeedModeNegJerkLim = 0` mean to the ECU (default, unlimited, or something else)? **(b)** Does the ECU have a command timeout independent of the rolling counter? Both open; to be asked by the vehicle team. **Not needed for H2; (a) before H2b, (b) before H3** (2026-12-21). |
 | **F6** | Open (gate restart identity / R1 recovery; see the H0 review). |
 | **F7** | Open. |
 | **F11** | For any **moving** test, see section 6. Not implemented. |
 | Publisher identity | Gate trust (7bccd21) checks the single trusted `is_stopped` publisher. Publisher identity validation is **not** fully resolved. |
-| **K1** rclpy traceback on shutdown (known issue, not a fault) | On ctrl-c (SIGINT) of the launch, the coordinator or supervisor sometimes prints `RuntimeError: Unable to convert call argument to Python object` from `rclpy/executors.py _take_subscription → take_message`, and exits with code 1. A shutdown race inside rclpy; it never happened before the SIGINT and caused no failed check (the H2-9 failure in `h2_bench_dbw_stop/` was the separate logger-severity crash, fixed in 35af4ab). Intermittent: 11 occurrences in 8 of the 32 bench run directories in `validation/arch_c_20261218/` (`logs/c_launch.log`): `c_campaign/`, `c_campaign2/` (2), `c_integ/` (2), `c_split/`, `h2_bench_dbw_stop/` (the supervisor), `h2_bench_dbw_r1_stop/` (2), `h2_bench_policy_auto/`, `h2_bench_policy_stop/`. 24 run directories show none. Card: H2_TEST_CARD.md §4a K1. No fix attempted (outside our code; a shutdown-time handler change would need its own review). |
+| **K1** rclpy traceback on shutdown (known issue, not a fault) | On ctrl-c (SIGINT) of the launch, the coordinator or supervisor sometimes prints `RuntimeError: Unable to convert call argument to Python object` from `rclpy/executors.py _take_subscription → take_message`, and exits with code 1. A shutdown race inside rclpy; it never happened before the SIGINT and caused no failed check (the H2-9 failure in `h2_bench_dbw_stop/` was the separate logger-severity crash, fixed in 35af4ab). Intermittent: 12 occurrences in 9 of the 34 bench run directories in `validation/arch_c_20261218/` (`logs/c_launch.log`, to 2026-12-21): `c_campaign/`, `c_campaign2/` (2), `c_integ/` (2), `c_split/`, `h2_bench_dbw_stop/` (the supervisor), `h2_bench_dbw_r1_stop/` (2), `h2_bench_policy_auto/`, `h2_bench_policy_stop/`, `h2_bench_h214_auto/`. 25 run directories show none. Card: H2_TEST_CARD.md §4a K1. No fix attempted (outside our code; a shutdown-time handler change would need its own review). |
 
-Source for D1, D3, D12 and D13: `validation/arch_c_20261218/XM1_DBW_FINDINGS.md` (vehicle team, read-only on
-XM1, 2026-12-19).
+Source for D1, D3, D12 and D13: `docs/XM1_DBW_FINDINGS.md` in this repository since 2026-12-21 (vehicle team,
+read-only on XM1, 2026-12-19; §7 adds the 2026-12-21 measurements and the N1/N2/N4 results). The original
+stays at `validation/arch_c_20261218/XM1_DBW_FINDINGS.md`.
 
 ## 6. F11: release-validity options for moving tests (none implemented)
 
@@ -199,6 +200,11 @@ resumes, so a short motion remains possible. A real fix needs a validity check w
     stop → UNKNOWN and the alarm after 0.50 s. Release refused three ways: the station's R1, the coordinator's
     `prepare_reset`, and `confirm`. `ack` refused too, and our stop kept. Reports resume disabled → the station
     shows DBW DISABLED → `ack` → R1 succeeds and our sources are gone.
+  - **H2-14 (2026-12-21), card S5 as executed on the vehicle**, in `h2_bench_h214_auto/` and
+    `h2_bench_h214_stop/`, **1/1 each**: our coordinator killed (SIGKILL) while its stop is held → the
+    supervisor's stop 0.52 s / 0.49 s later ("yield node heartbeat missing for 0.52 s"), our coordinator's stop
+    kept; R1 with the coordinator dead times out at `prepare_reset` and removes nothing; R2 (restart our launch,
+    then R1) removes both sources.
   - **Bench finding, fixed:** the first runs (`h2_bench_dbw_auto/`, `h2_bench_dbw_stop/`, 13/14) **crashed the
     coordinator** when one process refused and then accepted `arm`. rclpy raises "Logger severity cannot be
     changed between calls" when one call site logs at two severities; `on_arm` and `acknowledge_alarms` did
@@ -260,7 +266,7 @@ Nothing here authorizes a vehicle test.
 |---|---|---|---|
 | H0 | Read-only XM1 review | none | Done; baseline frozen 2026-12-14 (F6, D1/D3 open). 2026-12-19 follow-up (XM1_DBW_FINDINGS.md): GATE_MANUAL_MODE.md Q1, Q2, Q4 answered, Q3 partly (H2b); N3 resolved; D1 and D3 confirmed in the code; D12 and D13 found |
 | H1 / H1b | Bench validation on the development machine (real gate, simulated plant); C campaign and MATRIX.md | none | Done on the bench |
-| **H2** | **Software integration** on the real gate in domain 5. The vehicle is in park with **the DBW not enabled** (three Raptor report `enabled` flags; arming refused and new stops blocked otherwise by the coordinator's DBW interlock; shown by the station and observer) and Autoware not engaged; HIL integration mode (`hil_trigger_without_autonomous`); every stop cleared by R1/R2 | **none, code-verified while the DBW is disabled (Q1)** | Card H2_TEST_CARD.md (draft, rev 2026-12-19f); not approved |
+| **H2** | **Software integration** on the real gate in domain 5. The vehicle is in park with **the DBW not enabled** (three Raptor report `enabled` flags; arming refused and new stops blocked otherwise by the coordinator's DBW interlock; shown by the station and observer) and Autoware not engaged; HIL integration mode (`hil_trigger_without_autonomous`); every stop cleared by R1/R2 | **none, code-verified while the DBW is disabled (Q1)** | Card H2_TEST_CARD.md (draft, rev 2026-12-21); not approved |
 | **H2b** | **Physical brake effect** of a stop: closed area, very low speed, safety driver, coordinated with the vehicle team. Part 1: a normal Autoware stop (D1 reference). Part 2: our stop | yes: creep speed only | Outline below. Documentation only; nothing implemented |
 | H3 | First controlled physical encounter (ambulance from behind) at low speed on a closed course, including the operator-confirmed automatic release path | yes | Not started. **Hard blocker beyond creep speed: D3 + D12** (§8.2). Also needs a separate moving profile (not made), F11 (§6) and trigger margins re-derived from the H2b deceleration measurement (D1) |
 
@@ -367,3 +373,12 @@ creep speed is blocked** until the vehicle team resolves D3 and D12: for example
 by New Eagle, or a reviewed Raptor/launch change that gives software a release path. This project makes no Raptor
 change. The findings limit this blocker to H3 beyond creep speed: in creep-speed H2b the safety driver is the
 planned fallback, which the vehicle team accepts or not in the H2b disposition (§8.1, entry 2).
+
+### 8.3 H3: further items
+
+- **Planner jerk on XM1 (N2, 2026-12-21):** XM1's local `behavior_velocity_planner_common.param.yaml` sets
+  **`max_jerk` −0.5** (upstream −1.0): the planner modules stop more softly than the upstream defaults. Our H2
+  stop goes through `set_stop` and is unaffected. For H3, **the trigger and stop margins must use the actual
+  planner jerk on XM1 (−0.5), not the upstream value**, for example where our stop and a planner stop interact
+  (the stop at a stop line). Source: docs/XM1_DBW_FINDINGS.md §7.3.
+- New Eagle question (b), the ECU command timeout, is needed before H3 (§5, §8.2).

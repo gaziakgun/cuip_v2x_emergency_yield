@@ -22,7 +22,8 @@ vehicle team performs every XM1 step with its normal access; this project does n
 - **Panel commit to install on XM1: `3e4fd59fe40ab72f4d02d1918805c488d4b110db`** (3e4fd59, the HEAD of panel
   `feature/arch-c-native`). It satisfies both requirements:
   - **H2 observer:** 3e4fd59 is the commit that adds the observer's coordinator DBW block (verdict, blocking,
-    last arm refusal) and the A11 banner. H2 needs 3e4fd59 or later.
+    last arm refusal) and the A11 banner. **Pinned exactly: 3e4fd59, no other commit** (H2_REVIEW_PACKAGE.md,
+    vehicle team 2026-12-21).
   - **Shadow relay:** 572d9bf (the relay accepts yield ≥ 48912c7's latched `/v2x/emergency_yield/faults`) is an
     ancestor of 3e4fd59 (`git merge-base --is-ancestor 572d9bf 3e4fd59` succeeds). The relay code
     (`vehicle_test_tools/vehicle_shadow.py`), its test and `deployment/` are byte-identical between 572d9bf and
@@ -173,10 +174,9 @@ Reviewed by (second person): _____________________   Date: ____________
       commit ids. The approval commit Y lands last and unchanged (by fast-forward; not rebased or cherry-picked), so that
       the yield tag points at Y itself.
 - [ ] Tag the merged result, for example `h2-candidate-YYYYMMDD` (yield), and tag the panel the same way.
-      The panel tag must point at 3e4fd59 itself, or, if the merge created new commits, at a commit that has
-      3e4fd59 as an ancestor and no later change to `vehicle_test_tools` (check with
-      `git merge-base --is-ancestor 3e4fd59 <tag>` and `git diff 3e4fd59 <tag> -- src/vehicle_test_tools`,
-      which must be empty). Anything else needs its own review.
+      **The panel tag must point at 3e4fd59 itself** (pinned exactly, 2026-12-21): merge the panel branch by
+      fast-forward, or tag 3e4fd59 directly. Any other panel commit needs its own review and a new package
+      signature.
 - [ ] Record the tag and commit ids here: yield ____________  panel ____________
 
 ## 3. Install on XM1 (vehicle team; normal access; the vehicle parked, Autoware may be down)
@@ -196,12 +196,11 @@ Pre-install:
 Install:
 
 - [ ] `git fetch origin && git checkout <yield tag>` (a detached tag is fine; no local edits).
-- [ ] `git checkout <panel tag>` in `fake_srm_ws` (the tag recorded in §2, which is 3e4fd59 or satisfies the
-      §2 check). The panel moves together with the yield package: yield ≥ 48912c7 adds the latched
+- [ ] `git checkout <panel tag>` in `fake_srm_ws` (the tag recorded in §2, which points at 3e4fd59). The
+      panel moves together with the yield package: yield ≥ 48912c7 adds the latched
       `/v2x/emergency_yield/faults` topic, which the 2dbcc68 shadow relay rejects, and H2 needs the 3e4fd59
-      observer. Verify before building, in `fake_srm_ws`:
-      `git merge-base --is-ancestor 572d9bf HEAD && git merge-base --is-ancestor 3e4fd59 HEAD && echo OK`
-      must print `OK`.
+      observer. Verify before building, in `fake_srm_ws`: `git rev-parse HEAD` prints exactly
+      `3e4fd59fe40ab72f4d02d1918805c488d4b110db`, and `git status --porcelain` is empty.
 - [ ] Build only these packages, with the vehicle team's usual flags, from `/home/cav/autoware`:
       `colcon build --packages-select cuip_v2x_emergency_yield vehicle_test_tools`. Do not rebuild anything else.
 
