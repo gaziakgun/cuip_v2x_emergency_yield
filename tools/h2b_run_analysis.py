@@ -7,7 +7,8 @@ Runs: one per coordinator arming (compact status hil_safety.arming.armed false -
 source removed after it was placed) or at the next arm / the end of the bag. Per run:
 
   latency_s           stop request (first coordinator status with executed_action request_stop) -> first gate
-                      /control/command/control_cmd longitudinal.velocity == 0
+                      /control/command/control_cmd longitudinal.velocity == 0 (gate_target_drop_s: -> the gate's
+                      target first falls, the start of its stop ramp)
   decel_onset_s       gate 0 -> first sustained deceleration (a < -0.3 m/s^2 for >= 0.2 s; a from the vehicle speed)
   stop_time_s, stop_distance_m
                       stop request -> v < 0.1 m/s (distance integrated from the speed)
@@ -245,6 +246,9 @@ def analyze_run(s, t_arm, t_end, t_r1, source=SOURCE):
     v_req = next((v for t, v in speed if t >= t_req), None)
     r['speed_at_request_mps'] = None if v_req is None else round(v_req, 3)
     t_gate0 = first(s.get('control') or [], t_req, lambda row: abs(row[1]) < 1e-3, t_end)
+    v_gate = next((row[1] for row in s.get('control') or [] if row[0] >= t_req), None)
+    t_drop = None if v_gate is None else first(s.get('control') or [], t_req, lambda row: row[1] < v_gate - .05, t_end)
+    r['gate_target_drop_s'] = None if t_drop is None else round(t_drop - t_req, 3)
     t_in_gate = first(s.get('is_stopped') or [], t_req, lambda row: source in row[1], t_end)
     r['latency_s'] = None if t_gate0 is None else round(t_gate0 - t_req, 3)
     r['own_source_in_gate_s'] = None if t_in_gate is None else round(t_in_gate - t_req, 3)
