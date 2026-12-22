@@ -14,6 +14,11 @@ With ``status.compact`` true (only config/vehicle_hil_stop_only.yaml sets it), t
 With ``status.compact`` false (the default, every other profile) the full status is published on /status at
 10 Hz as before, and nothing is published on the detail topic.
 
+Size budget (H2 session finding F1, 2026-12-22): the fixed HIL integration-mode note travels as a short code
+(``INTEGRATION_CODES``; consumers expand it with ``expand_integration``, the station does so for the operator). When
+a status still exceeds the bound, optional parts are dropped in ``DROP_ORDER`` (reason and decision before the
+release blockers) and the compact status says so: ``truncated`` true and ``dropped`` = the dropped keys.
+
 Pure module: no ROS import.
 """
 import json
@@ -26,6 +31,13 @@ TEXT_MAX = 80
 
 DEFAULTS = {'status.compact': False, 'status.detail_enabled': True, 'status.detail_period_s': 1.,
             'status.detail_topic': DETAIL_TOPIC}
+
+# Short codes for fixed texts (compact status) -> the full text (station / observer display).
+# The text equals hil_safety.HIL_INTEGRATION_NOTE (kept here so this module stays import-free; a test checks it).
+INTEGRATION_CODES = {'hil_integration': 'HIL integration mode: AUTONOMOUS not required; no physical effect only '
+                                        'while the DBW is not enabled'}
+# Optional parts dropped, in this order, while a compact status exceeds COMPACT_MAX_BYTES.
+DROP_ORDER = ('srm_hold', 'reason', 'decision', 'release_blockers', 'faults')
 
 ACK_KEYS = ('response_state', 'response_latency_s', 'ownership_state', 'ownership_latency_s', 'own_source_in_gate',
             'other_sources', 'outcome_unknown', 'dispatch_blocked')
@@ -64,6 +76,27 @@ def deciding_track(full):
                 distance_m=_num(track.get('distance_m'), 1), trigger=bool(ev.get('trigger')),
                 tracks=ev.get('track_count') if (ev.get('track_count') or 0) > 1 else None,
                 clusters=len(ev.get('ambiguous_clusters') or []) or None)
+
+
+def integration_code(note):
+    """The compact form of the integration-mode note: its code if it is a known fixed text, else the text."""
+    for code, text in INTEGRATION_CODES.items():
+        if note == text:
+            return code
+    return _text(note, 100)
+
+
+def expand_integration(value):
+    """The full integration-mode text of a compact value (a code, or a text from an older coordinator)."""
+    return INTEGRATION_CODES.get(value, value)
+
+
+def truncation_note(compact):
+    """'status truncated: <dropped keys>' for a truncated compact status, else None (for display)."""
+    if not isinstance(compact, dict) or not compact.get('truncated'):
+        return None
+    dropped = compact.get('dropped')
+    return 'status truncated: ' + (', '.join(str(k) for k in dropped) if dropped else 'dropped keys not reported')
 
 
 def release_blockers(full):
@@ -108,7 +141,7 @@ def compact_status(full, detail_enabled=False, detail_topic=DETAIL_TOPIC):
                       context=dict(stale=sorted(k for k, v in ((hs.get('context') or {}).get('fresh') or {}).items()
                                                 if not v)),
                       supervisor_heartbeat_fresh=hs.get('supervisor_heartbeat_fresh'),
-                      integration=_text((hs.get('integration') or {}).get('note'), 100),
+                      integration=integration_code((hs.get('integration') or {}).get('note')),
                       dbw=dict(verdict=(hs.get('dbw') or {}).get('verdict'),
                                blocking=_text((hs.get('dbw') or {}).get('blocking'), 96)) if hs.get('dbw') else None)
     hold = full.get('srm_hold')
@@ -139,10 +172,18 @@ def encode_compact(full, detail_enabled=False, detail_topic=DETAIL_TOPIC):
     order, if a pathological status would exceed the bound; the essentials (state, ownership, arming, alarms) stay."""
     out = compact_status(full, detail_enabled, detail_topic)
     text = json.dumps(out, allow_nan=False, separators=(',', ':'))
-    for key in ('srm_hold', 'release_blockers', 'reason', 'decision', 'faults'):
+    dropped = []
+
+    def note(key):
+        out['truncated'] = True
+        dropped.append(key)
+        out['dropped'] = list(dropped)
+    for key in DROP_ORDER:
         if len(text.encode()) <= COMPACT_MAX_BYTES:
             break
-        out['truncated'] = True
+        if key not in out:
+            continue
+        note(key)
         if key == 'faults':
             out[key] = ['…']
         else:
@@ -151,9 +192,11 @@ def encode_compact(full, detail_enabled=False, detail_topic=DETAIL_TOPIC):
     if len(text.encode()) > COMPACT_MAX_BYTES:
         ack = out.get('stop_acknowledgment') or {}
         out['stop_acknowledgment'] = {k: ack[k] for k in ('ownership_state', 'own_source_in_gate') if k in ack}
+        note('stop_acknowledgment (partial)')
         if 'hil_safety' in out:
             out['hil_safety'] = {k: out['hil_safety'][k] for k in ('arming', 'encounter_armed', 'alarms', 'dbw')
                                  if k in out['hil_safety']}
+            note('hil_safety (partial)')
         text = json.dumps(out, allow_nan=False, separators=(',', ':'))
     return text
 

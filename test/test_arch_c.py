@@ -1240,7 +1240,10 @@ def test_mode_note_is_in_the_compact_status():
     full['hil_safety']['integration'] = dict(enabled=True, autonomous=False, note=hs.HIL_INTEGRATION_NOTE)
     text = split.encode_compact(full)
     assert len(text.encode()) <= split.COMPACT_MAX_BYTES and 'truncated' not in text
-    assert json.loads(text)['hil_safety']['integration'] == hs.HIL_INTEGRATION_NOTE
+    # F1 (2026-12-22): the fixed note travels as a short code; consumers expand it to the full text.
+    assert json.loads(text)['hil_safety']['integration'] == 'hil_integration'
+    assert split.expand_integration('hil_integration') == hs.HIL_INTEGRATION_NOTE
+    assert split.expand_integration('older coordinator text') == 'older coordinator text'
 
 
 @pytest.mark.parametrize('profile', ['', 'in_lane_stop', 'hil_stop_only', 'shadow'])
@@ -1626,3 +1629,82 @@ def test_f2d_ack_with_a_supervisor_latch_only():
 def test_f2d_ack_without_a_supervisor_status():
     r = _station_ack((False, 'DBW not verified disabled'), None)
     assert r['ok'] is False and r['message'].endswith('supervisor: no supervisor status received')
+
+
+# ---- H2 session finding F1 (2026-12-22): the compact status must not silently drop release_blockers
+S3_FAULTS = ['supervisor_lost', 'own_stop_held_without_autonomy', 'supervisor_heartbeat_stale']
+
+
+def h2_status_at_passage(faults=S3_FAULTS, other_sources=()):
+    """The vehicle H2 status at passage (S1/S3 shape): integration note, DBW block, the S3 faults, passed,
+    ownership confirmed, armed, Autoware not AUTONOMOUS, supervisor heartbeat stale."""
+    full = full_status(faults=faults, tracks=1)          # H2: one injected station, no ambiguous cluster
+    full['ev_classifier'].update(ambiguous_clusters=[], tracks=full['ev_classifier']['tracks'][:1])
+    full.update(state='STOPPING', ambulance_has_passed=True, autonomous=False, resume_ready=False,
+                reason='ambulance has passed; operator recovery: confirm clearance in AUTONOMOUS, or R1 in H2 '
+                       '(integration mode)')
+    full['stop_acknowledgment']['other_sources'] = list(other_sources)
+    hsafe = full['hil_safety']
+    hsafe['supervisor_heartbeat_fresh'] = False
+    hsafe['integration'] = dict(enabled=True, autonomous=False, note=hs.HIL_INTEGRATION_NOTE)
+    hsafe['dbw'] = dict(verdict='disabled', blocking=None, reports=dict(brake=dict(enabled=False)))
+    hsafe['arming']['last_refusal'] = None
+    return full
+
+
+@pytest.mark.parametrize('other_sources, faults', [
+    ((), S3_FAULTS),                                                      # S3 while the supervisor is stalled
+    (('cuip_v2x_emergency_yield_watchdog',),                              # S3 after SIGCONT
+     ['watchdog_stop_in_gate', 'own_stop_held_without_autonomy', 'supervisor_heartbeat_stale'])])
+def test_f1_h2_status_at_passage_keeps_release_blockers(other_sources, faults):
+    text = split.encode_compact(h2_status_at_passage(faults, other_sources))
+    c = json.loads(text)
+    assert len(text.encode()) <= split.COMPACT_MAX_BYTES
+    # Still above 1 KB in this shape (1038 / 1098 B untruncated): only reason (and decision) may go, flagged.
+    assert set(c.get('dropped', [])) <= {'reason', 'decision'}
+    assert bool(c.get('truncated')) == bool(c.get('dropped'))
+    assert c['ambulance_has_passed'] is True and c['faults'] == faults
+    assert c['stop_acknowledgment']['ownership_state'] == 'confirmed'
+    assert c['hil_safety']['arming']['armed'] is True and c['hil_safety']['integration'] == 'hil_integration'
+    assert 'Y2 supervisor stale' in c['release_blockers'] and 'not AUTONOMOUS' in c['release_blockers']
+
+
+def test_f1_forced_oversize_status_reports_truncation_and_the_dropped_keys():
+    full = h2_status_at_passage()
+    full['faults'] = [dict(name='f%02d_' % i + 'x'*30) for i in range(12)]
+    full['hil_safety']['alarms'] = list(hs.OPERATOR_ALARMS)
+    full['stop_acknowledgment']['other_sources'] = ['s'*60]*4
+    text = split.encode_compact(full)
+    c = json.loads(text)
+    assert len(text.encode()) <= split.COMPACT_MAX_BYTES and c['truncated'] is True
+    assert c['dropped'][:2] == ['reason', 'decision']                     # dropped before release_blockers
+    assert 'reason' not in c and 'decision' not in c
+    assert split.truncation_note(c) == 'status truncated: ' + ', '.join(c['dropped'])
+    assert split.truncation_note({'truncated': True}) == 'status truncated: dropped keys not reported'
+    assert split.truncation_note(json.loads(split.encode_compact(full_status()))) is None
+
+
+def test_f1_integration_code_text_equals_the_hil_note():
+    assert split.INTEGRATION_CODES['hil_integration'] == hs.HIL_INTEGRATION_NOTE
+    assert split.integration_code(hs.HIL_INTEGRATION_NOTE) == 'hil_integration'
+    assert split.integration_code(None) is None and split.integration_code('other') == 'other'
+
+
+def test_f1_drop_order_keeps_release_blockers_after_reason_and_decision():
+    assert split.DROP_ORDER.index('reason') < split.DROP_ORDER.index('release_blockers')
+    assert split.DROP_ORDER.index('decision') < split.DROP_ORDER.index('release_blockers')
+
+
+def test_f1_station_summary_expands_the_code_and_shows_truncation():
+    from cuip_v2x_emergency_yield.hil_test_station import DbwMonitor, Injector, Station
+    nominal = json.loads(split.encode_compact(full_status()))
+    nominal['hil_safety']['integration'] = 'hil_integration'
+    for compact, note in ((nominal, None),
+                          (dict(schema=split.COMPACT_SCHEMA, truncated=True, dropped=['reason', 'decision'],
+                                hil_safety=dict(integration='hil_integration')),
+                           'status truncated: reason, decision')):
+        fake = NS(latest={'coordinator': (compact, time.monotonic())}, dbw=DbwMonitor(), injector=Injector(),
+                  state=None)
+        c = Station.summary(fake)['coordinator']
+        assert c['integration'] == hs.HIL_INTEGRATION_NOTE                 # full text for the operator, as before
+        assert c['status_truncated'] == note

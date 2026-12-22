@@ -277,12 +277,15 @@ class Station(StopReset):
                                      reason=c.get('reason'), faults=c.get('faults'), armed=(hs.get('arming') or {}),
                                      encounter_armed=hs.get('encounter_armed'), alarms=hs.get('alarms'),
                                      h2=hs.get('h2'), context_stale=stale,
-                                     integration=hs.get('integration') if isinstance(hs.get('integration'), str)
-                                     else (hs.get('integration') or {}).get('note'), dispatch_blocked=hs.get('dispatch_blocked'),
+                                     integration=status_split.expand_integration(
+                                         hs.get('integration') if isinstance(hs.get('integration'), str)
+                                         else (hs.get('integration') or {}).get('note')),
+                                     dispatch_blocked=hs.get('dispatch_blocked'),
                                      decision=c.get('decision'), ownership=ack.get('ownership_state'),
                                      own_source_in_gate=ack.get('own_source_in_gate'),
                                      passed=c.get('ambulance_has_passed'), release_blockers=c.get('release_blockers'),
                                      compact=c.get('schema') == status_split.COMPACT_SCHEMA,
+                                     status_truncated=status_split.truncation_note(c),
                                      dbw_interlock=hs.get('dbw'), arm_refusal=(hs.get('arming') or {}).get('last_refusal'),
                                      detail_age_s=None if dt is None else round(now-dt, 1),
                                      detail_tracks=None if dt is None else (d.get('ev_classifier') or {}).get('track_count')),
