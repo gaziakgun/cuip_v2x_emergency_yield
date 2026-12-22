@@ -10,6 +10,12 @@ Arming is refused unless the DBW is verified disabled; while armed, a DBW that b
 unknown blocks new stops and releases (never a protective stop) and latches the alarm dbw_not_disabled. It
 never disarms and never removes a stop.
 
+H2b (vehicle_hil_h2b: dbw_interlock.require 'enabled', arming.require_autonomous true): arming needs the DBW
+verified ENABLED on all three reports, Autoware AUTONOMOUS and the ego speed known and within h2.max_speed_mps
+(3.5 m/s). While armed, a takeover (DBW disabled) blocks new stops and releases without an alarm, our stop stays;
+a fault or an unknown DBW state latches dbw_fault_or_unknown (protective stops still go out). The operator reset
+(prepare_reset, R1) needs the DBW verified DISABLED on all three reports AND Autoware NOT in AUTONOMOUS.
+
 Operator services (std_srvs/Trigger), created only with arming enabled:
   /v2x/emergency_yield/arm                 open the arming window (preconditions below)
   /v2x/emergency_yield/disarm              close it (an armed encounter keeps its stop)
@@ -32,7 +38,8 @@ class ArchCNodeMixin:
         self.context_alarm = hs.ContextAlarm() if p['context_alarm.enabled'] else None
         self.dbw = None
         if p.get('dbw_interlock.enabled', False) is True:
-            self.setup_dbw_interlock(p.get('dbw_interlock.namespace', hs.DBW_NAMESPACE), p[hs.DBW_REPORT_MAX_AGE_S])
+            self.setup_dbw_interlock(p.get('dbw_interlock.namespace', hs.DBW_NAMESPACE), p[hs.DBW_REPORT_MAX_AGE_S],
+                                     p.get(hs.DBW_REQUIRE, hs.DBW_REQUIRE_DISABLED))
         self.encounter_armed = False
         self.arch_c_events = []
         self.hil_integration_logged = False
@@ -48,14 +55,14 @@ class ArchCNodeMixin:
             self.ack_alarm_service = self.create_service(Trigger, '/v2x/emergency_yield/acknowledge_alarms',
                                                          self.on_acknowledge_alarms)
 
-    def setup_dbw_interlock(self, namespace, max_age_s):
+    def setup_dbw_interlock(self, namespace, max_age_s, require=hs.DBW_REQUIRE_DISABLED):
         """Subscriptions only. Without raptor_dbw_msgs the interlock stays unverified (arming always refused)."""
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         try:
             from raptor_dbw_msgs import msg as raptor
         except ImportError:
             raptor = None
-        self.dbw = hs.DbwInterlock(max_age_s, available=raptor is not None)
+        self.dbw = hs.DbwInterlock(max_age_s, available=raptor is not None, require=require)
         self.dbw_alarm_logged = False
         if raptor is None:
             self.get_logger().error('DBW interlock: raptor_dbw_msgs not installed; arming will always be refused')
@@ -66,7 +73,8 @@ class ArchCNodeMixin:
             self.create_subscription(getattr(raptor, name), f'{base}/{key}_report',
                                      lambda m, key=key: self.dbw.observe(key, m, time.monotonic()), qos)
         self.get_logger().warn(f'DBW interlock on: {base}/{{brake,accelerator_pedal,steering}}_report, '
-                               f'max age {max_age_s:g} s (subscribe only)')
+                               f'max age {max_age_s:g} s (subscribe only)'
+                               + ('; H2b: arming needs the DBW ENABLED and AUTONOMOUS' if self.dbw.h2b else ''))
 
     @property
     def arch_c_enabled(self):
@@ -95,8 +103,8 @@ class ArchCNodeMixin:
         if getattr(self, 'dbw', None) is not None and self.arming_active(mono):
             was = self.dbw.latched
             why = self.dbw.block(mono)   # latches while armed: DBW enabled, faulted or unknown (abort rule A11)
-            if why and was is None:
-                self.get_logger().error(f'ALARM {hs.DBW_NOT_DISABLED}: {why}. A11: abort, safety driver presses B; '
+            if why and was is None and self.dbw.latched is not None:
+                self.get_logger().error(f'ALARM {self.dbw.alarm_name}: {why}. A11: abort, safety driver presses B; '
                                         'no new stop or release is sent, protective stops still are; still armed')
         if self.context_alarm is not None:
             for name in self.context_alarm.update(mono, fresh):
@@ -166,7 +174,7 @@ class ArchCNodeMixin:
         if self.h2 is not None and self.h2.latched is not None:
             names.append(hs.H2_SPEED_LOCK)
         if getattr(self, 'dbw', None) is not None and self.dbw.latched is not None:
-            names.append(hs.DBW_NOT_DISABLED)
+            names.append(self.dbw.alarm_name)
         return names
 
     def arch_c_release_ok(self):
@@ -215,7 +223,12 @@ class ArchCNodeMixin:
         stays (safe). Recovery when the state stays unknown: H2_TEST_CARD.md §5, 'DBW state permanently unknown'."""
         if getattr(self, 'dbw', None) is None:
             return ''
-        why = self.dbw.block(time.monotonic(), latch=False)
+        why = self.dbw.release_problem(time.monotonic())
+        if self.dbw.h2b or self.p.get(hs.ARMING_REQUIRE_AUTONOMOUS, False) is True:
+            # H2b: R1 needs the DBW verified DISABLED on all three reports AND Autoware not AUTONOMOUS.
+            parts = (['DBW not verified disabled: ' + why] if why else []) + (
+                ['Autoware still AUTONOMOUS'] if self.autonomous() else [])
+            return ('release refused: ' + hs.H2B_RESET_REFUSAL + ': ' + '; '.join(parts)) if parts else ''
         return ('release refused: DBW not verified disabled: ' + why
                 + ' (press B; restore the Raptor reports; ack; then R1)') if why else ''
 
@@ -232,9 +245,11 @@ class ArchCNodeMixin:
         h2 = self.h2.block(mono, latch=False) if self.h2 is not None else ''
         if h2:
             why.append('H2 lock: '+h2)
-        dbw = self.dbw.block(mono, latch=False) if getattr(self, 'dbw', None) is not None else ''
+        dbw = self.dbw.arm_problem(mono) if getattr(self, 'dbw', None) is not None else ''
         if dbw:
-            why.append('DBW not verified disabled: '+dbw)
+            why.append(('DBW not verified enabled (H2b): ' if self.dbw.h2b else 'DBW not verified disabled: ')+dbw)
+        if self.p.get(hs.ARMING_REQUIRE_AUTONOMOUS, False) is True and not self.autonomous():
+            why.append('Autoware not AUTONOMOUS (H2b arms only while Autoware drives)')
         if self.p['watchdog.enabled'] and not self.supervisor.usable_for_release(mono):
             why.append('supervisor not usable (alive, no alarm, fresh heartbeat)')
         if self.adapter.outcome_unknown:

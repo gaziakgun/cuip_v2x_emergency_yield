@@ -48,7 +48,7 @@ from .shoulder_search import (
     motion_status, point_at)
 from .deployment import (native_execution_blockers, native_execution_requested, startup_refusal,
                          deployment_profile_refusal, HIL_PROFILE, hil_domain_refusal,
-                         VEHICLE_HIL_PROFILE, vehicle_hil_domain_refusal)
+                         VEHICLE_HIL_PROFILES, vehicle_hil_domain_refusal)
 from .action_authority import (ActionAuthority, VELOCITY_LIMIT, STOP, ROUTE, LATERAL, LANE_CHANGE, SHADOW_FACTOR_TOPIC, SHADOW_WALL_TOPIC,
                                create_publisher as create_guarded_publisher, is_real,
                                reject_parameter_updates)
@@ -153,12 +153,12 @@ class EmergencyYieldNode(ArchCNodeMixin, EvNodeMixin, PulloverNodeMixin, Node):
             except Exception:     # noqa: BLE001 - unknown domain refuses
                 domain = None
             refusal = hil_domain_refusal(domain)
-        if not refusal and self.p['deployment_profile'] == VEHICLE_HIL_PROFILE:
+        if not refusal and self.p['deployment_profile'] in VEHICLE_HIL_PROFILES:
             try:
                 domain = self.context.get_domain_id()
             except Exception:     # noqa: BLE001 - unknown domain refuses
                 domain = None
-            refusal = vehicle_hil_domain_refusal(domain)
+            refusal = vehicle_hil_domain_refusal(domain, profile=self.p['deployment_profile'])
             if not refusal:
                 from .deployment import vehicle_hil_approval_warnings
                 for text in vehicle_hil_approval_warnings():

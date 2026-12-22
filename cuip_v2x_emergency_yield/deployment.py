@@ -123,6 +123,13 @@ APPROVAL_MODULE = 'cuip_v2x_emergency_yield.vehicle_hil_approval'
 # The stage this profile is approved for. A future H2b or H3 profile must require its OWN stage value
 # ('H2b', 'H3'), so that an H2 approval can never start it, and vice versa.
 VEHICLE_HIL_STAGE = 'H2'
+# H2b (creep-speed braking test, DBW ENABLED, Autoware-driven; H2B_SESSION_COMMANDS.md): its own profile and its
+# own stage. Each approved-mode profile accepts exactly its stage (no cross-use): an H2 approval never starts
+# vehicle_hil_h2b and an H2b approval never starts vehicle_hil_stop_only.
+VEHICLE_HIL_H2B_PROFILE = 'vehicle_hil_h2b'
+VEHICLE_HIL_H2B_STAGE = 'H2b'
+VEHICLE_HIL_STAGES = {VEHICLE_HIL_PROFILE: VEHICLE_HIL_STAGE, VEHICLE_HIL_H2B_PROFILE: VEHICLE_HIL_H2B_STAGE}
+VEHICLE_HIL_PROFILES = tuple(VEHICLE_HIL_STAGES)
 # The approval file's fields, in order, and the type each must have when set (vehicle_hil_approval.py).
 APPROVAL_FIELDS = ('VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID', 'APPROVED_STAGE', 'APPROVED_UNTIL',
                    'APPROVED_HOSTNAME', 'APPROVED_MACHINE_ID_SHA256', 'APPROVED_CYCLONEDDS_SHA256')
@@ -257,12 +264,20 @@ def _cyclonedds_hint(found_text, approved_hash):
 _DOMAIN_FROM_ENVIRONMENT = object()
 
 
-def vehicle_hil_approved_refusal(environ=None, domain_id=_DOMAIN_FROM_ENVIRONMENT):
+def _vehicle_profile(profile):
+    if profile not in VEHICLE_HIL_STAGES:
+        raise ValueError(f'not a vehicle HIL profile: {profile!r} (one of {", ".join(VEHICLE_HIL_PROFILES)})')
+    return profile
+
+
+def vehicle_hil_approved_refusal(environ=None, domain_id=_DOMAIN_FROM_ENVIRONMENT, profile=VEHICLE_HIL_PROFILE):
     """Approved mode: every rule (H2_REVIEW_PACKAGE.md item 1), each failure with its own text, joined by ' | ';
     '' if all pass. ``domain_id``: the DDS domain actually joined (None when it could not be read: refused);
     left out, ROS_DOMAIN_ID is checked instead. Callers use it only when vehicle_hil_approval() says approved."""
+    profile = _vehicle_profile(profile)
+    stage = VEHICLE_HIL_STAGES[profile]
     approved, values, problem = vehicle_hil_approval()
-    head = f'deployment profile {VEHICLE_HIL_PROFILE!r} refuses to start (approved mode): '
+    head = f'deployment profile {profile!r} refuses to start (approved mode): '
     if not approved:
         return head + (problem or 'not approved')
     unset = [name for name, value in values.items() if value is None]
@@ -272,8 +287,8 @@ def vehicle_hil_approved_refusal(environ=None, domain_id=_DOMAIN_FROM_ENVIRONMEN
     env = os.environ if environ is None else environ
     bad = []
     # Stage.
-    if values['APPROVED_STAGE'] != VEHICLE_HIL_STAGE:
-        bad.append(f'this profile accepts only APPROVED_STAGE {VEHICLE_HIL_STAGE!r} '
+    if values['APPROVED_STAGE'] != stage:
+        bad.append(f'this profile accepts only APPROVED_STAGE {stage!r} '
                    f'(the approval is for {values["APPROVED_STAGE"]!r})')
     # Clock, then expiry.
     import datetime
@@ -357,34 +372,69 @@ def vehicle_hil_approval_warnings(environ=None):
     return []
 
 
-def _not_approved(text, problem):
+def _not_approved(text, problem, profile=VEHICLE_HIL_PROFILE):
     if not text:
         return ''
-    text = text.replace(repr(HIL_PROFILE), repr(VEHICLE_HIL_PROFILE)) + f' {VEHICLE_HIL_REVIEW_NOTE}.'
+    text = text.replace(repr(HIL_PROFILE), repr(profile)) + f' {VEHICLE_HIL_REVIEW_NOTE}.'
     return text + (f' ({problem})' if problem else '')
 
 
-def vehicle_hil_isolation_refusal(environ=None):
+def vehicle_hil_isolation_refusal(environ=None, profile=VEHICLE_HIL_PROFILE):
     """Not approved: the same isolation as hil_stop_only. Approved: every approved-mode rule
     (vehicle_hil_approved_refusal), with ROS_DOMAIN_ID as the domain. Text, else ''."""
     approved, _, problem = vehicle_hil_approval()
     if approved:
-        return vehicle_hil_approved_refusal(environ)
-    return _not_approved(hil_isolation_refusal(environ), problem)
+        return vehicle_hil_approved_refusal(environ, profile=profile)
+    return _not_approved(hil_isolation_refusal(environ), problem, _vehicle_profile(profile))
 
 
-def vehicle_hil_domain_refusal(domain_id, environ=None):
+def vehicle_hil_domain_refusal(domain_id, environ=None, profile=VEHICLE_HIL_PROFILE):
     """The DDS domain the process actually joined, by the same rules as vehicle_hil_isolation_refusal."""
     approved, _, problem = vehicle_hil_approval()
     if approved:
-        return vehicle_hil_approved_refusal(environ, domain_id=domain_id)
-    return _not_approved(hil_domain_refusal(domain_id), problem)
+        return vehicle_hil_approved_refusal(environ, domain_id=domain_id, profile=profile)
+    return _not_approved(hil_domain_refusal(domain_id), problem, _vehicle_profile(profile))
+
+
+def _parameters_profile(parameters):
+    """The vehicle HIL profile a parameter set names (vehicle_hil_stop_only when it names none)."""
+    profile = parameters.get('deployment_profile') or VEHICLE_HIL_PROFILE
+    return profile if profile in VEHICLE_HIL_STAGES else VEHICLE_HIL_PROFILE
+
+
+def vehicle_speed_limit(profile):
+    """The highest h2.max_speed_mps a vehicle HIL profile may set outside a bench override."""
+    from .hil_safety import H2_MAX_SPEED_LIMIT_MPS, H2B_MAX_SPEED_LIMIT_MPS
+    return H2B_MAX_SPEED_LIMIT_MPS if profile == VEHICLE_HIL_H2B_PROFILE else H2_MAX_SPEED_LIMIT_MPS
+
+
+def _stage_mode_problems(profile, get):
+    """The H2 / H2b mode keys each vehicle HIL profile must carry (no cross-use)."""
+    from .hil_safety import DBW_REQUIRE, DBW_REQUIRE_DISABLED, DBW_REQUIRE_ENABLED, ARMING_REQUIRE_AUTONOMOUS
+    wrong = []
+    require = get(DBW_REQUIRE, DBW_REQUIRE_DISABLED)
+    if profile == VEHICLE_HIL_H2B_PROFILE:
+        if require != DBW_REQUIRE_ENABLED:
+            wrong.append(f'{DBW_REQUIRE} (must be {DBW_REQUIRE_ENABLED!r} in H2b)')
+        if get(ARMING_REQUIRE_AUTONOMOUS) is not True:
+            wrong.append(f'{ARMING_REQUIRE_AUTONOMOUS} (must be true in H2b)')
+        if get('hil_trigger_without_autonomous', False) is not False:
+            wrong.append('hil_trigger_without_autonomous (must be false in H2b)')
+    else:
+        if require != DBW_REQUIRE_DISABLED:
+            wrong.append(f'{DBW_REQUIRE} (must be {DBW_REQUIRE_DISABLED!r} in H2)')
+        if get(ARMING_REQUIRE_AUTONOMOUS, False) is not False:
+            wrong.append(f'{ARMING_REQUIRE_AUTONOMOUS} (must be false in H2)')
+    return wrong
 
 
 def vehicle_hil_refusal(parameters, environ=None):
-    """Invariants of vehicle_hil_stop_only (ARCH_C.md), else ''. ``parameters``: flat dotted keys."""
-    from .hil_safety import ARMING_MAX_WINDOW_S, H2_MAX_SPEED_LIMIT_MPS, DBW_REPORT_MAX_AGE_S, DBW_REPORT_MAX_AGE_LIMIT_S
-    isolation = vehicle_hil_isolation_refusal(environ)
+    """Invariants of vehicle_hil_stop_only and vehicle_hil_h2b (ARCH_C.md), else ''. ``parameters``: flat
+    dotted keys."""
+    from .hil_safety import ARMING_MAX_WINDOW_S, DBW_REPORT_MAX_AGE_S, DBW_REPORT_MAX_AGE_LIMIT_S
+    profile = _parameters_profile(parameters)
+    limit = vehicle_speed_limit(profile)
+    isolation = vehicle_hil_isolation_refusal(environ, profile=profile)
     if isolation:
         return isolation
     get = parameters.get
@@ -409,8 +459,8 @@ def vehicle_hil_refusal(parameters, environ=None):
     speed = get('h2.max_speed_mps')
     if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not speed > 0:
         wrong.append('h2.max_speed_mps (must be positive)')
-    elif speed > H2_MAX_SPEED_LIMIT_MPS and not (get('h2.bench_override') is True and not hil_isolation_refusal(environ)):
-        wrong.append(f'h2.max_speed_mps (must be <= {H2_MAX_SPEED_LIMIT_MPS:g}; a higher value only with '
+    elif speed > limit and not (get('h2.bench_override') is True and not hil_isolation_refusal(environ)):
+        wrong.append(f'h2.max_speed_mps (must be <= {limit:g}; a higher value only with '
                      'h2.bench_override in an isolated bench domain)')
     if get('h2.bench_override') is True and hil_isolation_refusal(environ):
         wrong.append('h2.bench_override (isolated bench domains only)')
@@ -436,17 +486,20 @@ def vehicle_hil_refusal(parameters, environ=None):
         wrong.append('dbw_interlock.namespace (an absolute ROS namespace)')
     if get('status.detail_enabled') is True and hil_isolation_refusal(environ):
         wrong.append('status.detail_enabled (isolated bench domains only)')
+    wrong += _stage_mode_problems(profile, get)
     if wrong:
-        return (f'deployment profile {VEHICLE_HIL_PROFILE!r} refuses to start: ' + ', '.join(wrong)
+        return (f'deployment profile {profile!r} refuses to start: ' + ', '.join(wrong)
                 + f'. {VEHICLE_HIL_REVIEW_NOTE}. Vehicle profiles are reviewed files; do not override them.')
     return ''
 
 
 def supervisor_vehicle_hil_refusal(parameters, environ=None):
     """The supervisor's share of the vehicle_hil_stop_only invariants (it does not declare the
-    coordinator's input parameters), else ''."""
-    from .hil_safety import ARMING_MAX_WINDOW_S, H2_MAX_SPEED_LIMIT_MPS
-    isolation = vehicle_hil_isolation_refusal(environ)
+    coordinator's input parameters), else ''. Also for vehicle_hil_h2b."""
+    from .hil_safety import ARMING_MAX_WINDOW_S
+    profile = _parameters_profile(parameters)
+    limit = vehicle_speed_limit(profile)
+    isolation = vehicle_hil_isolation_refusal(environ, profile=profile)
     if isolation:
         return isolation
     get = parameters.get
@@ -465,10 +518,10 @@ def supervisor_vehicle_hil_refusal(parameters, environ=None):
         wrong.append('arming.enabled / arming.window_s')
     speed = get('h2.max_speed_mps')
     if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not speed > 0 or (
-            speed > H2_MAX_SPEED_LIMIT_MPS and not (get('h2.bench_override') is True and not hil_isolation_refusal(environ))):
-        wrong.append(f'h2.max_speed_mps (positive, <= {H2_MAX_SPEED_LIMIT_MPS:g} outside an isolated bench)')
+            speed > limit and not (get('h2.bench_override') is True and not hil_isolation_refusal(environ))):
+        wrong.append(f'h2.max_speed_mps (positive, <= {limit:g} outside an isolated bench)')
     if wrong:
-        return (f'deployment profile {VEHICLE_HIL_PROFILE!r} (supervisor) refuses to start: ' + ', '.join(wrong)
+        return (f'deployment profile {profile!r} (supervisor) refuses to start: ' + ', '.join(wrong)
                 + f'. {VEHICLE_HIL_REVIEW_NOTE}.')
     return ''
 
@@ -479,13 +532,19 @@ def deployment_profile_refusal(parameters, environ=None):
     if parameters.get('hil_trigger_without_autonomous', False) is not False and profile != VEHICLE_HIL_PROFILE:
         return (f'hil_trigger_without_autonomous is allowed only in the {VEHICLE_HIL_PROFILE!r} profile '
                 f'(deployment_profile {profile!r}); refusing to start')
+    from .hil_safety import DBW_REQUIRE, DBW_REQUIRE_DISABLED, ARMING_REQUIRE_AUTONOMOUS
+    if profile not in VEHICLE_HIL_PROFILES and (
+            parameters.get(DBW_REQUIRE, DBW_REQUIRE_DISABLED) != DBW_REQUIRE_DISABLED
+            or parameters.get(ARMING_REQUIRE_AUTONOMOUS, False) is not False):
+        return (f'{DBW_REQUIRE} / {ARMING_REQUIRE_AUTONOMOUS} may differ from their defaults only in the '
+                f'{VEHICLE_HIL_H2B_PROFILE!r} profile (deployment_profile {profile!r}); refusing to start')
     if profile == '':
         return ''
     on = lambda key: parameters.get(key, False) is not False
     bad = [k for k in NO_VEHICLE_PROFILE_FLAGS if on(k)]
-    if profile in ('in_lane_stop', HIL_PROFILE, VEHICLE_HIL_PROFILE):
+    if profile in ('in_lane_stop', HIL_PROFILE) + VEHICLE_HIL_PROFILES:
         bad += [k for k in LONGITUDINAL_ONLY_OFF if on(k)]
-    if profile == VEHICLE_HIL_PROFILE:
+    if profile in VEHICLE_HIL_PROFILES:
         text = vehicle_hil_refusal(parameters, environ)
         if text:
             return text
