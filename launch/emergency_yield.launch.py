@@ -1,6 +1,7 @@
 from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, RegisterEventHandler
+from launch.event_handlers import OnProcessStart
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -65,14 +66,45 @@ def nodes(context):
         result.append(Node(package='cuip_v2x_emergency_yield', executable='map_observer',
                            output='screen', parameters=[{'use_sim_time': ParameterValue(
                                LaunchConfiguration('use_sim_time'), value_type=bool)}]))
-    result.append(Node(package='cuip_v2x_emergency_yield', executable='emergency_yield', output='screen',
-        parameters=[params_file, {'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
-                                  'execute_actions': ParameterValue(LaunchConfiguration('execute_actions'), value_type=bool),
-                                  'pull_over.enabled': enabled,
+    watchdog = watchdog_settings(params)
+    common = {'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
+              'execute_actions': ParameterValue(LaunchConfiguration('execute_actions'), value_type=bool)}
+    # Watchdog: the yield node is respawned after a crash; the supervisor starts first
+    # (the yield node is started once, when the supervisor process has started) and is
+    # independent of the yield node's restarts (yield_supervisor.py, README "Yield node
+    # watchdog"). Both respawn only after watchdog.respawn_delay_s, which must exceed the
+    # DDS participant lease: a SIGKILLed process stays in the other nodes' graph until
+    # its lease expires, and a new node with the same name inside that window makes
+    # Autoware's duplicated_node_checker report ERROR -> MRM (seen in sim with 2 s).
+    yield_node = Node(package='cuip_v2x_emergency_yield', executable='emergency_yield', output='screen',
+        respawn=watchdog['enabled'], respawn_delay=watchdog['respawn_delay_s'],
+        parameters=[params_file, dict(common, **{'pull_over.enabled': enabled,
                                   'native_pull_over.enabled': native,
                                   'native_pull_over.dry_run': dry_run,
-                                  'native_pull_over.route_actions_enabled': route_actions, **limit_files(context)}]))
+                                  'native_pull_over.route_actions_enabled': route_actions, **limit_files(context)})])
+    if not watchdog['enabled']:
+        result.append(yield_node)
+        return result
+    supervisor = Node(package='cuip_v2x_emergency_yield', executable='yield_supervisor', output='screen',
+                      respawn=True, respawn_delay=watchdog['respawn_delay_s'],
+                      parameters=[params_file, common])
+    result.append(supervisor)
+    result.append(RegisterEventHandler(OnProcessStart(target_action=supervisor, on_start=[yield_node],
+                                                      handle_once=True)))
     return result
+
+
+def watchdog_settings(params):
+    """watchdog.enabled (default true) and watchdog.respawn_delay_s (default 12 s) from the
+    parameter file (nested or dotted keys)."""
+    nested = params.get('watchdog', {}) or {}
+    enabled = nested.get('enabled', params.get('watchdog.enabled', True))
+    delay = nested.get('respawn_delay_s', params.get('watchdog.respawn_delay_s', 12.))
+    if type(enabled) is not bool:
+        raise ValueError('watchdog.enabled must be a boolean')
+    if type(delay) not in (int, float) or not 0. <= delay <= 30.:
+        raise ValueError('watchdog.respawn_delay_s must be in [0, 30] s')
+    return dict(enabled=enabled, respawn_delay_s=float(delay))
 
 
 def generate_launch_description():

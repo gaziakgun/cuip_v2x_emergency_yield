@@ -27,6 +27,25 @@
     execute_actions: false
     # Native routing is a separately gated extension. These defaults issue NO
     # new routing or stop/resume commands, even if native screening is enabled.
+    # SRM-timeout hold (srm_hold.py). While a yield is active and SRMs stop:
+    #  - last known ambulance ahead of the ego and moving away (opening faster than
+    #    min_opening_mps): release after passed_release_grace_s;
+    #  - otherwise (behind, approaching, unknown): hold max_hold_s, WARN every
+    #    warn_period_s, then release; max_hold_s <= 0 holds indefinitely.
+    # A release only replaces the clearance evidence: the own stop, route, mode and
+    # trajectory checks of the normal release path still apply. A fresh SRM cancels
+    # the hold. Operator release: ros2 service call /emergency_yield/release_yield
+    # std_srvs/srv/Trigger.
+    srm_hold:
+      passed_release_grace_s: 2.0
+      max_hold_s: 30.0
+      min_opening_mps: 0.5
+      warn_period_s: 1.0
+    # Re-trigger suppression: after a completed yield or ~/release_yield, the
+    # same station_id starts no new yield until it is seen ahead of the ego
+    # beyond yield_release_distance_m, or no SRM arrives from it for this long.
+    retrigger:
+      srm_silence_s: 10.0
     native_pull_over:
       enabled: false
       dry_run: true
@@ -126,3 +145,15 @@
       # autoware_launch. Screening stays disabled if either is unavailable.
       vehicle_info_file: ''
       planner_parameters_file: ''
+    # Watchdog (yield_supervisor.py; README "Yield node watchdog"): the supervisor stops the
+    # ego (moderate stop, own source) when the yield node's heartbeat is missing for more than
+    # timeout_s while it was protecting (any mode except idle / monitoring / inhibited), raises
+    # the operator alarm and reports on /diagnostics; the yield node is respawned. With
+    # execute_actions false: alarm and diagnostics only.
+    watchdog:
+      enabled: true
+      timeout_s: 0.5
+      adopt_hold_s: 1.0               # the respawned node holds its own stop this long before the watchdog releases
+      respawn_delay_s: 12.0             # > the DDS participant lease (Cyclone 10 s; Fast DDS 20 s -> use 22): see README "Yield node watchdog"
+      source: cuip_v2x_emergency_yield_watchdog
+      heartbeat_topic: /v2x/emergency_yield/heartbeat

@@ -13,6 +13,7 @@ ament_python_install_package(${PROJECT_NAME})
 install(PROGRAMS
   scripts/emergency_yield
   scripts/reset_stop
+  scripts/yield_supervisor
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -38,6 +39,9 @@ if(BUILD_TESTING)
   ament_add_pytest_test(phase1_readiness test/test_phase1_readiness.py)
   ament_add_pytest_test(task5g_dynamic_authorization test/test_task5g_dynamic_authorization.py)
   ament_add_pytest_test(no_simulation_dependency test/test_no_simulation_dependency.py)
+  ament_add_pytest_test(srm_hold_and_release test/test_srm_hold.py)
+  ament_add_pytest_test(retrigger test/test_retrigger.py)
+  ament_add_pytest_test(watchdog test/test_watchdog.py)
   ament_add_pytest_test(ros_integration test/test_ros_integration.py TIMEOUT 90)
 endif()
 ament_package()

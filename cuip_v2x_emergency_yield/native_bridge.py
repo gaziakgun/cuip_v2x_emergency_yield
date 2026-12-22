@@ -522,7 +522,10 @@ class NativeBridge:
             stop_pending=n.adapter.future is not None,stop_unknown=n.adapter.outcome_unknown,
             routing_pending=self.router.future is not None,
             routing_unknown=any(v.state=='unknown' for v in self.router.ledger.values()),other_stop=bool(n.adapter.other_sources),
-            existing_hold=n.adapter.own_hold,continuation_ready=n.release_checks_ready)
+            existing_hold=n.adapter.own_hold,continuation_ready=n.release_checks_ready,
+            # SRM-timeout hold / release grants, decided by the node (srm_hold.py, ~/release_yield).
+            srm_hold=bool(getattr(n,'native_srm_hold',False)),
+            yield_cleared=bool(getattr(n,'native_yield_cleared',False)))
         if outcome:o.rpc_state=outcome.state;o.rpc_key=outcome.key
         search=n.shoulder_search
         map_fresh=search is not None and time.monotonic()-n.map_receipt<=p['pull_over.map_timeout_s']
@@ -826,7 +829,8 @@ class NativeBridge:
                 # Restoring the mission needs this session's own acknowledged hold
                 # and passage evidence for the approach side bound to the request;
                 # an in-lane resume has the policy's confirmed radius clearance.
-                cleared=self.passage['passed'] or (self.policy.inlane_resume and self.policy.auto_resume)
+                cleared=(self.passage['passed'] or (self.policy.inlane_resume and self.policy.auto_resume)
+                         or self.observation.yield_cleared)
                 route_authorized &= bool(cleared and self.observation.stop_observed
                                          and self.observation.stop_accepted)
             self.router.submit(intent.key,intent.kind,data,time.monotonic(),
@@ -844,7 +848,8 @@ class NativeBridge:
             # Automatic resume after an arrival: only for this encounter's own
             # arrival, with confirmed passage and a fully valid context.
             f=self.policy
-            resume_authorized=bool(authorized and f.auto_resume and f.arrived and self.passage['passed']
+            resume_authorized=bool(authorized and f.auto_resume and f.arrived
+                                   and (self.passage['passed'] or self.observation.yield_cleared)
                                    and self.observation.context_valid)
             data=(f.mission.remaining(f.candidate['road_lanelet_id']) if intent.kind=='set_return' else {})
             self.router.submit(intent.key,intent.kind,data,time.monotonic(),
