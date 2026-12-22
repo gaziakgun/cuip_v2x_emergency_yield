@@ -24,7 +24,11 @@ TYPES = dict(status='std_msgs/msg/String', bsm='std_msgs/msg/String', control='a
              imu='sensor_msgs/msg/Imu', accel_cmd='raptor_dbw_msgs/msg/AcceleratorPedalCmd',
              brake_cmd='raptor_dbw_msgs/msg/BrakeCmd', brake_report='raptor_dbw_msgs/msg/BrakeReport',
              accelerator_pedal_report='raptor_dbw_msgs/msg/AcceleratorPedalReport',
-             steering_report='raptor_dbw_msgs/msg/SteeringReport')
+             steering_report='raptor_dbw_msgs/msg/SteeringReport', wheel='raptor_dbw_msgs/msg/WheelSpeedReport',
+             imu_dbw='sensor_msgs/msg/Imu', imu_novatel='sensor_msgs/msg/Imu',
+             limit_default='autoware_internal_planning_msgs/msg/VelocityLimit',
+             limit='autoware_internal_planning_msgs/msg/VelocityLimit',
+             limit_current='autoware_internal_planning_msgs/msg/VelocityLimit')
 
 
 def series(name):
@@ -57,12 +61,18 @@ def message(key, row):
         m.pose.pose.position.x, m.pose.pose.position.y, m.twist.twist.linear.x = row[1], row[2], row[3]
     elif key == 'mode':
         m.mode, m.is_autoware_control_enabled = row[1], row[2]
-    elif key == 'imu':
+    elif key in ('imu', 'imu_dbw', 'imu_novatel'):
         m.linear_acceleration.x = row[1]
+    elif key == 'wheel':                                  # row (t, m/s) -> four wheels in rad/s
+        m.header.stamp = _time(t)
+        m.front_left = m.front_right = m.rear_left = m.rear_right = row[1] / RA.WHEEL_RADIUS_M
+    elif key.startswith('limit'):
+        m.max_velocity, m.sender = row[1], row[2]
     elif key == 'accel_cmd':
         m.speed_cmd, m.pedal_cmd, m.accel_limit, m.enable = row[1], row[2], row[3], row[4]
     elif key == 'brake_cmd':
         m.pedal_cmd, m.decel_limit, m.enable = row[1], row[2], row[3]
+        m.decel_negative_jerk_limit = 2.5
     else:
         m.enabled = row[1]
     return m
@@ -113,7 +123,8 @@ def test_b2_nominal_run_passes_with_the_measured_values(tmp_path):
     assert r['takeover_s'] is not None and r['takeover_s'] > r['stop_time_s']
     assert r['dbw_cmd']['speed_cmd']['max'] == 0. and r['dbw_cmd']['brake_pedal_cmd_max'] == 0.
     assert r['dbw_cmd']['brake_decel_limit_values'] == [0.] and r['dbw_cmd']['accel_limit_values'] == [2.]
-    assert r['speed_topic'] == RA.TOPICS['odom']                    # the bench has no velocity_status
+    assert r['speed_topic'] == RA.TOPICS['odom']                    # the bench has no wheel speed report
+    assert r['inject_to_request_ok'] is True and out['criteria']['inject_to_request_max_s'] == 1.5
 
 
 def test_b3_d1_fault_run_fails_with_no_decel_onset(tmp_path):
@@ -168,3 +179,67 @@ def test_cli_json_and_plot(tmp_path):
     assert code == 0 and out['result'] == 'PASS'
     assert os.path.getsize(out['plots'][0]) > 10000
     assert RA.main([str(tmp_path / 'missing')]) == 2
+
+
+def with_wheel(s, scale=1., stop_shift_s=0.):
+    """The bench series plus a wheel_speed_report series derived from the localization speed (x ``scale``,
+    re-timed by ``stop_shift_s``), the XM1 velocity-limit topics and the two extra IMUs."""
+    s = copy.deepcopy(s)
+    s['wheel'] = [(t + stop_shift_s, v * scale) for t, _, _, v in s['odom']]
+    t0 = s['odom'][0][0]
+    s['limit_default'] = [(t0, 3., 'api')]
+    s['limit'] = [(t0 + .01, 3., 'api')]
+    s['limit_current'] = [(t0 + .02, 3., 'api')]
+    # The bench has no IMU: -1 m/s^2 on the primary, the sign flipped on the Raptor IMU, -1.2 on the NovAtel.
+    s['imu'] = [(t, -1.) for t, _, _, _ in s['odom']]
+    s['imu_dbw'] = [(t, 1.) for t, _, _, _ in s['odom']]
+    s['imu_novatel'] = [(t, -1.2) for t, _, _, _ in s['odom']]
+    return s
+
+
+def test_wheel_speed_is_the_primary_speed_and_all_sources_are_reported(tmp_path):
+    out, loaded, _ = run(tmp_path, with_wheel(series('B2'), scale=1.02))
+    r = out['runs'][0]
+    assert r['verdict'] == 'PASS' and r['speed_topic'] == RA.TOPICS['wheel']
+    src = r['speed_sources']
+    assert set(src) == {RA.TOPICS['wheel'], RA.TOPICS['odom']}
+    assert src[RA.TOPICS['wheel']]['primary'] is True and src[RA.TOPICS['odom']]['primary'] is False
+    # rad/s x 0.365 m round trip: the wheel speed reads 2 % above localization, the stops agree
+    assert src[RA.TOPICS['wheel']]['speed_at_request_mps'] == pytest.approx(
+        1.02 * src[RA.TOPICS['odom']]['speed_at_request_mps'], rel=.01)
+    assert src[RA.TOPICS['wheel']]['stop_time_s'] == pytest.approx(src[RA.TOPICS['odom']]['stop_time_s'], abs=.1)
+    assert loaded['wheel'][5][1] == pytest.approx(1.02 * series('B2')['odom'][5][3], abs=1e-4)
+
+
+def test_stop_and_onset_come_from_the_wheel_speed_when_recorded(tmp_path):
+    # Localization unchanged (PASS on its own); the wheel speed alone holds 2.55 m/s for 2.5 s more after gate 0
+    # + 0.2 s (as in test_late_onset_and_long_stop_fail): the verdict follows the wheel speed.
+    s = with_wheel(series('B2'))
+    gate0 = RA.analyze(series('B2'))['runs'][0]['_t']['gate0']
+    hold_from, delay = gate0 + .2, 2.5
+    s['wheel'] = [row for row in s['wheel'] if row[0] < hold_from] + \
+        [(t, 2.55) for t, _ in s['wheel'] if hold_from <= t < hold_from + delay] + \
+        [(t + delay, v) for t, v in s['wheel'] if t >= hold_from]
+    out, _, _ = run(tmp_path, s)
+    r = out['runs'][0]
+    odom = r['speed_sources'][RA.TOPICS['odom']]
+    assert r['speed_topic'] == RA.TOPICS['wheel'] and r['decel_onset_s'] > 2.
+    assert any('decel onset' in f for f in r['failures']), r['failures']
+    assert r['stop_time_s'] == pytest.approx(odom['stop_time_s'] + delay, abs=.1)
+
+
+def test_velocity_limit_imus_and_dbw_command_fields_are_reported(tmp_path):
+    out, _, _ = run(tmp_path, with_wheel(series('B2')))
+    r = out['runs'][0]
+    lim = r['velocity_limit']
+    for key in ('limit_default', 'limit', 'limit_current'):
+        assert lim[RA.TOPICS[key]]['max_velocity'] == 3. and lim[RA.TOPICS[key]]['sender'] == 'api'
+    imu = r['imu_peaks']
+    assert imu[RA.TOPICS['imu']]['min_x'] == -1. and imu[RA.TOPICS['imu_dbw']]['max_x'] == 1.
+    assert imu[RA.TOPICS['imu_novatel']]['min_x'] == -1.2 and r['imu_peak_decel_mps2'] == 1.
+    f = r['dbw_cmd']['fields']
+    assert f['accelerator_pedal_cmd']['speed_cmd']['max'] == 0. and 'accel_positive_jerk_limit' in \
+        f['accelerator_pedal_cmd'] and 'control_type.value' in f['accelerator_pedal_cmd']
+    assert f['brake_cmd']['decel_limit']['max'] == 0. and f['brake_cmd']['decel_negative_jerk_limit']['last'] == 2.5
+    assert f['brake_cmd']['pedal_cmd']['max'] == 0. and 'enable' in f['brake_cmd']
+    assert out['speed_source_order'][0] == RA.TOPICS['wheel']

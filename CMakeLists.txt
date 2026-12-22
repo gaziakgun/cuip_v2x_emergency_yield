@@ -61,7 +61,8 @@ if(BUILD_TESTING)
   ament_add_pytest_test(h2_session_bag_check test/test_h2_session_bag_check.py)
   ament_add_pytest_test(h2b test/test_h2b.py)
   ament_add_pytest_test(h2b_run_analysis test/test_h2b_run_analysis.py)
-  ament_add_pytest_test(real_gate_integration test/test_real_gate_integration.py)
+  # ~60 s of real-gate scenarios: the CTest default (60 s) is too tight.
+  ament_add_pytest_test(real_gate_integration test/test_real_gate_integration.py TIMEOUT 180)
   # Opt-in (H1B_COMPLETE_COORDINATOR=1) and isolated only; skipped otherwise. HIL_VALIDATION.md §11.2.
   ament_add_pytest_test(h1b_complete_coordinator test/test_h1b_complete_coordinator.py TIMEOUT 1800)
   ament_add_pytest_test(ev_pullover test/test_ev_pullover.py)
