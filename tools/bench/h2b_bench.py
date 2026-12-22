@@ -231,7 +231,10 @@ def stopped_run(ctx, name, d1=False, hold_s=3.):
             time.sleep(hold_s)
         speed_before_b = s.speed()
         if d1:
-            plant_ctl(ctx, d1=False)              # the safety driver brakes after the takeover (bench stand-in)
+            # The safety driver presses B first, then brakes (bench stand-in). B must reach the recorded Raptor
+            # reports before the plant decelerates, or the driver's braking looks like a system onset.
+            dbw(s, False)                         # B: all three reports disabled (+ 0.4 s)
+            plant_ctl(ctx, d1=False)
         takeover(ctx)
         rec = HB.r1(ctx)
         time.sleep(1.)
