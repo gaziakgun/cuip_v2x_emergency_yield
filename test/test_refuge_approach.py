@@ -523,7 +523,9 @@ def test_corridor_rejection_records_where_and_how_far_the_sweep_leaves():
     assert evidence['outside_left_m'] > 0 and evidence['outside_area_m2'] > 0
 
 
-def test_moving_refuge_maneuver_is_swept_with_the_maneuver_margin(boundary, monkeypatch):
+@pytest.mark.parametrize('localization', [0., .1])
+@pytest.mark.parametrize('sweep', [.2, .35])
+def test_moving_refuge_maneuver_is_swept_with_the_maneuver_margin(boundary, monkeypatch, localization, sweep):
     # 2026-11-17: Goal Planner's turn-in brought the front corner 0.25 m from the
     # refuge's outer edge; the moving sweep uses maneuver_sweep_margin_m (0.2 m),
     # parked/goal footprint checks keep 0.3 m.
@@ -534,12 +536,15 @@ def test_moving_refuge_maneuver_is_swept_with_the_maneuver_margin(boundary, monk
         seen.append((input_name, margin))
         return original(self, points, polygons, limits, margin, occupancy, gap, safety, input_name)
     monkeypatch.setattr(bridge.NativeBridge, '_checked_path', spy)
+    boundary.overrides['pull_over.localization_uncertainty_m'] = localization
+    boundary.overrides['pull_over.maneuver_sweep_margin_m'] = sweep
     e, now, goal_x = approach(boundary, monkeypatch)
     e.tick(now)
     owned = {name: margin for name, margin in seen if name.startswith('owned_candidate')}
-    assert owned and all(m == pytest.approx(.2) for m in owned.values())
+    # Safety review 2026-12-03: every margin adds the localization budget.
+    assert owned and all(m == pytest.approx(sweep+localization) for m in owned.values())
     current = [margin for name, margin in seen if name.startswith('current_route')]
-    assert current and all(m == pytest.approx(.3) for m in current)      # pre-request check unchanged
+    assert current and all(m == pytest.approx(sweep+localization) for m in current)
 
 
 def test_approach_stall_is_timed_on_the_ros_clock_not_the_wall_clock():

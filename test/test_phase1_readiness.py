@@ -69,16 +69,30 @@ def test_restart_never_releases_without_local_stop_acceptance(adapter):
     assert adapter.own_hold and adapter.other_sources == ['safety']
 
 
-def test_pending_requests_are_serialized_and_late_result_is_observed(adapter):
+def test_pending_requests_are_serialized_and_a_result_within_the_deadline_is_observed(adapter):
     adapter.request(True)
     original = adapter.client.future
-    adapter.clock[0] += 4.
+    adapter.clock[0] += .5     # inside stop_ack.response_timeout_s (1 s)
     adapter.request(False)
     assert len(adapter.client.requests) == 1 and adapter.future is original
     assert not adapter.hold_confirmed and not adapter.released
     original.finish(success())
     adapter.observe(IsStopped(data=True, requested_sources=['ours']))
     assert adapter.hold_confirmed
+
+
+def test_a_result_after_the_response_deadline_is_recorded_but_never_trusted(adapter):
+    # Before 2026-12-11 a response 4 s late was accepted. It is now an uncertain outcome.
+    adapter.request(True)
+    original = adapter.client.future
+    adapter.clock[0] += 4.
+    adapter.request(False)
+    assert len(adapter.client.requests) == 1 and adapter.future is None
+    assert adapter.outcome_unknown and 'stop_response_timeout' in adapter.faults
+    original.finish(success())
+    adapter.observe(IsStopped(data=True, requested_sources=['ours']))
+    assert not adapter.hold_confirmed and adapter.command_state is None
+    assert adapter.late_responses[-1]['success'] is True and adapter.late_responses[-1]['latency_s'] == 4.
 
 
 @pytest.mark.parametrize('result', [None, NS(), NS(status=NS(success='yes', message='bad')), RuntimeError('lost reply')])
@@ -126,10 +140,13 @@ def test_lost_status_invalidates_cached_ownership_and_command_evidence(adapter):
     assert len(adapter.client.requests) == 1
 
 
-def ready_node(boundary):
+def ready_node(boundary, execute=False, **overrides):
+    """execute: construct the node with execute_actions true. The action authority is
+    fixed at construction (action_authority.py); setting node.p afterwards has no effect."""
     from cuip_v2x_emergency_yield.emergency_yield_node import EmergencyYieldNode
     from autoware_planning_msgs.msg import Trajectory, TrajectoryPoint
-    boundary.overrides['execute_actions'] = False
+    boundary.overrides['execute_actions'] = execute
+    boundary.overrides.update(overrides)
     node = EmergencyYieldNode()
     feed(node, boundary, 1., ambulance_x=300.)
     trajectory = Trajectory(header=node.ego.header)
@@ -257,8 +274,7 @@ def test_restart_adopts_own_stop_without_release_authority(boundary):
 
 def test_explicit_confirmation_requires_clearance_and_cannot_bypass_context(boundary):
     from std_srvs.srv import Trigger
-    node = ready_node(boundary)
-    node.p['execute_actions'] = True
+    node = ready_node(boundary, execute=True)
     node.policy.state = 'WAITING_FOR_AMBULANCE'
     def confirm(): return node.confirm_resume(Trigger.Request(), Trigger.Response())
     assert not confirm().success

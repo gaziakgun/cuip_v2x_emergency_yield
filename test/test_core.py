@@ -258,16 +258,17 @@ def test_config_validation(key, value):
 
 def test_duplicate_sim_clock_times_do_not_destroy_velocity_window():
     tracker = EmergencyTracker()
+    first = tracker.generation
     for i in range(20):
         stamp = i*.1
         tracker.update(stamp, 8*stamp, 0.)
         tracker.update(stamp, 8*stamp, 0.)
     result = tracker.estimate(1.9)
     assert result.reliable and result.vx == pytest.approx(8.)
-    assert tracker.generation == 0
+    assert tracker.generation == first
     assert tracker.diagnostics()['duplicate_timestamps'] == 20
     tracker.update(0., 0., 0.)
-    assert tracker.generation == 1  # Actual time reversal still reacquires.
+    assert tracker.generation > first  # Actual time reversal still reacquires.
     assert not tracker.estimate(0.).reliable
 
 

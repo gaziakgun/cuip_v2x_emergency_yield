@@ -1,0 +1,229 @@
+# SIMULATION profile (planning simulator): Emergency Yield classifier with per-yield
+# pull-over or in-lane mode. Pull-over is enabled only for simulation; every vehicle
+# only this sim profile enables pullover.enabled. Vehicle profiles keep it false. Start with
+# launch/emergency_yield.launch.py
+# params_file:=<this file> execute_actions:=true.
+/**:
+  ros__parameters:
+    use_sim_time: false   # the node runs on the host clock in the planning simulator
+    srm_topic: /v2x/srm
+    station_id: 19
+    # Trigger: horizontal distance <= 100 m, from any direction.
+    yield_trigger_distance_m: 100.0
+    # Release: distance > 150 m, plus explicit operator confirmation.
+    yield_release_distance_m: 150.0
+    srm_timeout_s: 1.0
+    control_update_rate_hz: 10.0
+    preferred_shoulder_side: right
+    yield_confirmation_s: 0.5
+    passed_confirmation_s: 2.0
+    stopped_confirmation_s: 1.0
+    input_timeout_s: 1.0
+    # Inputs may be stamped up to this far ahead of the node clock (the node's
+    # /clock update can lag the data by a few sim ticks under load).
+    future_stamp_tolerance_s: 0.2
+    ego_topic: /localization/kinematic_state
+    route_topic: /planning/mission_planning/route
+    trajectory_topic: /planning/scenario_planning/trajectory
+    stop_service: /control/vehicle_cmd_gate/set_stop
+    request_source: cuip_v2x_emergency_yield
+    # Real effect: requests and releases this package's own stop source only.
+    execute_actions: true
+    # SRM-timeout hold (srm_hold.py). While a yield is active and SRMs stop:
+    #  - passage confirmed for the same encounter (ahead of the ego and opening
+    #    faster than min_opening_mps for passage_confirmation_s): release after
+    #    passed_release_grace_s;
+    #  - otherwise (behind, approaching, unknown, unconfirmed): hold, WARN every
+    #    warn_period_s; after max_hold_s escalate to the operator and keep holding
+    #    (never released by the timer); max_hold_s <= 0 escalates at once.
+    # A release only replaces the clearance evidence: the own stop, route, mode and
+    # trajectory checks of the normal release path still apply. A fresh SRM cancels
+    # the hold. Operator release: ros2 service call /emergency_yield/release_yield
+    # std_srvs/srv/Trigger.
+    srm_hold:
+      passed_release_grace_s: 2.0
+      max_hold_s: 30.0
+      min_opening_mps: 0.5
+      warn_period_s: 1.0
+    # Re-trigger suppression: after a completed yield or ~/release_yield, the
+    # same station_id starts no new yield until it is seen ahead of the ego
+    # beyond yield_release_distance_m, or no SRM arrives from it for this long.
+    retrigger:
+      srm_silence_s: 10.0
+    native_pull_over:
+      enabled: true
+      dry_run: false
+      route_actions_enabled: true
+      auto_resume_after_pass: true
+    pullover:
+      enabled: true
+      oncoming_enabled: false
+      scene_clearance_m: 30.0
+    pull_over:
+      enabled: true
+      max_shoulder_distance_m: 100.0
+      approach_speed_mps: 3.0
+      # Planning simulator add_measurement_noise=false (verified read-only).
+      # Exact simulator poses: keep the 0.2 m sweep margin plus zero localization
+      # uncertainty. General default remains 0.1 m; never use this profile on a vehicle.
+      localization_uncertainty_m: 0.0
+      target_distance_policy: goal_planner_request
+      # Read-only sim model/planner limits; these Autoware files are never modified.
+      vehicle_info_file: /home/gazi/cuip_aai_ws/install/pacifica_vehicle_description/share/pacifica_vehicle_description/config/vehicle_info.param.yaml
+      planner_parameters_file: /home/gazi/cuip_aai_ws/install/autoware_launch/share/autoware_launch/config/planning/scenario_planning/lane_driving/behavior_planning/behavior_path_planner/goal_planner/goal_planner.param.yaml
+    # ---------------- emergency-vehicle classifier (ev_node.py) ----------------
+    ev_classifier:
+      enabled: true
+    # Station allowlist (BSM TemporaryID = SRM stationID), used in tests; empty in real use
+    # (station_id above is then unused). Separate from the activity rule, which always
+    # applies: a BSM counts only with vehicleAlerts.responseType = emergency AND the
+    # lightbar OR the siren in use ("ignored: not active" otherwise).
+    monitored_station_ids: [19, 20, 21]
+    # Safety cap on simultaneous tracks: above it WARN and drop the oldest silent track first.
+    max_tracks: 16
+    # Inputs (EV_CLASSIFIER.md section 13): BSM primary, SRM fallback + intent.
+    bsm_topic: /v2x/bsm
+    input:
+      bsm:
+        enabled: true
+      srm:
+        enabled: true
+      primary: bsm                # kinematics/time from this source while fresh
+      fallback_after_s: 0.5       # primary silent this long -> the other source (< srm_timeout_s)
+      position_conflict_m: 10.0   # BSM/SRM positions further apart: position_conflict flag
+      conflict_persist_s: 1.0     # conflict this long: split (ids differ) / unreliable (ids identical)
+      srm_mismatch_m: 5.0         # SRM requestor.position vs lat/lon: unreliable beyond this
+      # ID rotation: an unknown id joins a track within the gate of its predicted
+      # position with consistent heading/speed (always active; primary: stable sender ids).
+      assoc_gate_m: 5.0
+      assoc_heading_tol_deg: 30.0
+      assoc_speed_tol_mps: 3.0
+      assoc_confirm_s: 0.3        # old id silent this long before the new id takes over
+      # Adaptive gate: a valid BSM coreData.accuracy (1 sigma semi-major axis) gives
+      # gate = clamp(k * sigma, min, max); without it assoc_gate_m. The BSM/SRM conflict
+      # threshold per track is max(position_conflict_m, gate + conflict_margin_m).
+      assoc_gate_k: 4.0
+      assoc_gate_min_m: 2.0
+      assoc_gate_max_m: 10.0
+      conflict_margin_m: 3.0
+      tracker_noise_k: 2.0        # BSM (and the same track's SRM) tracker GNSS noise tolerance: max(1 m, k * sigma)
+      coast_max_s: 0.5            # an outlier coasts on the prediction this long before a reset
+      remerge_persist_s: 2.0      # split tracks consistent this long: merged back (older identity)
+      rotation_sync_window_s: 0.2 # two tracks within the radius changing ids within this: WARN
+      rotation_sync_radius_m: 30.0
+      # Measured BSM speed/heading take priority; derived values are a consistency check.
+      kin_speed_tol_mps: 3.0
+      kin_heading_tol_deg: 30.0
+      kin_persist_s: 1.0
+    # Source time: receipt | source | auto (source time when present, flagged fallback).
+    # Applies to both inputs (BSM secMark, SRM timeStamp/second).
+    srm_time_source: auto
+    max_srm_age_s: 1.0
+    max_future_skew_s: 0.2
+    max_clock_offset_s: 0.5
+    max_latency_jitter_s: 0.3
+    clock_window_s: 10.0
+    delay_window_s: 60.0          # minimum delay over this window (follows a permanent rise)
+    latency_window_s: 300.0       # arrival-delay statistics (status latency_monitor)
+    # A track starts a speed-dependent (tau / meeting-time) yield only once settled.
+    min_track_age_s: 1.0
+    min_track_samples: 5
+    speed_std_max_mps: 1.5
+    speed_spread_window_s: 1.0
+    host_clock_check: auto        # chronyc / timedatectl
+    host_max_clock_offset_s: 0.05
+    max_extrapolation_s: 1.0
+    # (a) behind: trigger on tau = gap / v_ambulance (time) or the radius (distance).
+    trigger_mode: time
+    trigger_time_in_lane_s: 15.0    # sweep 2026-12-03: smallest grid tau with >= 2 s margin before 50 m (ego 5/11, amb 10/15/20)
+    trigger_time_pullover_s: 75.0   # sim sweep candidate; 750 m / 10 m/s gives tau 75 s
+    max_trigger_distance_m: 1500.0
+    relevance:
+      corridor_half_width_m: 8.0
+      corridor_hysteresis_m: 2.0
+      lookback_m: 1500.0
+      lookahead_m: 1500.0
+      max_time_to_conflict_s: 60.0
+      conflict_window_s: 10.0
+    classify:
+      heading_tolerance_rad: 0.6
+      min_speed_for_heading_mps: 1.0   # no derived heading below this (measured / last valid)
+      heading_hysteresis_rad: 0.15
+      stationary_speed_mps: 1.0
+      moving_speed_mps: 2.0
+      beside_band_m: 5.0
+      escalate_confirm_s: 0.5
+      relax_confirm_s: 2.0
+      # ON_SCENE (Phase 3): all must hold, else AHEAD_STOPPED (hold behind, never pass).
+      onscene_speed_max_mps: 0.5
+      onscene_min_stationary_s: 10.0       # 0 s when a BSM reports responseType stationary
+      onscene_min_junction_dist_m: 30.0    # from a stop line, crosswalk or junction area
+      onscene_edge_band_m: 0.75            # centre within this of the right lane bound, beyond it, or on a shoulder
+      onscene_edge_hysteresis_m: 0.5
+      onscene_junction_hysteresis_m: 5.0
+      min_closing_mps: 0.5
+      unknown_hold_distance_m: 150.0
+      behind_close_yield_m: 50.0
+    # (c) Move Over (Phase 3, EV_CLASSIFIER.md "Move Over"). Enabled in the sim.
+    move_over:
+      enabled: true
+      slowdown_min_m: 250.0           # slow-down starts at max(this, distance to the pass speed + margin)
+      slowdown_margin_m: 30.0
+      pass_speed_mps: 4.5             # pass speed = min(this, lane speed limit - speed_reduction_mps)
+      speed_reduction_mps: 9.0
+      min_pass_speed_mps: 1.5
+      reach_before_m: 10.0            # pass speed reached this far before the scene
+      stop_behind_m: 15.0             # hold: front bumper at least this far behind the scene
+      min_clearance_m: 1.0            # predicted lateral clearance below this: hold behind
+      clearance_hysteresis_m: 0.2
+      max_shift_m: 0.5                # in-lane shift away from the scene (side_shift), lane-capped
+      shift_margin_m: 0.1
+      ego_half_width_m: 1.01          # pacifica 2.02 m
+      base_link_to_rear_m: 1.13
+      clearance_after_m: 20.0         # resume once the ego rear is this far past the scene front
+      scene_cluster_gap_m: 30.0       # vehicles closer than this form one scene
+      default_width_m: 2.4            # without the BSM size field
+      default_length_m: 7.0
+      default_sigma_m: 1.0            # position uncertainty without a BSM accuracy
+      sigma_k: 1.0
+      resume_accel_mps2: 0.5
+      restart_speed_mps: 1.0          # a scene vehicle this fast has started moving
+      hold_still_speed_mps: 0.5       # clearance hold decided only while every scene vehicle is below this
+      lane_change_enabled: true       # option a: set_preferred_lane LEFT (needs multilane.enabled)
+      lane_change_timeout_s: 12.0
+      encroach_opposite: false        # not implemented; must stay false
+    # (b) never overtake a moving ambulance ahead; keep 152.4 m (500 ft).
+    follow:
+      min_follow_distance_m: 152.4
+      comfort_decel_mps2: 1.0
+      max_decel_mps2: 2.5
+      release_distance_m: 300.0
+      stop_behind_unconfirmed_m: 20.0   # stopped vehicle ahead (red light, traffic): front bumper this far behind its rear edge
+      stopped_default_length_m: 7.0     # without the BSM size field
+      response_time_s: 1.5              # queue-stop profile v*t + v^2/2a <= gap
+    # (d) undivided oncoming: yield on the meeting time. Wrong-way overtake yields regardless.
+    trigger_time_oncoming_s: 15.0   # meeting time gap / (v_a + v_e) for the oncoming yield (sweep 2026-12-04)
+    oncoming:
+      enabled: true
+      shift_lead_s: 8.0             # right bias starts this long before the meeting-time trigger
+      max_undivided_gap_m: 0.5
+    # (e') junction conflict: stop before the entry when the arrival windows overlap.
+    crossing:
+      enabled: true
+      stop_margin_m: 10.0
+      entry_gap_m: 1.0              # full stop: front bumper this far before the junction entry
+      response_time_s: 1.5          # stop profile v*t + v^2/2a <= distance (planner lag)
+      clear_m: 8.0                  # hold until the ambulance is this far from the route centreline
+      hold_max_s: 10.0
+    # Watchdog (yield_supervisor.py; README "Yield node watchdog"): the supervisor stops the
+    # ego (moderate stop, own source) when the yield node's heartbeat is missing for more than
+    # timeout_s while it was protecting (any mode except idle / monitoring / inhibited), raises
+    # the operator alarm and reports on /diagnostics; the yield node is respawned. With
+    # execute_actions false: alarm and diagnostics only.
+    watchdog:
+      enabled: true
+      timeout_s: 0.5
+      adopt_hold_s: 1.0               # the respawned node holds its own stop this long before the watchdog releases
+      respawn_delay_s: 12.0             # > the DDS participant lease (Cyclone 10 s; Fast DDS 20 s -> use 22): see README "Yield node watchdog"
+      source: cuip_v2x_emergency_yield_watchdog
+      heartbeat_topic: /v2x/emergency_yield/heartbeat

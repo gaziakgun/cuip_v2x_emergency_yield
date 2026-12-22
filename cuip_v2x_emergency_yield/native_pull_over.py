@@ -13,7 +13,10 @@ STATES = ('NORMAL', 'EVALUATING', 'REQUESTING_PULL_OVER', 'PULLING_OVER',
           # Automatic resume after an arrival in the refuge (auto_resume_after_pass).
           'RESTORING_MISSION', 'ENGAGING',
           # Operator recovery from ERROR / FALLBACK_STOP (clear_failure service).
-          'RECOVERING')
+          'RECOVERING',
+          # Definitively rejected pull-over request, original mission unchanged:
+          # the in-lane yield owns the encounter (see _pull_over_rejected).
+          'IN_LANE_DELEGATED')
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,20 @@ class NativeConfig:
     # mission goal can carry a short backtracking kink at that goal (2026-11-16:
     # a 2.70 rad yaw step 0.2-0.4 m before it), which the ego never reaches.
     current_plan_check_extra_m: float = 30.
+    # Leaving the refuge (ENGAGING/RETURNING), the return path and trajectory are
+    # validated from the ego up to this arc length, re-checked every cycle: the
+    # shift back into the lane plus the stopping distance at the return speed.
+    # The full ~300 m behavior path reached a 0.1 rad lanelet kink on edney_fhwa
+    # (2026-12-03) whose 0.2 m validation margin blocked every departure.
+    return_check_horizon_m: float = 100.
+    # Horizon invariant (safety review 2026-12-03): return_check_horizon_m must
+    # cover the shift back into the lane (Goal Planner approximate_pull_over_distance)
+    # plus the stopping distance at this return speed (response time and
+    # stop_deceleration_mps2 below); checked at startup when the planner limits load.
+    return_speed_mps: float = 11.1
+    # Approach trajectory cut at its first stop (truncate_at_stop): applied only if
+    # that stop is at least ego speed x (control period + this latency) ahead.
+    stop_cut_latency_s: float = .5
     # Arrival in the refuge (2026-11-16): Goal Planner's lateral shift ends just
     # before its goal, so a pre-arrival stop is often impossible and Autoware
     # reaches ARRIVED (and STOP mode) with the full footprint in the refuge. An
@@ -95,12 +112,28 @@ class NativeConfig:
     # starts a new yield only while it closes faster than this (2026-11-17/18:
     # the passed ambulance stopped ~145 m ahead and re-triggered an in-lane stop).
     retrigger_min_closing_mps: float = .5
+    # In-lane fallback restoration (clear + set_return at standstill). The
+    # installed ADAPI accepts clear_route in AUTONOMOUS only after the vehicle
+    # has been stopped (|v| < 1e-3 m/s) for its stop_check_duration (1.0 s);
+    # the first sim attempt cleared on the first standstill sample and was
+    # refused (2026-12-03). Wait this long at standstill under the own accepted
+    # stop before clearing, and retry a refused clear (no route change happened)
+    # up to fallback_restore_clear_attempts times, each after a fresh dwell.
+    fallback_restore_standstill_s: float = 2.
+    fallback_restore_clear_attempts: int = 3
 
     def __post_init__(self):
         if any(not math.isfinite(v) or v <= 0 for v in self.__dict__.values()):
             raise ValueError('native pull-over limits must be finite and positive')
+        if self.fallback_restore_clear_attempts != int(self.fallback_restore_clear_attempts):
+            raise ValueError('fallback_restore_clear_attempts must be a whole number')
         if self.critical_distance_m >= self.yield_radius_m:
             raise ValueError('critical distance must be below detection radius')
+
+    def return_horizon_required(self, shift_length_m):
+        """Shift back into the lane plus the stopping distance at return_speed_mps."""
+        v = self.return_speed_mps
+        return shift_length_m+v*self.stop_response_time_s+v*v/(2*self.stop_deceleration_mps2)
 
 
 @dataclass
@@ -154,6 +187,39 @@ class NativeInput:
     rpc_state: str = 'idle'
     ego_fresh: bool = False
     rpc_key: str = ''
+    # SRM-timeout hold (srm_hold.py): SRMs are missing while localization and
+    # every other input stay valid, and the node's hold policy covers the gap.
+    # A maneuver in progress continues under the hold instead of failing.
+    srm_hold: bool = False
+    # Release granted without fresh passage evidence: SRM-timeout policy (grace
+    # after a confirmed pass, or maximum hold) or the operator (~/release_yield).
+    # Replaces only the passage/radius evidence; ownership, standstill, route
+    # and plan checks still apply.
+    yield_cleared: bool = False
+    # Emergency-vehicle classifier pull-over mode (ev_pullover.py): None keeps the
+    # distance rule (yield radius) for starting a pull-over; True / False is the
+    # classifier's per-yield mode decision (start / do not start). Passage, critical
+    # distance and every other check are unchanged.
+    trigger: object = None
+    # Routing outcome detail of the last request (routing_adapter.Outcome): the
+    # cause tells a definitive rejection (explicit_rejection / service_unavailable)
+    # from an unknown outcome (timeout / transport_error).
+    rpc_cause: str = ''
+    rpc_message: str = ''
+    # A temporary (refuge) route of this session was pinned or adopted.
+    temporary_route_observed: bool = False
+    # Full ego footprint inside the union of the original route's road lanelets.
+    inside_original_corridor: bool = False
+    # In-lane delegation after a rejected pull-over request (IN_LANE_DELEGATED):
+    # the node's in-lane policy is active / has completed its yield since the
+    # handover, and the delegated encounter still asks for a yield.
+    inlane_active: bool = False
+    inlane_completed: bool = False
+    encounter_live: bool = False
+
+
+# Handover from a rejected pull-over request to the in-lane yield.
+DELEGATED = 'IN_LANE_DELEGATED'
 
 
 @dataclass(frozen=True)
@@ -189,27 +255,52 @@ class NativePullOver:
         self.prearrival_stop_requested = False
         self.arrived = False
         self.inlane_resume = False
+        self.lateral_move_started = False
+        self.operator_hold = False
         self.return_anchor = self.clear_since = None
         self.restore_step = self.engage_step = None
+        self.fallback_restore = None
+        self.fallback_still_since = None
+        self.fallback_clear_attempts = 0
         self.recover_step = self.recover_anchor = None
         self.recover_requested = False
         self.service_requested_at = None
         self.request_previous_route_id = None
+        # Evidence of the last rejected-request handover decision (status only).
+        self.handover = None
+        self.delegation_idle_since = None
 
     @property
     def active(self):
         return self.state not in ('NORMAL', 'COMPLETED')
 
     @property
+    def delegated(self):
+        """The in-lane yield owns this encounter after a definitively rejected
+        pull-over request that changed nothing (IN_LANE_DELEGATED)."""
+        return self.state == DELEGATED
+
+    @property
     def owns_maneuver(self):
-        return self.active and self.mission is not None and self.route_attempted
+        # A delegated encounter has no native maneuver: the request was refused
+        # before any route change and the in-lane policy owns stop and release.
+        return self.active and self.mission is not None and self.route_attempted and not self.delegated
 
     def transition(self, state, reason, now):
         assert state in STATES
+        if state in ('PULLING_OVER', 'RETURNING', 'ENGAGING') and not self.inlane_resume:
+            self.lateral_move_started = True
         self.state, self.reason, self.entered = state, reason, now
         self.plan_lost_since = None
 
     def fail(self, reason, now, error=False):
+        if not error and self.state != 'FALLBACK_STOP':
+            self.fallback_restore = None
+            self.fallback_still_since = None
+            self.fallback_clear_attempts = 0
+        if getattr(self, 'lateral_move_started', False):
+            self.operator_hold = True
+            reason += '; maneuver interrupted: hold in place for operator, no automatic return'
         self.transition('ERROR' if error else 'FALLBACK_STOP', reason, now)
         return Intent('request_stop')
 
@@ -222,38 +313,137 @@ class NativePullOver:
         self.approach_best_arc = self.approach_progress_at = None
         return Intent(kind, f'{self.session}:{kind}')
 
-    def _service_request(self, kind, o, now):
+    def _service_request(self, kind, o, now, key=None):
         self.service_requested_at = now
         self.request_route_version = o.route_version
         self.request_previous_route_id = o.route_identity
-        return Intent(kind, f'{self.session}:{kind}')
+        return Intent(kind, key or f'{self.session}:{kind}')
+
+    def _clear_key(self):
+        """Fallback-restore clear key: the routing ledger never resubmits a
+        key, so a retry after a refused clear needs a new one."""
+        n = self.fallback_clear_attempts
+        return f'{self.session}:clear' if n <= 1 else f'{self.session}:clear#{n}'
+
+    def _fallback_restore(self, now, o):
+        """In-lane fallback after a pull-over route request: put the original
+        mission back while the ego stands still under the own accepted stop, so
+        the fallback becomes a normal in-lane hold on the original route.
+
+        Autoware refuses change_route while AUTONOMOUS and the Goal Planner of
+        the pull-over route is active ("planner is not in lane following"), so
+        the route is cleared and the remaining original mission set again, as
+        after an arrival. Starts only after fallback_restore_standstill_s at
+        standstill with the hold accepted and nothing pending (ADAPI clears an
+        in-use route only after its own 1 s stop check). A refused clear changed
+        nothing and is retried after a fresh dwell, up to
+        fallback_restore_clear_attempts; an unknown clear outcome, a refused or
+        unknown set_return, a timeout or lost standstill/hold is an ERROR
+        (operator recovery), as before.
+        Returns the intent, or None once the mission is restored."""
+        hold = Intent('request_stop')
+        step = self.fallback_restore
+        if step == 'done':
+            return None
+        standstill = bool(math.isfinite(o.ego_speed) and abs(o.ego_speed) < self.c.stopped_speed_mps)
+        held = bool(o.stop_observed and o.stop_accepted)
+        if step is None:
+            if not (standstill and held and o.context_valid and o.return_anchor_id is not None
+                    and o.route_state == 'SET'
+                    and not (o.other_stop or o.stop_unknown or o.stop_pending
+                             or o.routing_pending or o.routing_unknown)):
+                self.fallback_still_since = None
+                return hold
+            if self.fallback_still_since is None or now < self.fallback_still_since:
+                self.fallback_still_since = now
+            if now-self.fallback_still_since < self.c.fallback_restore_standstill_s:
+                self.reason = 'in-lane fallback: confirming standstill before restoring the original mission'
+                return hold
+            self.inlane_resume = True
+            self.return_anchor = o.return_anchor_id
+            self.fallback_restore = 'clear'
+            self.fallback_clear_attempts += 1
+            self.reason = 'in-lane fallback: clearing the pull-over route at standstill under the own stop'
+            return self._service_request('clear', o, now, self._clear_key())
+        if not (standstill and held):
+            return self.fail('standstill/hold lost while restoring the original mission after fallback', now, True)
+        if o.other_stop or o.stop_unknown or o.routing_unknown or not o.context_valid:
+            return self.fail('stop/routing outcome unknown or context invalid while restoring the original '
+                             'mission after fallback', now, True)
+        kind = 'clear' if step == 'clear' else 'set_return'
+        key = self._clear_key() if step == 'clear' else f'{self.session}:set_return'
+        if (step == 'clear' and o.rpc_key == key and o.rpc_state == 'rejected' and o.route_state == 'SET'
+                and self.fallback_clear_attempts < self.c.fallback_restore_clear_attempts):
+            # Refused before anything changed (ADAPI stop check): wait for a
+            # fresh standstill dwell and ask again under a new request key.
+            self.fallback_restore = None
+            self.fallback_still_since = None
+            self.reason = (f'in-lane fallback: route clear refused (attempt {self.fallback_clear_attempts} of '
+                           f'{self.c.fallback_restore_clear_attempts}); retrying after a fresh standstill dwell')
+            return hold
+        if o.rpc_key == key and o.rpc_state in ('rejected', 'unknown'):
+            return self.fail(f'fallback mission restoration {kind} {o.rpc_state}; operator recovery required',
+                             now, True)
+        waited = now-self.service_requested_at if self.service_requested_at is not None else 0.
+        if (step == 'clear' and o.rpc_key == key and o.rpc_state == 'accepted'
+                and o.route_state == 'UNSET'):
+            self.fallback_restore = 'set'
+            self.reason = 'in-lane fallback: pull-over route cleared; setting the remaining original mission'
+            return self._service_request('set_return', o, now)
+        if (step == 'set' and o.rpc_key == f'{self.session}:set_return' and o.rpc_state == 'accepted'
+                and o.route_state == 'SET' and o.route_verified
+                and o.route_identity != self.request_previous_route_id):
+            self.owned_route_id = o.route_identity
+            self.fallback_restore = 'done'
+            self.reason = ('in-lane fallback: original mission restored; holding as an in-lane stop until '
+                           'the ambulance is clear')
+            return hold
+        if waited > self.c.planning_timeout_s:
+            return self.fail('fallback mission restoration not observed in time', now, True)
+        return hold
 
     def _fallback_resume(self, now, o):
         """Automatic resume from an in-lane fallback stop after a route attempt:
-        once the ambulance is confirmed outside the yield radius (distance only,
-        like the legacy in-lane policy), restore the remaining original mission
-        from the ego's current lanelet, then release/engage as after an arrival."""
+        first restore the original mission in place (_fallback_restore); once
+        the ambulance is confirmed outside the yield radius (distance only, like
+        the legacy in-lane policy), release the own hold on that route."""
         hold = Intent('request_stop')
-        clear = bool(o.fresh and o.context_valid and o.track_generation == self.generation
-                     and math.isfinite(o.distance) and o.distance > self.c.yield_radius_m
+        restoring = self._fallback_restore(now, o)
+        if restoring is not None:
+            return restoring
+        if not self.auto_resume:
+            return hold
+        measured = bool(o.fresh and o.track_generation == self.generation
+                        and (o.trigger is None or o.passed_evidence)
+                        and math.isfinite(o.distance) and o.distance > self.c.yield_radius_m)
+        granted = bool(o.yield_cleared and (o.fresh or o.srm_hold))
+        clear = bool((measured or granted) and o.context_valid
                      and o.route_state == 'SET' and o.stop_observed and o.stop_accepted
                      and math.isfinite(o.ego_speed) and abs(o.ego_speed) < self.c.stopped_speed_mps
                      and not (o.other_stop or o.stop_unknown or o.stop_pending
                               or o.routing_pending or o.routing_unknown)
-                     and o.return_anchor_id is not None)
+                     )
         if not clear:
             self.clear_since = None
             return hold
-        if self.clear_since is None or o.sample_time < self.clear_since:
-            self.clear_since = o.sample_time
-        if o.sample_time-self.clear_since < self.c.passed_confirmation_s:
+        if not granted:
+            if self.clear_since is None or o.sample_time < self.clear_since:
+                self.clear_since = o.sample_time
+            if o.sample_time-self.clear_since < self.c.passed_confirmation_s:
+                return hold
+        if (o.route_identity != self.owned_route_id or not o.route_verified):
+            return self.fail('restored original mission lost before the in-lane release', now, True)
+        if o.trigger is not None and not (o.path_verified and o.trajectory_verified):
+            self.reason = 'in-lane fallback: original mission restored; holding until its plan is verified'
             return hold
-        self.inlane_resume = True
-        self.return_anchor = o.return_anchor_id
-        self.transition('RESTORING_MISSION', 'ambulance clear of the yield radius; restoring the original '
-                        'mission from the in-lane stop', now)
-        self.restore_step = 'return'
-        return self._service_request('return', o, now)
+        self.transition('ENGAGING', 'ambulance clear of the yield radius; original mission already restored, '
+                        'releasing the own hold', now)
+        self.engage_step = 'release'
+        self.service_requested_at = now
+        self.release_requested = True
+        # Still AUTONOMOUS in-lane: the release is the departure; it waits for a
+        # verified plan (ENGAGING release step).
+        return hold if o.autonomous else Intent('release_stop')
 
     def begin_recovery(self, o, now):
         """Operator recovery from ERROR / FALLBACK_STOP (panel button).
@@ -378,11 +568,16 @@ class NativePullOver:
         return Intent()
 
     def _finish_recovery(self, now):
+        self.lateral_move_started = False
+        self.operator_hold = False
         self.mission = self.candidate = self.owned_route_id = None
         self.route_attempted = self.release_requested = False
         self.prearrival_stop_requested = self.arrived = self.inlane_resume = False
         self.return_anchor = self.clear_since = None
         self.restore_step = self.engage_step = None
+        self.fallback_restore = None
+        self.fallback_still_since = None
+        self.fallback_clear_attempts = 0
         self.recover_step = self.recover_anchor = None
         self.recover_requested = False
         self.pass_sample = self.stop_since = self.route_requested_at = None
@@ -396,7 +591,7 @@ class NativePullOver:
         Autoware's return plan is verified, and complete on observed departure.
         Any refusal, timeout or returning ambulance keeps or re-takes the hold."""
         hold = Intent('request_stop')
-        if o.distance <= self.c.yield_radius_m:
+        if o.distance <= self.c.yield_radius_m and not o.yield_cleared:
             return self.fail('ambulance back inside the yield radius during automatic resume', now, True)
         if o.other_stop or o.stop_unknown or o.routing_unknown:
             return self.fail('stop or routing outcome unknown/conflicting during automatic resume', now, True)
@@ -439,6 +634,14 @@ class NativePullOver:
                 # the original-mission plan must be verified first.
                 if not (o.path_verified and o.trajectory_verified):
                     if waited > self.c.planning_timeout_s:
+                        if o.trigger is not None:
+                            # This ego never shifted. Retain the restored-route hold
+                            # and retry only after a verified plan; no return maneuver
+                            # or repeated routing is required.
+                            self.transition('FALLBACK_STOP', 'in-lane fallback: restored route plan unavailable; holding', now)
+                            self.fallback_restore = 'done'
+                            self.clear_since = None
+                            return hold
                         return self.fail('automatic resume: return plan not verified in time', now, True)
                     self.reason = 'original mission restored; awaiting a verified plan before releasing'
                     return hold
@@ -534,15 +737,20 @@ class NativePullOver:
         return (self.session, self.generation, self.mission.identity if self.mission else None,
                 self.owned_route_id, o.route_identity, o.route_version)
 
+    def _passage_confirmed(self, o):
+        """Confirmed passage, or a release granted without fresh passage evidence."""
+        return bool(o.yield_cleared or (
+            o.passed_evidence and math.isfinite(o.distance) and o.distance > self.c.yield_radius_m
+            and self.pass_sample is not None and math.isfinite(o.sample_time)
+            and o.sample_time-self.pass_sample >= self.c.passed_confirmation_s))
+
     def return_context_valid(self, o):
-        return bool(self.owns_maneuver and o.fresh and o.autonomous and o.context_valid
+        return bool(self.owns_maneuver and (o.fresh or o.srm_hold) and o.autonomous and o.context_valid
             and o.track_generation == self.generation and o.route_state == 'SET'
             and self.owned_route_id and o.route_identity == self.owned_route_id
             and not o.unexpected_route and o.route_verified and o.path_verified
             and o.trajectory_verified and o.planner_ready and o.continuation_ready
-            and o.passed_evidence and math.isfinite(o.distance) and o.distance > self.c.yield_radius_m
-            and self.pass_sample is not None and math.isfinite(o.sample_time)
-            and o.sample_time-self.pass_sample >= self.c.passed_confirmation_s
+            and self._passage_confirmed(o)
             and not o.other_stop and not o.stop_unknown
             and not o.routing_pending and not o.routing_unknown
             and o.rpc_state == 'accepted' and o.rpc_key == f'{self.session}:return')
@@ -551,6 +759,140 @@ class NativePullOver:
         return bool(self.state == 'AWAITING_RESUME_CONFIRMATION' and self.return_context_valid(o)
             and o.stop_observed and o.stop_accepted and not o.stop_pending
             and math.isfinite(o.ego_speed) and abs(o.ego_speed) < self.c.stopped_speed_mps)
+
+    def _reset_for_new_yield(self, now):
+        self.lateral_move_started = False
+        self.operator_hold = False
+        self.mission = self.candidate = self.owned_route_id = None
+        self.route_attempted = self.release_requested = False
+        self.prearrival_stop_requested = False
+        self.arrived = False
+        self.inlane_resume = False
+        self.return_anchor = self.clear_since = None
+        self.pass_sample = self.stop_since = self.route_requested_at = None
+        self.transition('NORMAL', 'new approach requires fresh confirmation', now)
+        self.trigger_sample = None
+
+    def _triggered(self, o):
+        return bool(o.trigger) if o.trigger is not None else o.distance <= self.c.yield_radius_m
+
+    def abort_to_in_lane(self, reason, now):
+        """Classifier mode: abandon a pull-over that has not started its lateral
+        move (EVALUATING / REQUESTING_PULL_OVER) for the in-lane stop. Not an
+        ERROR: a requested route is restored in place (FALLBACK_STOP restore)."""
+        if self.state == 'EVALUATING':
+            self.trigger_sample = self.decision_since = None
+            self.transition('NORMAL', 'pull-over abandoned before any request: '+reason, now)
+            return Intent()
+        if self.state == 'REQUESTING_PULL_OVER':
+            return self.fail('pull-over abandoned before the lateral move: '+reason, now)
+        raise ValueError('abort_to_in_lane only before the lateral move, not in '+self.state)
+
+    # ------------------------------------------------ rejected request handover
+    def rejection_handover_blockers(self, o):
+        """Why a rejected pull-over request can NOT be handed to the in-lane yield.
+
+        Empty only when the request of this session was definitively refused
+        (answered success=false, or never dispatched), nothing of it can still
+        arrive, the original mission is demonstrably the current route, no
+        temporary route or lateral move exists, the ego is inside the original
+        road corridor and the runtime context and stop ownership are clean.
+        """
+        key = f'{self.session}:pull_over'
+        reasons = []
+        if self.state != 'REQUESTING_PULL_OVER':
+            reasons.append('not_requesting_pull_over')
+        if o.trigger is None:
+            # Only the classifier pull-over mode runs the in-lane policy beside
+            # the native lifecycle; the legacy distance mode has no owner to hand to.
+            reasons.append('in_lane_delegation_requires_classifier_pull_over_mode')
+        if o.rpc_key != key or o.rpc_state != 'rejected':
+            reasons.append('request_not_rejected')
+        elif o.rpc_cause not in ('explicit_rejection', 'service_unavailable'):
+            reasons.append('rejection_cause_not_definitive')
+        if o.routing_pending or o.routing_unknown:
+            reasons.append('routing_transaction_unsettled')
+        if self.lateral_move_started:
+            reasons.append('lateral_move_started')
+        if o.temporary_route_observed or self.owned_route_id is not None:
+            reasons.append('temporary_route_observed')
+        if self.mission is None or o.route_identity != self.mission.identity:
+            reasons.append('original_route_identity_not_verified')
+        if o.route_version != self.request_route_version or o.route_identity != self.request_previous_route_id:
+            reasons.append('route_changed_since_request')
+        if o.route_state != 'SET':
+            reasons.append('route_state_not_set')
+        if o.unexpected_route:
+            reasons.append('unexpected_route')
+        if not o.autonomous:
+            reasons.append('operation_mode_not_autonomous')
+        if not o.context_valid:
+            reasons.append('runtime_context_invalid')
+        if not o.planner_ready:
+            reasons.append('planner_not_ready')
+        if not o.fresh or o.track_generation != self.generation:
+            reasons.append('observation_not_fresh_or_encounter_changed')
+        if not o.inside_original_corridor:
+            reasons.append('ego_outside_original_corridor')
+        if o.other_stop or o.stop_unknown or o.stop_pending:
+            reasons.append('stop_ownership_not_clean')
+        return reasons
+
+    def _pull_over_rejected(self, now, o):
+        """REQUESTING_PULL_OVER and this session's request was refused."""
+        blockers = self.rejection_handover_blockers(o)
+        detail = f'{o.rpc_cause or "unclassified"}: {o.rpc_message or "no message"}'
+        self.handover = dict(decided_at=now, session=self.session, cause=o.rpc_cause or None,
+                             message=o.rpc_message, blockers=list(blockers),
+                             accepted=not blockers, original_route_id=self.mission.identity if self.mission else None,
+                             route_version=o.route_version, request_route_version=self.request_route_version,
+                             stop_transferred=bool(not blockers and o.stop_observed))
+        if blockers:
+            return self.fail(f'pull-over routing rejected ({detail}); in-lane handover blocked: '
+                             + ', '.join(blockers) + '; protective hold, operator recovery required', now, True)
+        self.delegation_idle_since = None
+        self.transition(DELEGATED, f'pull-over routing rejected ({detail}); original mission unchanged and '
+                        'verified; in-lane yield owns this encounter', now)
+        return Intent()
+
+    def _end_delegation(self, state, reason, now):
+        self.mission = self.candidate = self.owned_route_id = None
+        self.route_attempted = False
+        self.trigger_sample = self.decision_since = self.delegation_idle_since = None
+        self.pass_sample = self.stop_since = self.route_requested_at = None
+        self.transition(state, reason, now)
+        return Intent()
+
+    def _delegated(self, now, o):
+        """IN_LANE_DELEGATED: the node's in-lane policy owns stop and release.
+
+        Issues no stop, route or release of its own. It watches that nothing of
+        the refused request appears (a routing transaction or a route other than
+        the original mission: ownership is then uncertain -> ERROR, protective
+        hold), and ends with the in-lane yield (COMPLETED) or, when the in-lane
+        policy never became active, once the encounter no longer asks for a
+        yield (NORMAL: nothing is held, nothing is released)."""
+        if o.routing_pending or o.routing_unknown:
+            return self.fail('routing transaction pending/unknown while the in-lane yield owns the encounter '
+                             'after a rejected pull-over request', now, True)
+        if self.mission is None or o.route_identity != self.mission.identity:
+            return self.fail('route changed while the in-lane yield owns the encounter after a rejected '
+                             'pull-over request; route ownership uncertain', now, True)
+        if o.inlane_completed:
+            return self._end_delegation('COMPLETED', 'in-lane yield completed after the rejected pull-over '
+                                        'request; original mission unchanged', now)
+        if o.inlane_active or o.encounter_live:
+            self.delegation_idle_since = None
+            self.reason = ('in-lane yield active after the rejected pull-over request' if o.inlane_active else
+                           'in-lane yield owns this encounter after the rejected pull-over request; '
+                           'awaiting its trigger')
+            return Intent()
+        if self.delegation_idle_since is None or now < self.delegation_idle_since:
+            self.delegation_idle_since = now
+        if now-self.delegation_idle_since < self.c.passed_confirmation_s:
+            return Intent()
+        return self._end_delegation('NORMAL', 'delegated encounter no longer asks for a yield before the in-lane '
+                                    'trigger; nothing held, nothing released', now)
 
     def step(self, now, o):
         result = self._step(now, o)
@@ -566,6 +908,15 @@ class NativePullOver:
         if self.state == 'RECOVERING':
             return self._recover(now, o)
         if self.state == 'COMPLETED':
+            if o.trigger is not None:
+                # Classifier mode: a new yield is decided upstream (re-trigger
+                # suppression, class and time trigger); start over only for one.
+                if not o.trigger:
+                    if self.arrived and self.release_requested and o.stop_observed and not o.stop_pending:
+                        return Intent('release_stop')
+                    return Intent()
+                self._reset_for_new_yield(now)
+                return Intent()
             # A repeated packet cannot restart the just-completed intervention.
             if o.fresh and o.distance <= self.c.yield_radius_m and not o.passed_evidence:
                 # The ambulance of the completed encounter (same SRM acquisition)
@@ -577,29 +928,22 @@ class NativePullOver:
                     self.reason = ('completed encounter: the same ambulance is inside the radius '
                                    'but not approaching; no new yield')
                     return Intent()
-                self.mission = self.candidate = self.owned_route_id = None
-                self.route_attempted = self.release_requested = False
-                self.prearrival_stop_requested = False
-                self.arrived = False
-                self.inlane_resume = False
-                self.return_anchor = self.clear_since = None
-                self.pass_sample = self.stop_since = self.route_requested_at = None
-                self.transition('NORMAL', 'new approach requires fresh confirmation', now)
-                self.trigger_sample = None
+                self._reset_for_new_yield(now)
                 return Intent()
             # After an arrival the own hold is released until it is gone; the
             # ego cannot move: ARRIVED route and STOP mode (checked by the node).
             if self.arrived and self.release_requested and o.stop_observed and not o.stop_pending:
                 return Intent('release_stop')
             return Intent()
-        if (self.state == 'FALLBACK_STOP' and self.auto_resume and self.route_attempted
-                and self.mission is not None):
+        if self.state in ('ERROR', 'FALLBACK_STOP') and getattr(self, 'operator_hold', False):
+            return Intent('request_stop')
+        if self.state == 'FALLBACK_STOP' and self.route_attempted and self.mission is not None:
             return self._fallback_resume(now, o)
         if self.state in ('ERROR', 'FALLBACK_STOP'):
             return Intent('request_stop')
         if self.state == 'NORMAL':
             if (o.fresh and o.autonomous and o.route_state == 'SET' and
-                    math.isfinite(o.distance) and o.distance <= self.c.yield_radius_m):
+                    math.isfinite(o.distance) and self._triggered(o)):
                 if (o.existing_hold or o.stop_pending or o.stop_unknown or
                     o.routing_pending or o.routing_unknown or o.other_stop):
                     return self.fail('pre-existing stop or unsettled routing requires investigation', now, True)
@@ -609,7 +953,7 @@ class NativePullOver:
             return Intent()
         if self.state == 'EVALUATING':
             if (not o.fresh or not o.autonomous or
-                    o.distance > self.c.yield_radius_m or o.track_generation != self.generation):
+                    not self._triggered(o) or o.track_generation != self.generation):
                 self.trigger_sample = self.decision_since = None
                 self.transition('NORMAL', 'confirmation lost; no route requested', now)
                 return Intent()
@@ -632,6 +976,9 @@ class NativePullOver:
                     self.reason = 'awaiting a cycle with complete evidence: '+(o.blocker or 'unverified candidate')
                     return Intent()
                 self.decision_since = None
+                if o.trigger is not None:
+                    self.abort_to_in_lane(o.blocker or 'no verified safe candidate/planner/return contract', now)
+                    return Intent()
                 return self.fail(o.blocker or 'no verified safe candidate/planner/return contract', now)
             if (o.existing_hold or o.stop_pending or o.stop_unknown or
                     o.routing_pending or o.routing_unknown or o.other_stop):
@@ -645,8 +992,15 @@ class NativePullOver:
             self.started = now
             self.transition('REQUESTING_PULL_OVER', 'requesting native temporary destination', now)
             return self._route_request('pull_over', o, now)
+        if self.state == DELEGATED:
+            return self._delegated(now, o)
+        if (self.state == 'REQUESTING_PULL_OVER' and o.rpc_key == f'{self.session}:pull_over'
+                and o.rpc_state == 'rejected'):
+            # Before the generic freshness/context check: a refused request is a
+            # routing outcome, not a context change, and is reported as such.
+            return self._pull_over_rejected(now, o)
 
-        if (not o.fresh or not o.context_valid or o.track_generation != self.generation):
+        if ((not o.fresh and not o.srm_hold) or not o.context_valid or o.track_generation != self.generation):
             return self.fail('stale SRM/localization or changed projection/map/acquisition', now, True)
         # Arrival in the refuge: Autoware reaches ARRIVED on the owned refuge route
         # and switches to STOP mode. That is the intended end of the pull-over;
@@ -687,7 +1041,8 @@ class NativePullOver:
         if o.distance <= self.c.critical_distance_m and self.state not in (
                 'WAITING_FOR_AMBULANCE', 'REQUESTING_RETURN', 'PULLING_OVER'):
             return self.fail('ambulance critically close during maneuver', now)
-        if self.state in ('REQUESTING_RETURN', 'AWAITING_RESUME_CONFIRMATION') and (not o.passed_evidence or o.distance <= self.c.yield_radius_m):
+        if (self.state in ('REQUESTING_RETURN', 'AWAITING_RESUME_CONFIRMATION') and not o.yield_cleared
+                and (not o.passed_evidence or o.distance <= self.c.yield_radius_m)):
             return self.fail('pass evidence lost while return route is pending; retain protective hold', now, True)
         if self.state in ('REQUESTING_PULL_OVER', 'REQUESTING_RETURN'):
             kind = 'pull_over' if self.state == 'REQUESTING_PULL_OVER' else 'return'
@@ -770,9 +1125,10 @@ class NativePullOver:
         if self.state == 'WAITING_FOR_AMBULANCE':
             if not o.inside_shoulder or abs(o.ego_speed) >= self.c.stopped_speed_mps or not o.stop_observed:
                 return self.fail('shoulder standstill/hold lost', now, True)
-            if o.passed_evidence and o.distance > self.c.yield_radius_m:
-                if self.pass_sample is None or o.sample_time < self.pass_sample:self.pass_sample = o.sample_time
-                if o.sample_time-self.pass_sample >= self.c.passed_confirmation_s:
+            if o.yield_cleared or (o.passed_evidence and o.distance > self.c.yield_radius_m):
+                if not o.yield_cleared and (self.pass_sample is None or o.sample_time < self.pass_sample):
+                    self.pass_sample = o.sample_time
+                if o.yield_cleared or o.sample_time-self.pass_sample >= self.c.passed_confirmation_s:
                     if self.arrived and self.auto_resume:
                         # ARRIVED rejects change APIs: clear the refuge route, set the
                         # remaining original mission, then release and engage (below).
