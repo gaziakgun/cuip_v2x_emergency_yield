@@ -7,7 +7,7 @@ from cuip_v2x_emergency_yield import vehicle_hil_approval as approval
 EXPECTED = {
     'VEHICLE_HIL_APPROVED': True,
     'APPROVED_DOMAIN_ID': 5,
-    'APPROVED_STAGE': 'H2',
+    'APPROVED_STAGE': 'H2b',
     'APPROVED_UNTIL': '2027-01-31',
     'APPROVED_HOSTNAME': 'XM1',
     'APPROVED_MACHINE_ID_SHA256': '2c5d61785c381cdd59d2a91631319659a1611f8fc2c4ffad5eacc1a364d1db17',
