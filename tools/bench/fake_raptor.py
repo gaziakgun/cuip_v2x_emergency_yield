@@ -16,7 +16,10 @@ It refuses to start unless ROS_LOCALHOST_ONLY=1 and ROS_DOMAIN_ID is a bench dom
 2026-12-22): it subscribes to the gate's /control/command/control_cmd and publishes, at the same rate,
 {ns}/accelerator_pedal_cmd (speed_cmd = |longitudinal.velocity|, accel_limit 2.0, jerk 1.0, CLOSED_LOOP_VEHICLE)
 and {ns}/brake_cmd (pedal_cmd 0, decel_limit 0 = unset, CLOSED_LOOP_VEHICLE), so the analysis can show the DBW
-command values. It does not move the plant (the plant integrates the gate output itself).
+command values. It does not move the plant (the plant integrates the gate output itself). It also publishes the two
+command frames raptor_dbw_can would send for them on {ns}/can_rx (can_msgs/msg/Frame, extended ids 0x2F02
+AKit_AccelPdlRequest / 0x2F04 AKit_BrakeRequest, packed with tools/h2b_run_analysis.py encode_akit = the DBC 3.4
+layout); with the brake report not enabled the signals are 0, as raptor_dbw_can sends them when not enabled().
 
   python3 fake_raptor.py [--rate 50] [--namespace /raptor_dbw_interface] [--emulate-cmd]
 """
@@ -68,6 +71,19 @@ def main():
         cmd_pubs = dict(accel=node.create_publisher(raptor.AcceleratorPedalCmd, f'{base}/accelerator_pedal_cmd', 10),
                         brake=node.create_publisher(raptor.BrakeCmd, f'{base}/brake_cmd', 10))
         node.create_subscription(Control, '/control/command/control_cmd', lambda m: gate.update(msg=m), 1)
+        from can_msgs.msg import Frame
+        from std_msgs.msg import Header
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+        from h2b_run_analysis import encode_akit
+        cmd_pubs['can'] = node.create_publisher(Frame, f'{base}/can_rx', 20)
+        counter = [0]
+
+        def frame(name, values, enabled):
+            values = values if enabled else {}
+            can_id, data = encode_akit(name, dict(values, **{
+                'AKit_AccelPdlRollingCntr' if name == 'AKit_AccelPdlRequest' else 'AKit_BrakeRollingCntr': counter[0]}))
+            return Frame(header=Header(stamp=node.get_clock().now().to_msg()), id=can_id, is_extended=True, dlc=8,
+                         data=data)
     commands = queue.Queue()
 
     def reader():
@@ -111,6 +127,14 @@ def main():
             b.control_type.value = closed_loop_vehicle
             cmd_pubs['accel'].publish(a)
             cmd_pubs['brake'].publish(b)
+            on = bool(state['brake'].get('enabled'))
+            cmd_pubs['can'].publish(frame('AKit_AccelPdlRequest', dict(
+                AKit_AccelReqType=2, AKit_SpeedReq=a.speed_cmd, AKit_SpeedModeAccelLim=a.accel_limit,
+                AKit_SpeedModePosJerkLim=a.accel_positive_jerk_limit, AKit_AccelPdlEnblReq=1), on))
+            cmd_pubs['can'].publish(frame('AKit_BrakeRequest', dict(
+                AKit_BrakeCtrlReqType=2, AKit_SpeedModeDecelLim=b.decel_limit,
+                AKit_SpeedModeNegJerkLim=b.decel_negative_jerk_limit, AKit_BrakeCtrlEnblReq=1), on))
+            counter[0] = (counter[0] + 1) % 16
     node.create_timer(1. / o.rate, tick)
     print(json.dumps(dict(ok=True, message=f'fake raptor reports on {base} at {o.rate:g} Hz (bench only)')), flush=True)
     try:

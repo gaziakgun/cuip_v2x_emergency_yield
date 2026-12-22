@@ -28,7 +28,7 @@ TYPES = dict(status='std_msgs/msg/String', bsm='std_msgs/msg/String', control='a
              imu_dbw='sensor_msgs/msg/Imu', imu_novatel='sensor_msgs/msg/Imu',
              limit_default='autoware_internal_planning_msgs/msg/VelocityLimit',
              limit='autoware_internal_planning_msgs/msg/VelocityLimit',
-             limit_current='autoware_internal_planning_msgs/msg/VelocityLimit')
+             limit_current='autoware_internal_planning_msgs/msg/VelocityLimit', can_rx='can_msgs/msg/Frame')
 
 
 def series(name):
@@ -66,6 +66,8 @@ def message(key, row):
     elif key == 'wheel':                                  # row (t, m/s) -> four wheels in rad/s
         m.header.stamp = _time(t)
         m.front_left = m.front_right = m.rear_left = m.rear_right = row[1] / RA.WHEEL_RADIUS_M
+    elif key == 'can_rx':                                 # row (t, id, data[8], is_extended)
+        m.id, m.data, m.is_extended, m.dlc = row[1], list(row[2]), row[3], 8
     elif key.startswith('limit'):
         m.max_velocity, m.sender = row[1], row[2]
     elif key == 'accel_cmd':
@@ -243,3 +245,114 @@ def test_velocity_limit_imus_and_dbw_command_fields_are_reported(tmp_path):
     assert f['brake_cmd']['decel_limit']['max'] == 0. and f['brake_cmd']['decel_negative_jerk_limit']['last'] == 2.5
     assert f['brake_cmd']['pedal_cmd']['max'] == 0. and 'enable' in f['brake_cmd']
     assert out['speed_source_order'][0] == RA.TOPICS['wheel']
+
+
+# ---------------------------------------------------------------- AKit CAN frames on can_rx
+DBC = os.path.expanduser('~/cuip_aai_ws/src/external/drivers/raptor-dbw-ros2/raptor_dbw_can/launch/New_Eagle_DBW_3.4.dbc')
+
+
+def golden():
+    with open(os.path.join(HERE, 'data', 'akit_golden_frames.json')) as f:
+        return json.load(f)['frames']
+
+
+@pytest.mark.parametrize('g', golden(), ids=lambda g: g['name'])
+def test_akit_decode_matches_the_real_dbc_library(g):
+    name, sig = RA.decode_akit(g['id'], g['is_extended'], g['data'])
+    assert name == g['message']
+    _, switch, sigs = RA.AKIT_MESSAGES[g['id']]
+    gains = {x[0]: x[5] for x in sigs}
+    for k, v in g['set'].items():
+        if k not in sig:                                    # a signal of another request type: not in the frame
+            assert isinstance(dict((x[0], x[7]) for x in sigs)[k], int)
+            continue
+        # The library truncates (value / gain) toward zero when it packs: at most one LSB nearer to zero.
+        assert abs(sig[k]) <= abs(v) + 1e-9 and abs(sig[k] - v) < gains[k] + 1e-9, (k, v, sig[k])
+    assert sig[switch] == g['set'].get(switch, 0)
+
+
+@pytest.mark.parametrize('g', golden(), ids=lambda g: g['name'])
+def test_akit_encode_reproduces_the_real_dbc_library_bytes(g):
+    can_id, data = RA.encode_akit(g['message'], g['set'])
+    assert can_id == g['id'] and data == g['data']
+
+
+def test_akit_frame_ids_and_d1_values():
+    by = {g['name']: g for g in golden()}
+    assert {g['id'] for g in by.values()} == {0x2F02, 0x2F04} and all(g['is_extended'] for g in by.values())
+    _, brake = RA.decode_akit(0x2F04, True, by['brake_speed_mode']['data'])
+    assert brake['AKit_SpeedModeDecelLim'] == 2.5 and brake['AKit_SpeedModeNegJerkLim'] == 1.5
+    _, open_loop = RA.decode_akit(0x2F04, True, by['brake_open_loop_d1']['data'])
+    assert 'AKit_SpeedModeDecelLim' not in open_loop and open_loop['AKit_BrakeCtrlReqType'] == 0
+    assert RA.decode_akit(0x2F02, False, by['accel_speed_mode']['data']) is None        # standard id: not ours
+    assert RA.decode_akit(0x123, True, [0] * 8) is None
+
+
+@pytest.mark.skipif(not os.path.isfile(DBC), reason='the development copy of raptor_dbw_can is not on this machine')
+def test_akit_signal_table_matches_the_dbc_file():
+    import re
+    text = open(DBC, encoding='latin-1').read()
+    for can_id, (name, _, sigs) in RA.AKIT_MESSAGES.items():
+        block = re.search(r'^BO_ (\d+) ' + name + r':(.*?)(?=^BO_ |\Z)', text, re.S | re.M)
+        assert int(block.group(1)) == can_id | 0x80000000
+        parsed = {}
+        for m in re.finditer(r'SG_ (\w+) ?(M|m\d+)? ?: (\d+)\|(\d+)@([01])([+-]) \(([^,]+),([^)]+)\)', block.group(2)):
+            mux = None if not m.group(2) else ('M' if m.group(2) == 'M' else int(m.group(2)[1:]))
+            parsed[m.group(1)] = (m.group(1), int(m.group(3)), int(m.group(4)), m.group(5) == '1', m.group(6) == '-',
+                                  float(m.group(7)), float(m.group(8)), mux)
+        assert parsed == {x[0]: x for x in sigs}
+
+
+def with_can_rx(s, decel_lim=0., extra_ids=()):
+    """The bench series plus can_rx frames as raptor_dbw_can would pack them from the recorded Raptor commands
+    (speed mode, the dev copy's CLOSED_LOOP_VEHICLE), and optional other frame IDs."""
+    s = copy.deepcopy(s)
+    rows = []
+    for i, (t, speed, _, accel_lim, _) in enumerate(s['accel_cmd']):
+        rows.append((t,) + RA.encode_akit('AKit_AccelPdlRequest', dict(
+            AKit_AccelReqType=2, AKit_SpeedReq=speed, AKit_SpeedModeAccelLim=accel_lim, AKit_SpeedModePosJerkLim=1.,
+            AKit_AccelPdlEnblReq=1, AKit_AccelPdlRollingCntr=i % 16)) + (True,))
+        rows.append((t + .001,) + RA.encode_akit('AKit_BrakeRequest', dict(
+            AKit_BrakeCtrlReqType=2, AKit_SpeedModeDecelLim=decel_lim, AKit_BrakeCtrlEnblReq=1,
+            AKit_BrakeRollingCntr=i % 16)) + (True,))
+        for can_id in extra_ids:
+            rows.append((t + .002, can_id, [0] * 8, True))
+    s['can_rx'] = sorted(rows, key=lambda r: r[0])
+    return s
+
+
+def test_can_rx_speed_mode_command_is_reported_beside_the_gate_target(tmp_path):
+    out, loaded, _ = run(tmp_path, with_can_rx(series('B2'), extra_ids=(0x2F03,)))
+    c = out['runs'][0]['can_cmd']
+    assert c['frame_ids']['0x2F02 ext'] > 0 and c['frame_ids']['0x2F04 ext'] > 0 and '0x2F03 ext' in c['frame_ids']
+    assert c['accel_req_types'] == ['vehicle closed loop (speed mode)'] and c['decel_limit_in_frame'] is True
+    assert c['AKit_AccelPdlRequest']['AKit_SpeedReq']['max'] == 0.       # gate 0 -> stop: speed request 0
+    assert c['AKit_BrakeRequest']['AKit_SpeedModeDecelLim'] == dict(min=0., max=0., last=0.)    # D1: unset = 0
+    assert c['AKit_BrakeRequest']['AKit_SpeedModeNegJerkLim']['max'] == 0.
+    beside = {b['at']: b for b in c['beside_gate_target']}
+    assert set(beside) >= {'stop request', 'gate target drop', 'gate 0', 'stopped'}
+    assert beside['gate 0']['gate_target_mps'] == 0. and beside['gate 0']['can_speed_req_mps'] == 0.
+    # at the request the CAN speed request follows the gate target (0.005 m/s resolution, truncated, + frame age)
+    b = beside['stop request']
+    assert b['can_speed_req_mps'] == pytest.approx(b['gate_target_mps'], abs=.06)
+    assert len(loaded['akit_accel']) == len(series('B2')['accel_cmd'])
+
+
+def test_can_rx_decel_limit_values_are_reported(tmp_path):
+    out, _, _ = run(tmp_path, with_can_rx(series('B2'), decel_lim=2.5))
+    c = out['runs'][0]['can_cmd']
+    assert c['AKit_BrakeRequest']['AKit_SpeedModeDecelLim']['max'] == 2.5
+    assert {b['at']: b for b in c['beside_gate_target']}['gate 0']['can_decel_lim_mps2'] == 2.5
+
+
+def test_can_rx_without_akit_frames_reports_the_raw_frame_ids(tmp_path):
+    s = with_can_rx(series('B2'), extra_ids=(0x1F0,))
+    s['can_rx'] = [row for row in s['can_rx'] if row[1] == 0x1F0]
+    out, _, _ = run(tmp_path, s)
+    c = out['runs'][0]['can_cmd']
+    assert list(c['frame_ids']) == ['0x1F0 ext'] and c['AKit_AccelPdlRequest'] is None and 'note' in c
+
+
+def test_no_can_rx_recorded_means_can_cmd_none(tmp_path):
+    out, _, _ = run(tmp_path, series('B2'))
+    assert out['runs'][0]['can_cmd'] is None

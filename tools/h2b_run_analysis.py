@@ -24,6 +24,13 @@ source removed after it was placed) or at the next arm / the end of the bag. Per
                       own sensor frame: compare signs with care)
   velocity_limit      max_velocity_default / max_velocity / current_max_velocity: the last value at or before the stop
                       request (else the first in the run), with its sender
+  can_cmd             the speed-mode command as it goes to the CAN bus: /raptor_dbw_interface/can_rx frames
+                      (can_msgs/msg/Frame, published by raptor_dbw_can) decoded with the New Eagle DBW 3.4 DBC layout:
+                      AKit_AccelPdlRequest (0x2F02, extended: AKit_AccelReqType, AKit_SpeedReq, SpeedModeAccelLim,
+                      PosJerkLim, RoadSlope) and AKit_BrakeRequest (0x2F04, extended: AKit_BrakeCtrlReqType,
+                      AKit_SpeedModeDecelLim, AKit_SpeedModeNegJerkLim, BrakePedalReq); gate 0 -> stop summaries, the
+                      values beside the gate target at the request / target drop / gate 0 / onset / stop, and the frame
+                      IDs seen (raw, so an unknown layout still shows which IDs carry commands)
   takeover_s          stop request -> first Raptor report enabled false (B), and the operation mode leaving AUTONOMOUS
 
 PASS per run (H2B_SESSION_COMMANDS.md): decel onset <= 2.0 s after gate 0; stop within 15 m of the stop request;
@@ -55,13 +62,124 @@ TOPICS = dict(
     imu_dbw=DBW_NS + '/imu/data_raw', imu_novatel='/sensing/novatel/oem7/imu/data',
     limit_default='/planning/scenario_planning/max_velocity_default',
     limit='/planning/scenario_planning/max_velocity',
-    limit_current='/planning/scenario_planning/current_max_velocity')
+    limit_current='/planning/scenario_planning/current_max_velocity', can_rx=DBW_NS + '/can_rx')
 DBW_REPORTS = ('brake_report', 'accelerator_pedal_report', 'steering_report')
 SPEED_KEYS = ('wheel', 'odom', 'velocity')            # primary first (decel onset, stop, hold)
 IMU_KEYS = ('imu', 'imu_dbw', 'imu_novatel')          # 'imu' (/sensing/imu/imu_data) is the primary for accel
 LIMIT_KEYS = ('limit_default', 'limit', 'limit_current')
 CMD_FIELD_KEYS = dict(accel_cmd='accelerator_pedal_cmd', brake_cmd='brake_cmd')
 WHEEL_RADIUS_M = .365
+
+
+# ---------------------------------------------------------------- AKit CAN frames (raptor_dbw_can -> can_rx)
+# Signal layout of the two speed-mode command messages, from New_Eagle_DBW_3.4.dbc in the development copy of
+# raptor-dbw-ros2/raptor_dbw_can (BO_ 2147495682 / 2147495684: bit 31 = extended, id = canId & 0x3FFFFFFF):
+# (name, start bit, length, little endian (@1), signed, gain, offset, mux) with mux None = always present,
+# 'M' = the multiplexer switch, an int = present only when the switch has that value.
+AKIT_MESSAGES = {
+    0x2F02: ('AKit_AccelPdlRequest', 'AKit_AccelReqType', (
+        ('AKit_AccelPdlReq', 0, 14, True, False, .1, 0., 0),
+        ('AKit_AccelPdlEnblReq', 52, 1, True, False, 1., 0., None),
+        ('Akit_AccelPdlIgnoreDriverOvrd', 53, 1, True, False, 1., 0., None),
+        ('AKit_AccelPdlRollingCntr', 48, 4, True, False, 1., 0., None),
+        ('AKit_AccelReqType', 40, 3, False, False, 1., 0., 'M'),
+        ('AKit_AccelPcntTorqueReq', 0, 14, True, False, .1, 0., 1),
+        ('AKit_SpeedReq', 0, 14, True, False, .005, 0., 2),
+        ('AKit_SpeedModeRoadSlope', 32, 8, True, True, .2, 0., 2),
+        ('AKit_AccelPdlChecksum', 56, 8, True, False, 1., 0., None),
+        ('AKit_SpeedModeAccelLim', 16, 8, True, False, .1, 0., 2),
+        ('AKit_SpeedModePosJerkLim', 24, 8, True, False, .1, 0., 2))),
+    0x2F04: ('AKit_BrakeRequest', 'AKit_BrakeCtrlReqType', (
+        ('AKit_BrakePedalReq', 0, 14, True, False, .1, 0., 0),
+        ('AKit_BrakeRollingCntr', 48, 4, True, False, 1., 0., None),
+        ('AKit_BrakeCtrlEnblReq', 52, 1, True, False, 1., 0., None),
+        ('AKit_BrakeCtrlReqType', 40, 3, False, False, 1., 0., 'M'),
+        ('AKit_BrakePcntTorqueReq', 0, 14, True, False, .1, 0., 1),
+        ('AKit_SpeedModeDecelLim', 16, 8, True, False, .1, 0., 2),
+        ('AKit_BrakeChecksum', 56, 8, True, False, 1., 0., None),
+        ('AKit_SpeedModeNegJerkLim', 24, 8, True, False, .1, 0., 2),
+        ('AKit_ParkingBrkReq', 14, 2, True, False, 1., 0., None))),
+}
+AKIT_BY_NAME = {v[0]: k for k, v in AKIT_MESSAGES.items()}
+REQ_TYPES = {0: 'open loop (pedal %)', 1: 'actuator closed loop (% torque)', 2: 'vehicle closed loop (speed mode)'}
+
+
+def _start(start_bit, length, little, dlc=8):
+    """can_dbc_parser DbcUtilities ConvertToMTBitOrdering (+ the big-endian length correction), ported as is."""
+    mt = (dlc * 8 - (start_bit // 8 + 1) * 8) + start_bit % 8
+    return mt if little else mt - (length - 1)
+
+
+def _walk(start_bit, length, little):
+    """[(byte, mask_shift, mask, value_shift)] in the order can_dbc_parser Pack/Unpack visit the bytes
+    (sizeof(uint8_t *) = 8 is its word size)."""
+    sb = _start(start_bit, length, little)
+    bit = sb % 8
+    n = (0 if (bit + length) % 8 == 0 else 1) + (bit + length) // 8
+    b, w, shift, right, out = 8 - sb // 8 - 1, length, bit, 0, []
+    for i in range(n):
+        mask = 0xFF >> (8 - w) if w < 8 else 0xFF
+        out.append((b, shift, (mask << shift) & 0xFF, 8 * i - right))
+        if little:
+            b += 1
+        else:
+            b = b + 15 if b % 8 == 0 else b - 1
+        w -= 8 - shift
+        right += shift
+        shift = 0
+    return out
+
+
+def unpack_signal(data, sig):
+    _, start_bit, length, little, signed, gain, offset, _ = sig
+    u = 0
+    for b, shift, mask, vshift in _walk(start_bit, length, little):
+        if not 0 <= b < 8:
+            return math.nan
+        u |= ((data[b] & mask) >> shift) << vshift
+    u &= 0xFFFFFFFF
+    if signed and u & (1 << (length - 1)):
+        u = (u | (0xFFFFFFFF << length)) & 0xFFFFFFFF
+        u -= 1 << 32
+    return u * gain + offset if (gain != 1 or offset != 0) else float(u)
+
+
+def pack_signal(data, sig, value):
+    """can_dbc_parser Pack: (value - offset) / gain truncated toward zero (C cast), then the same byte walk."""
+    _, start_bit, length, little, signed, gain, offset, _ = sig
+    raw = (value - offset) / gain if (gain != 1 or offset != 0) else value
+    raw = int(raw) & 0xFFFFFFFF
+    for b, shift, mask, vshift in _walk(start_bit, length, little):
+        byte = (raw >> vshift) & 0xFF if vshift >= 0 else (raw << -vshift) & 0xFF
+        data[b] = (data[b] & ~mask & 0xFF) | ((byte << shift) & mask)
+
+
+def encode_akit(name, values):
+    """(id, 8 data bytes) as raptor_dbw_can's DbcMessage::GetFrame builds them: plain signals and the switch, then
+    the multiplexed signals of the switch value; unset signals are 0."""
+    can_id = AKIT_BY_NAME[name]
+    _, switch, sigs = AKIT_MESSAGES[can_id]
+    data = [0] * 8
+    for sig in sigs:
+        if sig[7] is None or sig[7] == 'M':
+            pack_signal(data, sig, values.get(sig[0], 0.))
+    for sig in sigs:
+        if isinstance(sig[7], int) and sig[7] == int(values.get(switch, 0)):
+            pack_signal(data, sig, values.get(sig[0], 0.))
+    return can_id, data
+
+
+def decode_akit(can_id, is_extended, data):
+    """(message name, {signal: value}) for an extended AKit command frame, else None. Only the multiplexed signals of
+    the frame's own request type are returned (the others are not in the frame)."""
+    if not is_extended or can_id not in AKIT_MESSAGES or len(data) < 8:
+        return None
+    name, switch, sigs = AKIT_MESSAGES[can_id]
+    data = list(data)
+    mode = int(unpack_signal(data, next(x for x in sigs if x[0] == switch)))
+    out = {sig[0]: round(unpack_signal(data, sig), 6) for sig in sigs
+           if sig[7] is None or sig[7] == 'M' or sig[7] == mode}
+    return name, out
 AUTONOMOUS = 2
 
 ONSET_ACCEL_MPS2 = -.3
@@ -119,6 +237,7 @@ def load_series(bag_dir, imu_topic=TOPICS['imu'], wheel_radius=WHEEL_RADIUS_M):
     classes = {t: get_message(types[t]) for t in by_topic}
     s = {k: [] for k in topics}
     s.update({k + '_fields': [] for k in CMD_FIELD_KEYS})
+    s.update(akit_accel=[], akit_brake=[])
     while reader.has_next():
         topic, data, stamp = reader.read_next()
         if topic not in classes:
@@ -150,6 +269,11 @@ def load_series(bag_dir, imu_topic=TOPICS['imu'], wheel_radius=WHEEL_RADIUS_M):
             s[key].append((_stamp(m.header.stamp, t), float(mean) * wheel_radius))
         elif key in LIMIT_KEYS:
             s[key].append((t, float(m.max_velocity), str(m.sender)))
+        elif key == 'can_rx':
+            s[key].append((t, int(m.id), bool(m.is_extended)))
+            d = decode_akit(int(m.id), bool(m.is_extended), bytes(m.data))
+            if d is not None:
+                s['akit_accel' if d[0] == 'AKit_AccelPdlRequest' else 'akit_brake'].append((t, d[1]))
         elif key == 'accel_cmd':
             s[key].append((t, float(m.speed_cmd), float(m.pedal_cmd), float(m.accel_limit), bool(m.enable)))
             s[key + '_fields'].append((t, scalar_fields(m)))
@@ -402,10 +526,59 @@ def analyze_run(s, t_arm, t_end, t_r1, source=SOURCE):
         failures.append(f'stopped {r["stop_distance_m"]:.1f} m after the stop request > {PASS_STOP_M:g} m')
     if r['hold_motion_m'] is not None and r['hold_motion_m'] > PASS_HOLD_M:
         failures.append(f'moved {r["hold_motion_m"]:.2f} m while held > {PASS_HOLD_M:g} m')
+    r['can_cmd'] = can_cmd_report(s, t_req, t_drop, t_gate0, onset, t_stop, t_end, lo, hi)
     r['failures'] = failures
     r['verdict'] = 'PASS' if not failures else 'FAIL'
     r['_t'] = dict(req=t_req, gate0=t_gate0, onset=onset, stop=t_stop, takeover=t_takeover, r1=t_r1, inject=inject)
     return r
+
+
+def _at(rows, t):
+    """The last row at or before t (None before the first)."""
+    row = None
+    for x in rows:
+        if x[0] > t:
+            break
+        row = x
+    return row
+
+
+def can_cmd_report(s, t_req, t_drop, t_gate0, onset, t_stop, t_end, lo, hi):
+    """The speed-mode command on the CAN bus (can_rx) for one run; None when can_rx was not recorded."""
+    frames = [row for row in s.get('can_rx') or [] if t_req - 1. <= row[0] <= t_end]
+    if not s.get('can_rx'):
+        return None
+    ids = {}
+    for _, can_id, ext in frames:
+        k = f'0x{can_id:X}' + (' ext' if ext else ' std')
+        ids[k] = ids.get(k, 0) + 1
+    acc = [row for row in s.get('akit_accel') or [] if lo <= row[0] <= hi]
+    brk = [row for row in s.get('akit_brake') or [] if lo <= row[0] <= hi]
+    out = dict(frame_ids=dict(sorted(ids.items())), samples=dict(AKit_AccelPdlRequest=len(acc), AKit_BrakeRequest=len(brk)),
+               AKit_AccelPdlRequest=field_summary(acc) or None, AKit_BrakeRequest=field_summary(brk) or None)
+    out['accel_req_types'] = sorted({REQ_TYPES.get(int(f['AKit_AccelReqType']), str(f['AKit_AccelReqType']))
+                                     for _, f in acc}) or None
+    out['brake_req_types'] = sorted({REQ_TYPES.get(int(f['AKit_BrakeCtrlReqType']), str(f['AKit_BrakeCtrlReqType']))
+                                     for _, f in brk}) or None
+    out['decel_limit_in_frame'] = None if not brk else all('AKit_SpeedModeDecelLim' in f for _, f in brk)
+    beside = []
+    for name, t in (('stop request', t_req), ('gate target drop', t_drop), ('gate 0', t_gate0), ('decel onset', onset),
+                    ('stopped', t_stop)):
+        if t is None:
+            continue
+        g, a, b = _at(s.get('control') or [], t), _at(s.get('akit_accel') or [], t), _at(s.get('akit_brake') or [], t)
+        beside.append(dict(at=name, t_s=round(t - t_req, 3), gate_target_mps=None if g is None else round(g[1], 3),
+                           can_speed_req_mps=None if a is None else a[1].get('AKit_SpeedReq'),
+                           can_accel_req_type=None if a is None else a[1].get('AKit_AccelReqType'),
+                           can_decel_lim_mps2=None if b is None else b[1].get('AKit_SpeedModeDecelLim'),
+                           can_neg_jerk_lim_mps3=None if b is None else b[1].get('AKit_SpeedModeNegJerkLim'),
+                           can_brake_req_type=None if b is None else b[1].get('AKit_BrakeCtrlReqType'),
+                           frame_age_s=None if a is None else round(t - a[0], 3)))
+    out['beside_gate_target'] = beside
+    if frames and not (acc or brk):
+        out['note'] = ('no AKit_AccelPdlRequest/AKit_BrakeRequest frames (0x2F02/0x2F04 extended) in the window: the '
+                       'frame IDs above are what can_rx carried')
+    return out
 
 
 def analyze(s, source=SOURCE):
@@ -454,6 +627,10 @@ def plot(s, result, out_dir):
         acc = sel(s.get('accel_cmd') or [])
         if acc:
             a0.step(x(acc), [row[1] for row in acc], where='post', color=green, lw=2, ls='--', label='Raptor speed_cmd')
+        akit = [row for row in sel(s.get('akit_accel') or []) if 'AKit_SpeedReq' in row[1]]
+        if akit:
+            a0.step(x(akit), [row[1]['AKit_SpeedReq'] for row in akit], where='post', color=ink, lw=1, ls=':',
+                    label='CAN AKit_SpeedReq')
         a0.set_ylabel('m/s')
         a0.legend(loc='upper right', frameon=False)
         a1 = ax[1]
