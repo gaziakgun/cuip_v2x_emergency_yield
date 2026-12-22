@@ -415,7 +415,9 @@ class Station(StopReset):
         return (f"{message}; start {opts['dist']:g} m behind, {opts['lateral']:g} m {opts['side']} of the ego: "
                 f"map x {x:.2f} y {y:.2f}, lat {lat:.7f} lon {lon:.7f}, heading {heading:.2f} deg (ego heading), "
                 f"speed {opts['speed']:g} m/s, ego speed {pose['speed']:.2f} m/s, duration {duration:g} s"), dict(
-                    x=round(x, 3), y=round(y, 3), lat=lat, lon=lon, heading_deg=round(heading, 3), duration_s=duration)
+                    x=round(x, 3), y=round(y, 3), lat=lat, lon=lon, heading_deg=round(heading, 3), duration_s=duration,
+                    ego=dict(x=round(pose['x'], 3), y=round(pose['y'], 3), yaw=round(pose['yaw'], 5),
+                             speed_mps=round(pose['speed'], 3), age_s=round(age, 3)))
 
     def inject_stop(self, why='operator'):
         self.injector.test = None
