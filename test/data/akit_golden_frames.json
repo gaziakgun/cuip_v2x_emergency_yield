@@ -1,0 +1,242 @@
+{
+ "source": "Frames built by the development copy's can_dbc_parser (libcan_dbc_parser, DbcMessage::GetFrame) from raptor-dbw-ros2/raptor_dbw_can/launch/New_Eagle_DBW_3.4.dbc, 2026-12-22 (a small C++ generator, not committed). 'set' = the values given to DbcSignal::SetResult; 'data' = the packed bytes (Pack truncates toward zero).",
+ "frames": [
+  {
+   "name": "accel_speed_mode",
+   "message": "AKit_AccelPdlRequest",
+   "id": 12034,
+   "is_extended": true,
+   "dlc": 8,
+   "data": [
+    214,
+    1,
+    20,
+    10,
+    250,
+    0,
+    151,
+    0
+   ],
+   "set": {
+    "AKit_AccelReqType": 2,
+    "AKit_SpeedReq": 2.35,
+    "AKit_SpeedModeRoadSlope": -1.4,
+    "AKit_SpeedModeAccelLim": 2,
+    "AKit_SpeedModePosJerkLim": 1,
+    "AKit_AccelPdlEnblReq": 1,
+    "AKit_AccelPdlRollingCntr": 7
+   }
+  },
+  {
+   "name": "accel_speed_zero_d1",
+   "message": "AKit_AccelPdlRequest",
+   "id": 12034,
+   "is_extended": true,
+   "dlc": 8,
+   "data": [
+    0,
+    0,
+    20,
+    0,
+    0,
+    0,
+    159,
+    0
+   ],
+   "set": {
+    "AKit_AccelReqType": 2,
+    "AKit_SpeedReq": 0,
+    "AKit_SpeedModeAccelLim": 2,
+    "AKit_AccelPdlEnblReq": 1,
+    "AKit_AccelPdlRollingCntr": 15
+   }
+  },
+  {
+   "name": "accel_speed_max_slope_pos",
+   "message": "AKit_AccelPdlRequest",
+   "id": 12034,
+   "is_extended": true,
+   "dlc": 8,
+   "data": [
+    252,
+    63,
+    255,
+    2,
+    126,
+    0,
+    163,
+    0
+   ],
+   "set": {
+    "AKit_AccelReqType": 2,
+    "AKit_SpeedReq": 81.9,
+    "AKit_SpeedModeRoadSlope": 25.4,
+    "AKit_SpeedModeAccelLim": 25.5,
+    "AKit_SpeedModePosJerkLim": 0.3,
+    "Akit_AccelPdlIgnoreDriverOvrd": 1,
+    "AKit_AccelPdlRollingCntr": 3
+   }
+  },
+  {
+   "name": "accel_open_loop",
+   "message": "AKit_AccelPdlRequest",
+   "id": 12034,
+   "is_extended": true,
+   "dlc": 8,
+   "data": [
+    119,
+    1,
+    0,
+    0,
+    0,
+    0,
+    17,
+    0
+   ],
+   "set": {
+    "AKit_AccelReqType": 0,
+    "AKit_AccelPdlReq": 37.5,
+    "AKit_AccelPdlEnblReq": 1,
+    "AKit_AccelPdlRollingCntr": 1
+   }
+  },
+  {
+   "name": "accel_torque",
+   "message": "AKit_AccelPdlRequest",
+   "id": 12034,
+   "is_extended": true,
+   "dlc": 8,
+   "data": [
+    123,
+    0,
+    0,
+    0,
+    0,
+    0,
+    66,
+    0
+   ],
+   "set": {
+    "AKit_AccelReqType": 1,
+    "AKit_AccelPcntTorqueReq": 12.3,
+    "AKit_AccelPdlRollingCntr": 2
+   }
+  },
+  {
+   "name": "brake_speed_mode",
+   "message": "AKit_BrakeRequest",
+   "id": 12036,
+   "is_extended": true,
+   "dlc": 8,
+   "data": [
+    0,
+    0,
+    25,
+    15,
+    0,
+    0,
+    153,
+    0
+   ],
+   "set": {
+    "AKit_BrakeCtrlReqType": 2,
+    "AKit_SpeedModeDecelLim": 2.5,
+    "AKit_SpeedModeNegJerkLim": 1.5,
+    "AKit_BrakeCtrlEnblReq": 1,
+    "AKit_BrakeRollingCntr": 9
+   }
+  },
+  {
+   "name": "brake_speed_mode_max",
+   "message": "AKit_BrakeRequest",
+   "id": 12036,
+   "is_extended": true,
+   "dlc": 8,
+   "data": [
+    0,
+    128,
+    255,
+    1,
+    0,
+    0,
+    142,
+    0
+   ],
+   "set": {
+    "AKit_BrakeCtrlReqType": 2,
+    "AKit_SpeedModeDecelLim": 25.5,
+    "AKit_SpeedModeNegJerkLim": 0.1,
+    "AKit_ParkingBrkReq": 2,
+    "AKit_BrakeRollingCntr": 14
+   }
+  },
+  {
+   "name": "brake_open_loop_d1",
+   "message": "AKit_BrakeRequest",
+   "id": 12036,
+   "is_extended": true,
+   "dlc": 8,
+   "data": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    20,
+    0
+   ],
+   "set": {
+    "AKit_BrakeCtrlReqType": 0,
+    "AKit_BrakePedalReq": 0,
+    "AKit_BrakeCtrlEnblReq": 1,
+    "AKit_BrakeRollingCntr": 4
+   }
+  },
+  {
+   "name": "brake_open_loop_pedal",
+   "message": "AKit_BrakeRequest",
+   "id": 12036,
+   "is_extended": true,
+   "dlc": 8,
+   "data": [
+    100,
+    66,
+    0,
+    0,
+    0,
+    0,
+    5,
+    0
+   ],
+   "set": {
+    "AKit_BrakeCtrlReqType": 0,
+    "AKit_BrakePedalReq": 61.2,
+    "AKit_ParkingBrkReq": 1,
+    "AKit_BrakeRollingCntr": 5
+   }
+  },
+  {
+   "name": "brake_torque",
+   "message": "AKit_BrakeRequest",
+   "id": 12036,
+   "is_extended": true,
+   "dlc": 8,
+   "data": [
+    187,
+    1,
+    0,
+    0,
+    0,
+    0,
+    70,
+    0
+   ],
+   "set": {
+    "AKit_BrakeCtrlReqType": 1,
+    "AKit_BrakePcntTorqueReq": 44.4,
+    "AKit_BrakeRollingCntr": 6
+   }
+  }
+ ]
+}

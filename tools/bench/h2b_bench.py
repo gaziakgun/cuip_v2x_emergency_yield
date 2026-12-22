@@ -54,7 +54,7 @@ H2B_TOPICS = ['/raptor_dbw_interface/brake_report', '/raptor_dbw_interface/accel
               '/raptor_dbw_interface/brake_cmd', '/control/vehicle_cmd_gate/is_stopped',
               '/control/command/control_cmd', '/v2x/emergency_yield/status', '/v2x/emergency_yield/heartbeat',
               '/v2x/emergency_yield/supervisor/status', '/v2x_hil/observations/bsm', '/localization/kinematic_state',
-              '/api/operation_mode/state']
+              '/api/operation_mode/state', '/raptor_dbw_interface/can_rx']
 
 
 # ------------------------------------------------------------------------------ harness pieces

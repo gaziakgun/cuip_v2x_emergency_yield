@@ -40,6 +40,7 @@ ros2 bag record -o h2b_session_$(date -u +%Y%m%dT%H%MZ) \
   /raptor_dbw_interface/accelerator_pedal_cmd /raptor_dbw_interface/brake_cmd /raptor_dbw_interface/steering_cmd \
   /raptor_dbw_interface/gear_cmd /raptor_dbw_interface/misc_cmd /raptor_dbw_interface/global_enable_cmd \
   /raptor_dbw_interface/enable /raptor_dbw_interface/disable /raptor_dbw_interface/can_tx \
+  /raptor_dbw_interface/can_rx \
   /planning/scenario_planning/max_velocity_default /planning/scenario_planning/max_velocity \
   /planning/scenario_planning/current_max_velocity
 ```
@@ -51,9 +52,16 @@ ros2 bag record -o h2b_session_$(date -u +%Y%m%dT%H%MZ) \
 - **IMU:** `/sensing/imu/imu_data` is the primary for acceleration. The Raptor and NovAtel IMUs are recorded for
   comparison; each one uses its own sensor frame.
 - **Raptor:** all the command topics present on XM1 are recorded. In the development copy of `raptor_dbw_can`
-  (namespace `raptor_dbw_interface`), `can_tx` is the frames the Kvaser bridge reads off the bus. The command
-  frames we send (including `AKit_SpeedModeDecelLim`) go out on `/raptor_dbw_interface/can_rx`. Add `can_rx` if
-  the vehicle team wants the outgoing frames as well.
+  (namespace `raptor_dbw_interface`), `can_tx` is the frames the Kvaser bridge reads off the bus.
+  `can_rx` is the frames `raptor_dbw_can` sends to the bus (`can_msgs/msg/Frame`). The speed-mode command uses
+  two of them (New Eagle DBW 3.4 DBC):
+  - **0x2F02 (extended) `AKit_AccelPdlRequest`:** `AKit_AccelReqType` (2 = speed mode), `AKit_SpeedReq`
+    (0.005 m/s), `AKit_SpeedModeAccelLim`, `AKit_SpeedModePosJerkLim`, `AKit_SpeedModeRoadSlope`.
+  - **0x2F04 (extended) `AKit_BrakeRequest`:** `AKit_BrakeCtrlReqType` (2 = speed mode),
+    `AKit_SpeedModeDecelLim` and `AKit_SpeedModeNegJerkLim` (0.1 m/s² and 0.1 m/s³).
+  - The DBC library truncates toward zero when it packs, so a frame value can be one step nearer zero than the
+    ROS command.
+  - The decel and jerk limits are in the frame only in speed mode.
 
 ## Velocity limit 3 m/s and engage (T5, vehicle team)
 
@@ -158,6 +166,8 @@ ros2 run cuip_v2x_emergency_yield h2b_run_analysis.py h2b_session_<stamp> --json
 Per run (arm → R1): stop-request → gate-0 latency, decel onset after gate 0 (a < −0.3 m/s² for ≥ 0.2 s), time
 and distance to stop, peak decel and jerk, motion while held, the Raptor command values (`speed_cmd`, brake
 `pedal_cmd`, `decel_limit` and every other numeric field present in the two command messages), takeover time;
-the same stop measures from each speed source (wheel speed primary, localization, velocity_status), the peak per
+the decoded `can_rx` speed-mode frames (speed request, decel limit,
+negative-jerk limit and the request types, beside the gate target at the stop request, target drop, gate 0, onset
+and stop, plus every frame ID seen); the same stop measures from each speed source (wheel speed primary, localization, velocity_status), the peak per
 IMU, the velocity limit in force, and inject → stop request (≤ 1.5 s; reported, not part of the verdict). PASS per run: onset ≤ 2.0 s after gate 0, stopped within 15 m of the
 stop request, no motion > 0.2 m while held. A FAIL is a finding, never waived. Bench: `tools/bench/h2b_bench.py`.
