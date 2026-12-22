@@ -28,6 +28,7 @@ import json
 import math
 import time
 
+from .action_authority import STOP, ActionAuthority, create_client, reject_parameter_updates
 from .heartbeat import PROTECTIVE, PULLOVER_MODES, WATCHDOG_DEFAULTS, WATCHDOG_SOURCE, YIELD_SOURCE, decode
 
 OK, WARN, ERROR = 0, 1, 2
@@ -216,7 +217,7 @@ def main(args=None):
         def __init__(self):
             super().__init__('emergency_yield_supervisor')
             p = {k: self.declare_parameter(k, v).value for k, v in dict(
-                execute_actions=False,
+                execute_actions=False, deployment_profile='',
                 **WATCHDOG_DEFAULTS,
                 **{'watchdog.yield_source': YIELD_SOURCE,
                    'watchdog.stop_service': '/control/vehicle_cmd_gate/set_stop',
@@ -224,8 +225,12 @@ def main(args=None):
                    'watchdog.status_topic': '/v2x/emergency_yield/supervisor/status',
                    'watchdog.diagnostics_rate_hz': 2.}).items()}
             self.p = p
+            # Same fixed, fail-closed authority as the yield node (action_authority.py):
+            # without the stop grant the watchdog raises alarms only and has no stop client.
+            self.authority = ActionAuthority(p['deployment_profile'], p['execute_actions'])
+            self.authority.logger = self.get_logger()
             self.logic = Watchdog(WatchdogConfig(p['watchdog.timeout_s'], p['watchdog.adopt_hold_s'],
-                                                 bool(p['execute_actions'])))
+                                                 self.authority.permits(STOP)))
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                  reliability=ReliabilityPolicy.RELIABLE)
             self.create_subscription(String, p['watchdog.heartbeat_topic'],
@@ -233,7 +238,7 @@ def main(args=None):
             self.create_subscription(IsStopped, p['watchdog.stop_status_topic'], self.on_gate, latched)
             self.status_pub = self.create_publisher(String, p['watchdog.status_topic'], latched)
             self.diag_pub = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
-            self.client = self.create_client(SetStop, p['watchdog.stop_service'])
+            self.client = create_client(self, self.authority, STOP, SetStop, p['watchdog.stop_service'])
             self.create_service(Trigger, '~/reset', self.on_reset)
             self.future = None
             self.last_attempt = -math.inf
@@ -247,7 +252,8 @@ def main(args=None):
             self.get_logger().info(
                 f'yield node watchdog: heartbeat {p["watchdog.heartbeat_topic"]}, timeout '
                 f'{p["watchdog.timeout_s"]:g} s, stop source {p["watchdog.source"]}, execute_actions '
-                f'{p["execute_actions"]}')
+                f'{p["execute_actions"]}, execution mode {self.authority.execution_mode}')
+            reject_parameter_updates(self, 'the watchdog supervisor')
 
         def on_gate(self, msg):
             self.logic.gate(msg.requested_sources, self.p['watchdog.source'], self.p['watchdog.yield_source'])
@@ -303,6 +309,9 @@ def main(args=None):
             status = self.logic.status(now)
             status['stop_request_error'] = self.request_error or None
             status['stop_held_in_gate'] = self.logic.gate_own if self.logic.gate_seen else None
+            status['execution_mode'] = self.authority.execution_mode
+            status['deployment_profile'] = self.authority.profile or None
+            status['action_violations'] = self.authority.violation_count
             key = {k: v for k, v in status.items() if k not in ('heartbeat_age_s',)}
             changed = key != self.last_status
             if changed or now-self.last_status_pub >= 1.:

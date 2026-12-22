@@ -9,6 +9,9 @@
 /**:
   ros__parameters:
     use_sim_time: false
+    # Named vehicle deployment profile (deployment.py, action_authority.py). Native
+    # execution is refused at start on a vehicle clock while a capability is unverified.
+    deployment_profile: native_pull_over
     srm_topic: /v2x/srm
     station_id: 19
     srm_timeout_s: 1.0
@@ -16,7 +19,7 @@
     preferred_shoulder_side: right
     input_timeout_s: 1.0
     # Inputs may be stamped up to this far ahead of the node clock (the node's
-    # /clock update can lag the data by a few sim ticks under load).
+    # /clock update can lag the data under load).
     future_stamp_tolerance_s: 0.2
     ego_topic: /localization/kinematic_state
     route_topic: /planning/mission_planning/route

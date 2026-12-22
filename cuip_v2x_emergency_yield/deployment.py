@@ -51,3 +51,37 @@ def startup_refusal(parameters, simulation_clock):
             '; '.join(f'[{name}] {reason}' for name, reason in blockers) +
             '. Use the in-lane stop profile (native_pull_over.enabled=false), or keep '
             'native_pull_over.dry_run=true / route_actions_enabled=false for observation.')
+
+
+# Vehicle deployment profiles (2026-12-10 hardening). Each named profile fixes features that
+# must be off whatever its YAML says; the node refuses to start otherwise. The authority over
+# vehicle interfaces is separate (action_authority.py) and does not depend on these flags.
+SIMULATOR_ONLY_FLAGS = ('simulator.rear_yield.enabled',)
+# Classifier pull-over mode authorizes route actions per cycle by simulator attestation
+# instead of the startup refusal above, so no vehicle profile may enable it.
+NO_VEHICLE_PROFILE_FLAGS = ('pullover.enabled',) + SIMULATOR_ONLY_FLAGS
+# The first active physical stage is longitudinal only: stop, hold, verified resume.
+LONGITUDINAL_ONLY_OFF = ('native_pull_over.enabled', 'pull_over.enabled', 'move_over.enabled',
+                         'move_over.lane_change_enabled', 'multilane.enabled',
+                         'oncoming.right_bias_enabled')
+
+
+def deployment_profile_refusal(parameters):
+    """Diagnostic text if the named deployment profile's invariants are violated, else ''."""
+    profile = parameters.get('deployment_profile', '')
+    if profile == '':
+        return ''
+    on = lambda key: parameters.get(key, False) is not False
+    bad = [k for k in NO_VEHICLE_PROFILE_FLAGS if on(k)]
+    if profile == 'in_lane_stop':
+        bad += [k for k in LONGITUDINAL_ONLY_OFF if on(k)]
+    if profile == 'shadow':
+        if parameters['execute_actions'] is not False:
+            bad.append('execute_actions')
+        if on('native_pull_over.enabled') and (not parameters['native_pull_over.dry_run']
+                                               or on('native_pull_over.route_actions_enabled')):
+            bad += ['native_pull_over.dry_run (must be true)', 'native_pull_over.route_actions_enabled']
+    if not bad:
+        return ''
+    return (f'deployment profile {profile!r} refuses to start: these must be false here: '
+            + ', '.join(sorted(set(bad))) + '. Vehicle profiles are reviewed files; do not override them.')

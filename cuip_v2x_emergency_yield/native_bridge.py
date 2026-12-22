@@ -137,7 +137,8 @@ class NativeBridge:
                                          guard_revision='request_scope_evidence_binding_v4'))
         self.router=RoutingAdapter(node,enabled=p['native_pull_over.route_actions_enabled'],
                                    dry_run=p['native_pull_over.dry_run'] or not p['execute_actions'],
-                                   timeout_s=p['native_pull_over.planning_timeout_s'])
+                                   timeout_s=p['native_pull_over.planning_timeout_s'],
+                                   authority=node.action_authority)
         self.path=self.ready=None
         self.plan_checks={}
         self.modified_goal=None;self.modified_goal_receipt=-math.inf

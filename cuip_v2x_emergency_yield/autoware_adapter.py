@@ -5,8 +5,16 @@ from tier4_control_msgs.srv import SetStop
 
 
 class AutowareAdapter:
-    def __init__(self, node, service, source):
-        self.client = node.create_client(SetStop, service)
+    def __init__(self, node, service, source, authority=None):
+        # The node passes its ActionAuthority: without the stop grant the client is an
+        # inert stand-in (action_authority.py). None: direct construction in unit tests.
+        if authority is None:
+            self.client = node.create_client(SetStop, service)
+        else:
+            from .action_authority import STOP, create_client
+            self.client = create_client(node, authority, STOP, SetStop, service)
+        self.dispatch_count = 0
+        self.last_dispatch = None
         self.source = source
         self.future = None
         self.command_state = None
@@ -87,6 +95,9 @@ class AutowareAdapter:
             try:
                 self.future = self.client.call_async(req)
                 self.future.add_done_callback(lambda future: self._done(future, stop))
+                if not getattr(self.future, 'refused', False):
+                    self.dispatch_count += 1
+                    self.last_dispatch = 'request_stop' if stop else 'release_stop'
             except Exception as exc:
                 # A transport exception does not establish whether the server applied it.
                 self.outcome_unknown = True

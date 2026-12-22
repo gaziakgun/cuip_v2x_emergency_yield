@@ -67,8 +67,10 @@ def nodes(context):
                            output='screen', parameters=[{'use_sim_time': ParameterValue(
                                LaunchConfiguration('use_sim_time'), value_type=bool)}]))
     watchdog = watchdog_settings(params)
+    profile = active_authorization(context, params)
     common = {'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
-              'execute_actions': ParameterValue(LaunchConfiguration('execute_actions'), value_type=bool)}
+              'execute_actions': ParameterValue(LaunchConfiguration('execute_actions'), value_type=bool),
+              'deployment_profile': profile}
     # Watchdog: the yield node is respawned after a crash; the supervisor starts first
     # (the yield node is started once, when the supervisor process has started) and is
     # independent of the yield node's restarts (yield_supervisor.py, README "Yield node
@@ -92,6 +94,24 @@ def nodes(context):
     result.append(RegisterEventHandler(OnProcessStart(target_action=supervisor, on_start=[yield_node],
                                                       handle_once=True)))
     return result
+
+
+def active_authorization(context, params):
+    """Effective deployment profile. A named vehicle profile becomes active only with
+    authorize_active equal to it (vehicle.launch.py passes it): a params-file path typed into
+    this development launch cannot activate a vehicle profile by accident."""
+    override = LaunchConfiguration('deployment_profile').perform(context)
+    profile = override or params.get('deployment_profile', '')
+    if type(profile) is not str:
+        raise ValueError('deployment_profile must be a string')
+    execute = LaunchConfiguration('execute_actions').perform(context)
+    if execute not in ('true', 'false'):
+        raise ValueError('execute_actions must be true or false')
+    authorized = LaunchConfiguration('authorize_active').perform(context)
+    if profile and execute == 'true' and authorized != profile:
+        raise ValueError(f'deployment profile {profile!r} would command the vehicle: start it with '
+                         f'vehicle.launch.py mode:={profile} authorize_active:={profile}. Nothing was started.')
+    return profile
 
 
 def watchdog_settings(params):
@@ -120,6 +140,11 @@ def generate_launch_description():
         DeclareLaunchArgument('planner_parameters_file', default_value='',
                              description='Explicit goal_planner.param.yaml; empty uses autoware_launch'),
         DeclareLaunchArgument('execute_actions', default_value='false'),
+        DeclareLaunchArgument('deployment_profile', default_value='',
+                             description='Override the params file deployment_profile (vehicle.launch.py)'),
+        DeclareLaunchArgument('authorize_active', default_value='',
+                             description='Required, equal to the deployment profile, to activate a '
+                                         'vehicle profile (use vehicle.launch.py)'),
         DeclareLaunchArgument('pull_over_enabled', default_value='',
                              description='Override pull_over.enabled; empty uses params_file'),
         DeclareLaunchArgument('native_pull_over_enabled', default_value='',

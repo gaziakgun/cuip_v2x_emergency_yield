@@ -1,5 +1,11 @@
 # Emergency Yield Phase 1 readiness — 2026-11-10
 
+> **Historical (2026-12-10).** This record describes the 2026-11 state. The current vehicle
+> deployment guide is [DEPLOYMENT.md](DEPLOYMENT.md): `vehicle.launch.py` now defaults to the passive
+> shadow mode, active operation needs `mode:=… authorize_active:=…`, the in-lane profile is
+> longitudinal only, and the `profile:=` argument is refused. Commands below that use the old
+> launch syntax no longer apply.
+
 **Phase 1.1 update:** Explicit per-encounter resume confirmation now also gates native return and native-enabled in-lane fallback. Native return retains its own hold in `AWAITING_RESUME_CONFIRMATION` after return-route/path/trajectory verification, with no human-wait planning timeout. Authorization is bound to the maneuver session, SRM acquisition, original mission, and observed owned return route/version. See [Phase 1.1 implementation and regression results](validation/phase1_1_20261110/REPORT.md). Native execution remains disabled by default.
 
 This patch is a controlled-stop deployment candidate for supervised validation. It does not establish physical-vehicle safety or complete native pull-over validation. No live control services were called, operational parameters changed, or CARLA/Autoware/vehicle components launched during this work.

@@ -126,10 +126,13 @@ def test_lost_status_invalidates_cached_ownership_and_command_evidence(adapter):
     assert len(adapter.client.requests) == 1
 
 
-def ready_node(boundary):
+def ready_node(boundary, execute=False, **overrides):
+    """execute: construct the node with execute_actions true. The action authority is
+    fixed at construction (action_authority.py); setting node.p afterwards has no effect."""
     from cuip_v2x_emergency_yield.emergency_yield_node import EmergencyYieldNode
     from autoware_planning_msgs.msg import Trajectory, TrajectoryPoint
-    boundary.overrides['execute_actions'] = False
+    boundary.overrides['execute_actions'] = execute
+    boundary.overrides.update(overrides)
     node = EmergencyYieldNode()
     feed(node, boundary, 1., ambulance_x=300.)
     trajectory = Trajectory(header=node.ego.header)
@@ -257,8 +260,7 @@ def test_restart_adopts_own_stop_without_release_authority(boundary):
 
 def test_explicit_confirmation_requires_clearance_and_cannot_bypass_context(boundary):
     from std_srvs.srv import Trigger
-    node = ready_node(boundary)
-    node.p['execute_actions'] = True
+    node = ready_node(boundary, execute=True)
     node.policy.state = 'WAITING_FOR_AMBULANCE'
     def confirm(): return node.confirm_resume(Trigger.Request(), Trigger.Response())
     assert not confirm().success

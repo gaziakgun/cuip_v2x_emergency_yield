@@ -1,5 +1,13 @@
 # Native Autoware integration — disabled, dry-run first
 
+**Vehicle status (2026-12-10).** Native execution is refused on a vehicle clock (`deployment.py`).
+`vehicle.launch.py mode:=native_pull_over` cannot change that; `shadow_of:=native_pull_over` runs the
+native profile passive and dry-run. Open blockers: the three unsatisfied capabilities in
+[DEPLOYMENT.md](DEPLOYMENT.md), and return verification failing on shoulders 2006940 and 2007380 in
+the cf15811 baseline as well (Goal Planner's +0.5 m goal refinement does not fit narrow refuges;
+the geometry-aware feasibility change was rejected and rolled back). Evidence:
+`validation/return_failure_investigation_20261210/FINDINGS.md` (workspace, not in this repository).
+
 **Classifier integration (2026-12-07, simulator only).** The sim profile now selects
 native pull-over or in-lane stopping per yield from `EmergencyVehicleObservation`
 (BSM primary / SRM fallback). See [Trigger timing](EV_CLASSIFIER.md#trigger-timing)

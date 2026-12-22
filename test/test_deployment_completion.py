@@ -398,11 +398,13 @@ def test_native_vehicle_profile_fails_closed_at_startup(boundary):
     assert 'native pull-over execution is not available on a vehicle' in str(error.value)
 
 
-@pytest.mark.parametrize('name,classifier', [('vehicle_in_lane_stop.yaml', False),
-                                             ('vehicle_ev_classifier.yaml', True)])
+@pytest.mark.parametrize('name,classifier', [('emergency_yield.yaml', False),
+                                             ('vehicle_in_lane_stop.yaml', True),
+                                             ('vehicle_shadow.yaml', True)])
 def test_vehicle_input_modes(boundary, monkeypatch, name, classifier):
-    """Classifier off: SRM-only, legacy radius, no BSM subscription. Stage-4 profile:
-    classifier on, BSM primary (subscribed), SRM fallback; oncoming/crossing off."""
+    """Classifier off (development file): SRM-only, legacy radius, no BSM subscription.
+    Vehicle profiles (since 2026-12-10 the former stage-4 values): classifier on, BSM primary
+    (subscribed), SRM fallback; oncoming/crossing off."""
     topics, depth = [], {}
 
     def subscription(self, cls, topic, callback, qos, *a, **kw):
@@ -411,7 +413,8 @@ def test_vehicle_input_modes(boundary, monkeypatch, name, classifier):
         return NS()
     monkeypatch.setattr(Node, 'create_subscription', subscription)
     params = profile(name)
-    assert params['use_sim_time'] is False and params['execute_actions'] is True
+    assert params['use_sim_time'] is False
+    assert params['execute_actions'] is (name == 'vehicle_in_lane_stop.yaml')
     boundary.overrides.update(flat(params))
     node = EmergencyYieldNode()
     assert node.ev_enabled is classifier
@@ -430,14 +433,15 @@ def test_vehicle_input_modes(boundary, monkeypatch, name, classifier):
 
 def test_vehicle_profiles_and_launch_have_no_simulation_or_developer_content():
     for name in ('config/vehicle_in_lane_stop.yaml', 'config/vehicle_native_pull_over.yaml',
-                 'config/vehicle_ev_classifier.yaml',
+                 'config/vehicle_shadow.yaml',
                  'launch/vehicle.launch.py', 'cuip_v2x_emergency_yield/deployment.py'):
         text = (PACKAGE/name).read_text()
         assert '/home/' not in text and 'use_sim_time: true' not in text
     launch = (PACKAGE/'launch/vehicle.launch.py').read_text()
     assert "use_sim_time='false'" in launch and "DeclareLaunchArgument('use_sim_time'" not in launch
     assert 'vehicle_in_lane_stop.yaml' in launch and 'vehicle_native_pull_over.yaml' in launch
-    assert 'vehicle_ev_classifier.yaml' in launch
+    assert 'vehicle_shadow.yaml' in launch and 'vehicle_ev_classifier.yaml' not in launch
+    assert not (PACKAGE/'config/vehicle_ev_classifier.yaml').exists()   # merged into in_lane_stop
 
 
 def test_development_defaults_are_unchanged():
