@@ -27,6 +27,12 @@ Stop acknowledgment and restart state (2026-12-11; HIL_VALIDATION.md):
   ``is_stopped`` must list / no longer list the watchdog source). A miss latches an
   acknowledgment fault; it is never taken as a stop or a release. A stop is retried; an
   automatic release is refused while a fault is latched (operator reset clears it).
+- A timed-out STOP request is settled by trusted gate evidence (H2 session finding F2(b), 2026-12-22): a
+  trusted ``is_stopped`` observation NEWER than the request that lists the watchdog source proves the request
+  was applied (only this process commands that source), so it no longer counts as unanswered and no longer
+  blocks the operator reset. It is recorded as ``resolved_by_gate`` (status and log); its acknowledgment fault
+  stays latched until the operator reset, as before. A timed-out RELEASE is never settled this way (it stays
+  unanswered for the life of the process).
 - When a request may be sent is ``stop_supervision.RetryPolicy`` (finding F5, 2026-12-14): no
   retry while a response or an ownership acknowledgment is outstanding, so a retry never
   restarts a deadline; at most two unanswered requests; after a latched fault a bounded number
@@ -111,6 +117,8 @@ class StopAck:
         self.outcome_unknown = False
         self.faults = {}
         self.timed_out = {}                 # token -> request
+        self.resolved = {}                  # token -> request settled by gate evidence (late answers recorded)
+        self.resolved_by_gate = deque(maxlen=5)
         self.late = deque(maxlen=5)
         self.events = []
 
@@ -146,7 +154,7 @@ class StopAck:
     def answered(self, now, token, success, message=''):
         """``success``: True / False (a definitive answer) or None (exception or invalid)."""
         if self.pending is None or token != self.pending['token']:
-            late = self.timed_out.pop(token, None)
+            late = self.timed_out.pop(token, None) or self.resolved.pop(token, None)
             if late is not None:
                 # Recorded, never trusted: the outcome stays unknown.
                 self.late.append(dict(stop=late['stop'], latency_s=round(now-late['time'], 3),
@@ -175,6 +183,7 @@ class StopAck:
             self._fault(now, STOP_RESPONSE_TIMEOUT if p['stop'] else RELEASE_RESPONSE_TIMEOUT,
                         f'no set_stop response within {self.response_timeout_s:g} s; the request may or may '
                         'not have been applied')
+        self.settle_by_gate(now, gate_own, gate_version)
         if self.ownership_state == 'awaiting' and self.last is not None:
             if gate_version > self.last['gate_version'] and gate_own is self.last['stop']:
                 self.ownership_state, self.ownership_time, self.fault_retries = 'confirmed', now, 0
@@ -188,8 +197,24 @@ class StopAck:
                             ('is_stopped does not list' if stop else 'is_stopped still lists') +
                             f' the watchdog source {self.ownership_timeout_s:g} s after a successful response')
 
+    def settle_by_gate(self, now, gate_own, gate_version):
+        """A timed-out STOP request is settled when a trusted gate observation newer than the request lists the
+        watchdog source (``gate_own`` True; None = unknown or untrusted never settles). Releases never are. The
+        acknowledgment fault and the outcome-unknown flag stay (operator reset)."""
+        if gate_own is not True:
+            return
+        for token, p in list(self.timed_out.items()):
+            if p['stop'] and gate_version > p['gate_version']:
+                del self.timed_out[token]
+                self.resolved[token] = p
+                record = dict(stop=True, request_age_s=round(now-p['time'], 3), gate_version=gate_version)
+                self.resolved_by_gate.append(record)
+                self.events.append((WARN, f'timed-out watchdog set_stop request settled by gate evidence '
+                                          f'(is_stopped lists the watchdog source, {now-p["time"]:.2f} s after the '
+                                          'request): resolved_by_gate; the acknowledgment fault stays until reset'))
+
     def unanswered(self):
-        """Requests without any response yet (pending plus timed out)."""
+        """Requests without any response yet (pending plus timed out; settled ones excluded)."""
         return len(self.timed_out) + (self.pending is not None)
 
     def clear(self):
@@ -205,7 +230,8 @@ class StopAck:
                     ownership_state=self.ownership_state, ownership_latency_s=latency(self.ownership_time),
                     outcome_unknown=self.outcome_unknown, unanswered_requests=self.unanswered(),
                     faults=[dict(name=k, **v) for k, v in sorted(self.faults.items())],
-                    late_responses=list(self.late), retry_blocked=self.blocked or None,
+                    late_responses=list(self.late), resolved_by_gate=list(self.resolved_by_gate),
+                    retry_blocked=self.blocked or None,
                     fault_retries=self.fault_retries, max_fault_retries=self.retry.max_fault_retries)
 
 
@@ -769,6 +795,8 @@ def main(args=None):
                                     self.p['watchdog.source'], self.p['watchdog.yield_source'])
 
         def on_reset(self, request, response):
+            # A timed-out stop that the gate demonstrably applied no longer blocks the reset (F2(b)).
+            self.logic.ack.settle_by_gate(time.monotonic(), self.logic.gate_own, self.logic.gate_version)
             unanswered = self.logic.ack.unanswered()
             if unanswered:
                 # A request without a response may still apply after the reset (HIL_VALIDATION.md

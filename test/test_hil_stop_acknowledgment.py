@@ -480,3 +480,59 @@ def test_hil_launch_refuses_before_starting():
 
 def test_new_test_module_is_registered():
     assert 'test/test_hil_stop_acknowledgment.py' in (PACKAGE/'CMakeLists.txt').read_text()
+
+
+# ---- H2 session finding F2(b) (2026-12-22): a timed-out STOP request settled by trusted gate evidence
+def _timed_out_request(stop, gate_before=()):
+    """A watchdog whose request (stop or release) timed out without any response."""
+    w = watchdog()
+    w.gate(list(gate_before))
+    w.ack.begin(0., 1, stop, w.gate_version)
+    w.step(1.5)                                           # > response_timeout_s 1.0
+    assert w.ack.unanswered() == 1 and w.ack.response_state == 'timeout'
+    return w
+
+
+def test_f2b_timed_out_stop_settled_by_newer_gate_evidence_allows_the_reset():
+    w = _timed_out_request(True)
+    w.gate([hb.WATCHDOG_SOURCE])                          # newer trusted observation lists the watchdog source
+    w.step(1.6)
+    assert w.ack.unanswered() == 0
+    status = w.ack.status(1.6)
+    assert status['unanswered_requests'] == 0 and len(status['resolved_by_gate']) == 1
+    assert status['resolved_by_gate'][0]['stop'] is True
+    assert 'stop_response_timeout' in w.ack.faults and w.ack.outcome_unknown   # fault stays until R1
+    assert any('resolved_by_gate' in text for _, text in w.events)
+    assert w.reset(2.) is False and not w.ack.faults      # the operator reset (R1) now proceeds and clears it
+    assert w.ack.answered(3., 1, True) == 'late' and len(w.ack.late) == 1     # a late answer is only recorded
+
+
+def test_f2b_timed_out_stop_without_gate_evidence_still_refuses_the_reset():
+    w = _timed_out_request(True)
+    w.gate([])                                            # newer observation, watchdog source absent
+    w.step(1.6)
+    w.gate_invalidate('test: publisher replaced')         # unknown / untrusted gate state never settles
+    w.step(1.7)
+    w.ack.settle_by_gate(1.7, w.gate_own, w.gate_version)
+    assert w.ack.unanswered() == 1 and w.ack.status(1.7)['resolved_by_gate'] == []
+
+
+def test_f2b_timed_out_release_is_never_settled_by_gate_evidence():
+    w = _timed_out_request(False, gate_before=[hb.WATCHDOG_SOURCE])
+    w.gate([])                                            # the release even looks applied
+    w.gate([hb.WATCHDOG_SOURCE])                          # and the source present again: still no settlement
+    w.step(1.6)
+    assert w.ack.unanswered() == 1 and w.ack.status(1.6)['resolved_by_gate'] == []
+
+
+def test_f2b_gate_observation_older_than_the_request_does_not_settle_it():
+    w = _timed_out_request(True, gate_before=[hb.WATCHDOG_SOURCE])   # only an observation from before the request
+    w.ack.settle_by_gate(1.6, w.gate_own, w.gate_version)
+    w.step(1.6)
+    assert w.gate_own is True and w.ack.unanswered() == 1
+
+
+def test_f2b_supervisor_reset_settles_by_gate_before_counting_unanswered():
+    text = (PACKAGE/'cuip_v2x_emergency_yield/yield_supervisor.py').read_text()
+    body = text[text.index('def on_reset'):text.index('def request(self, stop)')]
+    assert body.index('settle_by_gate(') < body.index('self.logic.ack.unanswered()') < body.index('self.logic.reset(')

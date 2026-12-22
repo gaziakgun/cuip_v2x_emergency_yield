@@ -63,6 +63,24 @@ SERVICES = dict(arm='/v2x/emergency_yield/arm', disarm='/v2x/emergency_yield/dis
                 ack='/v2x/emergency_yield/acknowledge_alarms', confirm='/v2x/emergency_yield/confirm_resume')
 
 
+def ack_message(coordinator_message, supervisor_status):
+    """Reply text of the station's ``ack`` (H2 session finding F2(d), 2026-12-22). ``ack`` calls only the
+    coordinator's acknowledge_alarms; the supervisor's latch and operator alarms are NOT cleared by it (only the
+    supervisor's reset, which R1 runs), so the reply also reports them from the latest supervisor status."""
+    s = supervisor_status or {}
+    if not s:
+        sup = 'no supervisor status received'
+    else:
+        latch = s.get('latch_reason') if s.get('alarm') else None
+        alarms = list(s.get('operator_alarms') or [])
+        if latch or alarms:
+            sup = ('latch ' + (repr(latch) if latch else 'none') + ', operator alarms ' + str(alarms)
+                   + ' (not cleared by ack; cleared by R1 reset --confirm-scene-clear)')
+        else:
+            sup = 'no latch, no operator alarms'
+    return f'coordinator: {coordinator_message}; supervisor: {sup}'
+
+
 def bsm_json(count, lat, lon, speed_mps, heading_deg, utc):
     """J2735-shaped BSM JSON as the coordinator's HIL input reads it (same shape as the bench harness)."""
     core = dict(msgCnt=count % 128, id=STATION_HEX, secMark=int((utc % 60.) * 1000.) % 60000,
@@ -259,12 +277,15 @@ class Station(StopReset):
                                      reason=c.get('reason'), faults=c.get('faults'), armed=(hs.get('arming') or {}),
                                      encounter_armed=hs.get('encounter_armed'), alarms=hs.get('alarms'),
                                      h2=hs.get('h2'), context_stale=stale,
-                                     integration=hs.get('integration') if isinstance(hs.get('integration'), str)
-                                     else (hs.get('integration') or {}).get('note'), dispatch_blocked=hs.get('dispatch_blocked'),
+                                     integration=status_split.expand_integration(
+                                         hs.get('integration') if isinstance(hs.get('integration'), str)
+                                         else (hs.get('integration') or {}).get('note')),
+                                     dispatch_blocked=hs.get('dispatch_blocked'),
                                      decision=c.get('decision'), ownership=ack.get('ownership_state'),
                                      own_source_in_gate=ack.get('own_source_in_gate'),
                                      passed=c.get('ambulance_has_passed'), release_blockers=c.get('release_blockers'),
                                      compact=c.get('schema') == status_split.COMPACT_SCHEMA,
+                                     status_truncated=status_split.truncation_note(c),
                                      dbw_interlock=hs.get('dbw'), arm_refusal=(hs.get('arming') or {}).get('last_refusal'),
                                      detail_age_s=None if dt is None else round(now-dt, 1),
                                      detail_tracks=None if dt is None else (d.get('ev_classifier') or {}).get('track_count')),
@@ -284,6 +305,8 @@ class Station(StopReset):
             return dict(ok=True, status=self.summary())
         if cmd in SERVICES:
             ok, msg = self.trigger(cmd)
+            if cmd == 'ack':
+                msg = ack_message(msg, self.latest.get('supervisor', ({}, None))[0])
             return dict(ok=ok, message=msg)
         if cmd == 'reset':
             if '--confirm-scene-clear' not in args:
