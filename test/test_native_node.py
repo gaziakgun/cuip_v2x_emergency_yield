@@ -88,7 +88,7 @@ def test_real_node_dry_run_or_execute_false_never_commands_and_never_imports_car
     boundary.overrides.update({'native_pull_over.enabled':True,'native_pull_over.dry_run':dry_run,
         'native_pull_over.route_actions_enabled':True,'execute_actions':execute})
     node=EmergencyYieldNode()
-    for t in (1.,1.6,1.7):feed(node,boundary,t)
+    for t in (1.,1.6,1.7):feed(node,boundary,t,ego_x=50.)   # at the critical distance
     assert node.native.policy.state=='FALLBACK_STOP'
     assert not any(client.requests for client in boundary.clients.values())
     result=json.loads(boundary.pubs['/v2x/emergency_yield/status'][-1].data)
@@ -165,7 +165,8 @@ def test_stationary_geometry_status_never_bypasses_native_validation(boundary,st
     assert screening['geometry_evaluated'] is (not stale_srm)
     assert screening['geometry_suitable'] is (not stale_srm)
     assert (screening['geometry_target'] is None) is stale_srm
-    assert result['selected_shoulder_candidate'] is None
+    # A stationary SRM is admitted on distance alone, but only while fresh.
+    assert (result['selected_shoulder_candidate'] is None) is stale_srm
     assert not result['relative_motion'].get('reliable',False)
     assert not result['native_pull_over']['candidate_verified']
     assert not result['native_pull_over']['execution_authorized']
@@ -368,7 +369,7 @@ def test_native_state_events_are_not_mistaken_for_periodic_heartbeats(boundary):
     assert not node.native.make_input(1.,base).context_valid
 
 
-def test_native_current_plan_accepts_history_but_not_sparse_future(boundary):
+def test_native_current_plan_accepts_history_and_validated_sparse_future_only(boundary):
     import copy
     from rosidl_runtime_py.convert import message_to_ordereddict
     from autoware_internal_planning_msgs.msg import PathWithLaneId,PathPointWithLaneId
@@ -392,6 +393,13 @@ def test_native_current_plan_accepts_history_but_not_sparse_future(boundary):
     ego=message_to_ordereddict(node.ego.pose.pose)
     plans(.5)
     assert node.native.current_plan_safe(1.,route,shoulder,ego)
+    # Planner spacing above 1 m is validated through resampling up to the source
+    # limit (2.5 m); beyond it, or with resampling disabled, it is rejected.
+    plans(2.)
+    assert node.native.current_plan_safe(1.,route,shoulder,ego)
+    plans(3.)
+    assert not node.native.current_plan_safe(1.,route,shoulder,ego)
+    node.p['native_pull_over.maximum_source_path_gap_m']=1.
     plans(2.)
     assert not node.native.current_plan_safe(1.,route,shoulder,ego)
 
@@ -400,7 +408,7 @@ def test_native_critical_fallback_cannot_be_vetoed_by_smaller_legacy_radius(boun
     boundary.overrides.update({'native_pull_over.enabled':True,'yield_trigger_distance_m':50.,
                               'pull_over.enabled':True,'pull_over.fallback_to_in_lane_stop':False})
     node=EmergencyYieldNode()
-    for t in (1.,1.6):feed(node,boundary,t)
+    for t in (1.,1.6):feed(node,boundary,t,ego_x=50.)      # at the critical distance
     assert node.native.policy.state=='FALLBACK_STOP'
     assert node.policy.c.yield_trigger_distance_m==150. and node.policy.active
     assert not node.policy.enabled  # native coordinator owns the optional layer
@@ -530,8 +538,8 @@ def test_attempted_failed_native_route_never_uses_legacy_confirmation(boundary,m
 def test_native_fallback_captures_original_context_before_hold_events(boundary):
     boundary.overrides.update({'native_pull_over.enabled':True,'execute_actions':False})
     node=EmergencyYieldNode()
-    feed(node,boundary,1.)
-    feed(node,boundary,1.6)
+    feed(node,boundary,1.,ego_x=50.)                       # at the critical distance
+    feed(node,boundary,1.6,ego_x=50.)
     assert node.native.policy.state=='FALLBACK_STOP' and node.policy.active
     assert node.saved_route_id==node.route_id and node.saved_map_id==node.map_id
 
@@ -626,3 +634,330 @@ def test_native_node_tick_releases_only_after_service_confirmation(boundary,monk
     assert commands==[True,False] and node.native.policy.state=='RETURNING'
     assert not node.adapter.other_sources
     assert not any(c.requests for c in boundary.clients.values())
+
+
+def test_current_plan_is_validated_only_up_to_the_refuge_horizon(boundary):
+    # Live 2026-11-16: Autoware's lane path to the far mission goal carried a
+    # 0.4 m backtracking kink (2.70 rad yaw step) just before that goal.
+    import copy, math
+    from rosidl_runtime_py.convert import message_to_ordereddict
+    from autoware_internal_planning_msgs.msg import PathWithLaneId,PathPointWithLaneId
+    from autoware_planning_msgs.msg import Trajectory,TrajectoryPoint
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    node.obstacle_regions=lambda now:[]
+    def plans(kink_at):
+        path=PathWithLaneId();path.header=copy.deepcopy(node.ego.header)
+        trajectory=Trajectory();trajectory.header=copy.deepcopy(node.ego.header)
+        xs=[90.+i*.5 for i in range(81)]                         # 90 .. 130 m
+        k=xs.index(kink_at);xs[k+1:k+1]=[kink_at+.45,kink_at+.05]  # overshoot, back
+        for i,x in enumerate(xs):
+            point=PathPointWithLaneId();point.point.pose.position.x=x
+            backward=i==k+1
+            point.point.pose.orientation.z=math.sin(math.pi/2) if backward else 0.
+            point.point.pose.orientation.w=math.cos(math.pi/2) if backward else 1.
+            point.point.longitudinal_velocity_mps=2.;point.lane_ids=[1];path.points.append(point)
+            t=TrajectoryPoint();t.pose=copy.deepcopy(point.point.pose)
+            t.longitudinal_velocity_mps=2.;trajectory.points.append(t)
+        node.native.on_path(path);node.on_trajectory(trajectory)
+    route=message_to_ordereddict(original)
+    shoulder=node.shoulder_search.shoulders[10]
+    ego=message_to_ordereddict(node.ego.pose.pose)
+    ex=node.ego.pose.pose.position.x
+    plans(125.)
+    assert not node.native.current_plan_safe(1.,route,shoulder,ego)              # whole plan
+    assert node.native.current_plan_safe(1.,route,shoulder,ego,125.-ex-5.)        # kink beyond horizon
+    assert not node.native.current_plan_safe(1.,route,shoulder,ego,125.-ex+5.)    # kink inside horizon
+
+
+def test_truncate_by_arc_keeps_the_first_point_beyond_the_horizon():
+    import math
+    from cuip_v2x_emergency_yield.native_safety import truncate_by_arc
+    pts=[dict(pose=dict(position=dict(x=float(i),y=0.,z=0.),orientation=dict(x=0.,y=0.,z=0.,w=1.)))
+         for i in range(10)]
+    assert [p['pose']['position']['x'] for p in truncate_by_arc(pts,3.5)]==[0.,1.,2.,3.,4.]
+    assert [p['pose']['position']['x'] for p in truncate_by_arc(pts,3.)]==[0.,1.,2.,3.,4.]
+    assert truncate_by_arc(pts,math.inf)==pts and truncate_by_arc([],5.)==[]
+
+
+@pytest.mark.parametrize('route_state,mode,arrived,released', [
+    (RouteState.ARRIVED, OperationModeState.STOP, True, True),         # live 2026-11-16
+    (RouteState.ARRIVED, OperationModeState.AUTONOMOUS, True, False),  # could move: needs confirmation
+    (RouteState.SET, OperationModeState.STOP, True, False),
+    (RouteState.ARRIVED, OperationModeState.STOP, False, False),       # not an arrival completion
+])
+def test_arrival_completion_release_needs_arrived_route_and_non_autonomous_mode(
+        boundary,monkeypatch,route_state,mode,arrived,released):
+    node,current=native_confirmation_fixture(boundary,monkeypatch)
+    commands=[]
+    monkeypatch.setattr(node.adapter,'request',commands.append)
+    monkeypatch.setattr(node.native,'tick',lambda *a:Intent('release_stop'))
+    node.native.policy.state='COMPLETED';node.native.policy.arrived=arrived
+    node.route_state=RouteState(state=route_state);node.mode=OperationModeState(mode=mode)
+    node.tick()
+    assert commands==[not released]
+
+
+@pytest.mark.parametrize('state,route_state,changed', [
+    ('WAITING_FOR_AMBULANCE', RouteState.ARRIVED, False),   # live 2026-11-16
+    ('PULLING_OVER', RouteState.ARRIVED, False),
+    ('WAITING_FOR_AMBULANCE', RouteState.SET, True),        # STOP mode without arrival
+    ('REQUESTING_PULL_OVER', RouteState.ARRIVED, True),
+])
+def test_stop_mode_on_refuge_arrival_is_not_a_context_change(boundary,state,route_state,changed):
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    node.native.policy.state=state;node.native.policy.owned_route_id='temporary'
+    node.context_changed=False
+    node.route_state=RouteState(state=route_state)
+    node.on_mode(OperationModeState(mode=OperationModeState.STOP))
+    assert node.context_changed is changed
+
+
+def test_parked_in_refuge_after_arrival_relative_motion_is_measured_for_passage(boundary,monkeypatch):
+    # Live 2026-11-16: after ARRIVED the route is not SET and the parked ego lies
+    # outside every road lanelet; relative motion (and so passage) was never evaluated.
+    import copy
+    from types import SimpleNamespace as NS
+    from cuip_v2x_emergency_yield.yield_decision import Observation
+    from cuip_v2x_emergency_yield.shoulder_search import passage_evidence
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    refuge=copy.deepcopy(original);refuge.uuid.uuid[0]=2
+    refuge.goal_pose.position.x=110.;refuge.goal_pose.position.y=-3.5
+    from autoware_planning_msgs.msg import LaneletSegment, LaneletPrimitive
+    mission=copy.deepcopy(original)               # original mission continues on lane 2
+    section=LaneletSegment();p=LaneletPrimitive(id=2,primitive_type='lane')
+    section.preferred_primitive=p;section.primitives=[p];mission.segments.append(section)
+    node.saved_route=mission;node.route=refuge
+    f=node.native.policy;f.state='WAITING_FOR_AMBULANCE';f.owned_route_id='temporary';f.arrived=True
+    node.route_state=RouteState(state=RouteState.ARRIVED)
+    node.ego.pose.pose.position.x=110.;node.ego.pose.pose.position.y=-3.5     # parked in shoulder 10
+    # Ambulance passed: 170 m ahead along lane 1/2, moving away at 4 m/s.
+    monkeypatch.setattr(node.tracker,'estimate',lambda now:NS(x=280.,y=0.,vx=4.,vy=0.,speed=4.,reliable=True))
+    observation=Observation(valid=True,sample_time=1.,distance=170.,ego_speed=0.,autonomous=False,route_ready=False)
+    node.evaluate_shoulders(1.,observation)
+    assert node.motion['reliable'] and node.motion['receding_ahead']
+    assert node.motion['longitudinal_m']==pytest.approx(170.,abs=.5)
+    assert passage_evidence(node.motion,150.,'behind')['passed']
+    # Not arrived: without a SET route nothing is evaluated, as before.
+    node.route_state=RouteState(state=RouteState.SET);node.route=refuge
+    node.evaluate_shoulders(1.,observation)
+    assert node.motion=={}
+
+
+def test_approach_velocity_limit_follows_the_issued_pull_over_and_is_cleared_after(boundary,monkeypatch):
+    # Live 2026-11-16: at 5.4 m/s Goal Planner walked the goal forward and chose a
+    # lateral candidate half in the lane. Limit to its pull_over_velocity meanwhile.
+    from cuip_v2x_emergency_yield.routing_adapter import Outcome
+    boundary.overrides.update({'native_pull_over.enabled':True,'native_pull_over.dry_run':False,
+                               'native_pull_over.route_actions_enabled':True,'execute_actions':True})
+    import test_deployment_completion as harness
+    harness.sim_clock(monkeypatch)
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    limits=boundary.pubs['/planning/scenario_planning/max_velocity_candidates']
+    clears=boundary.pubs['/planning/scenario_planning/clear_velocity_limit']
+    assert not limits and clears[-1].sender=='cuip_v2x_emergency_yield'   # stale limit cleared at start
+    f=node.native.policy;f.session=1
+    node.native.router.ledger['1:pull_over']=Outcome('1:pull_over','pull_over','accepted',0.)
+    node.update_velocity_limit(True)
+    assert limits[-1].max_velocity==pytest.approx(node.shoulder_limits['velocity'])
+    assert limits[-1].sender=='cuip_v2x_emergency_yield' and node.velocity_limit==node.shoulder_limits['velocity']
+    node.update_velocity_limit(True)
+    assert len(limits)==1                                                   # published on change only
+    for state in ('PULLING_OVER','WAITING_FOR_AMBULANCE'):
+        f.state=state;node.update_velocity_limit(True)
+    assert node.velocity_limit is None and len(clears)==2
+    f.state='PULLING_OVER';node.update_velocity_limit(False)               # dry-run/inhibited: never
+    assert node.velocity_limit is None and len(limits)==2-1
+
+
+def test_no_velocity_limit_without_an_issued_request(boundary,monkeypatch):
+    from cuip_v2x_emergency_yield.routing_adapter import Outcome
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    f=node.native.policy;f.session=1
+    node.native.router.ledger['1:pull_over']=Outcome('1:pull_over','pull_over','suppressed',0.)
+    node.update_velocity_limit(True)
+    assert node.velocity_limit is None
+    assert not boundary.pubs['/planning/scenario_planning/max_velocity_candidates']
+
+
+@pytest.mark.parametrize('ambulance,passed,reason', [
+    (dict(x=280.,vx=4.), True, ''),                                   # 170 m ahead, opening
+    (dict(x=280.,vx=0.), False, 'ambulance_not_moving_away'),         # stationary beyond the radius
+    (dict(x=200.,vx=4.), False, 'insufficient_separation'),           # 90 m
+    (dict(x=-60.,vx=-4.), True, ''),                                  # behind, opening: never needs the map
+    (dict(x=280.,y=60.,vx=0.,vy=4.), True, ''),                       # off every mapped lanelet
+])
+def test_parked_passage_is_distance_and_opening_range_only(boundary,monkeypatch,ambulance,passed,reason):
+    import math
+    from types import SimpleNamespace as NS
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    node.native.policy.state='WAITING_FOR_AMBULANCE'
+    node.ego.pose.pose.position.x=110.;node.ego.pose.pose.position.y=-3.5;node.ego.twist.twist.linear.x=0.
+    a=dict(x=0.,y=0.,vx=0.,vy=0.);a.update(ambulance)
+    monkeypatch.setattr(node.tracker,'estimate',lambda now:NS(speed=math.hypot(a['vx'],a['vy']),reliable=True,**a))
+    result=node.native.parked_passage(1.)
+    assert result['passed'] is passed and result['reason']==reason and result['method']=='parked_range_rate'
+
+
+def test_engaging_release_is_allowed_only_without_autonomous_mode(boundary,monkeypatch):
+    for mode,released in ((OperationModeState.STOP,True),(OperationModeState.AUTONOMOUS,False)):
+        node,current=native_confirmation_fixture(boundary,monkeypatch)
+        commands=[]
+        monkeypatch.setattr(node.adapter,'request',commands.append)
+        monkeypatch.setattr(node.native,'tick',lambda *a:Intent('release_stop'))
+        node.native.policy.state='ENGAGING';node.native.policy.arrived=True
+        node.mode=OperationModeState(mode=mode)
+        node.tick()
+        assert commands==[not released]
+
+
+def _objects(node, positions, speed=4.):
+    from autoware_perception_msgs.msg import PredictedObjects, PredictedObject, PredictedPath
+    from geometry_msgs.msg import Pose
+    msg=PredictedObjects();msg.header=node.ego.header
+    for x,y in positions:
+        o=PredictedObject();o.shape.type=o.shape.BOUNDING_BOX
+        o.shape.dimensions.x,o.shape.dimensions.y=6.,2.
+        o.kinematics.initial_pose_with_covariance.pose.position.x=x
+        o.kinematics.initial_pose_with_covariance.pose.position.y=y
+        o.kinematics.initial_twist_with_covariance.twist.linear.x=speed
+        path=PredictedPath()
+        for k in range(1,9):
+            p=Pose();p.position.x=x+speed*k;p.position.y=y;path.path.append(p)
+        o.kinematics.predicted_paths.append(path);msg.objects.append(o)
+    node.on_objects(msg)
+
+
+@pytest.mark.parametrize('positions,enabled,excluded', [
+    ([(20.,0.)], True, 0),                     # the SRM ambulance itself: excluded
+    ([(20.,0.),(60.,0.)], True, 0),            # ambulance excluded, the other car kept
+    ([(20.,0.),(24.,1.)], True, None),         # two candidates near the SRM track: none
+    ([(60.,0.)], True, None),                  # nothing near the SRM track
+    ([(20.,0.)], False, None),                 # disabled
+])
+def test_srm_ambulance_is_excluded_from_occupancy_only_when_unambiguous(boundary,monkeypatch,positions,enabled,excluded):
+    from types import SimpleNamespace as NS
+    boundary.overrides['pull_over.exclude_ambulance_from_occupancy']=enabled
+    node=EmergencyYieldNode();feed(node,boundary,1.)
+    monkeypatch.setattr(node.tracker,'estimate',lambda now:NS(x=21.,y=0.,vx=4.,vy=0.,speed=4.,reliable=True))
+    _objects(node,positions)
+    regions=node.obstacle_regions(node.get_clock().now().nanoseconds/1e9)
+    assert regions is not None
+    flags=[o['excluded_as_srm_ambulance'] for o in node.occupancy_objects]
+    assert flags==[i==excluded for i in range(len(positions))]
+    kept=[o for o in node.occupancy_objects if not o['excluded_as_srm_ambulance']]
+    assert len(regions)==sum(o['region']['disk_count'] for o in kept)
+    assert all(o['distance_to_srm_ambulance_m'] is not None for o in node.occupancy_objects)
+
+
+def test_without_a_reliable_srm_track_no_object_is_excluded(boundary,monkeypatch):
+    node=EmergencyYieldNode();feed(node,boundary,1.)
+    monkeypatch.setattr(node.tracker,'estimate',lambda now:None)
+    _objects(node,[(20.,0.)])
+    regions=node.obstacle_regions(node.get_clock().now().nanoseconds/1e9)
+    assert len(regions)==node.occupancy_objects[0]['region']['disk_count']
+    assert node.occupancy_objects[0]['distance_to_srm_ambulance_m'] is None
+
+
+def test_legacy_in_lane_fallback_auto_resume_needs_the_parameter(boundary):
+    for enabled in (True, False):
+        boundary.overrides.update({'native_pull_over.enabled':True,'native_pull_over.auto_resume_after_pass':enabled})
+        node=EmergencyYieldNode()
+        node.native.policy.state='FALLBACK_STOP'      # no route attempt: legacy in-lane policy
+        assert node.auto_legacy_resume() is enabled
+        node.native.policy.route_attempted=True
+        assert not node.auto_legacy_resume()
+
+
+def test_return_anchor_is_the_ego_lanelet_only_for_an_in_lane_resume(boundary):
+    boundary.overrides['native_pull_over.enabled']=True
+    node=EmergencyYieldNode();original,base=prepare_route_observer(node,boundary)
+    f=node.native.policy
+    assert node.native.return_anchor_id()==f.candidate['road_lanelet_id']
+    f.inlane_resume=True;f.return_anchor=7
+    assert node.native.return_anchor_id()==7
+    o=node.native.make_input(1.,base)
+    assert o.return_anchor_id==1          # the ego is on original-route lanelet 1
+
+
+def test_occupancy_is_a_band_along_the_predicted_path_not_one_enclosing_disk(boundary,monkeypatch):
+    # 2026-11-17: one 18 m disk enclosing a whole predicted path rejected an
+    # approach far from it. The band covers the path (and a capsule around it) only.
+    import math
+    from shapely.geometry import Point, LineString
+    from shapely.ops import unary_union
+    node=EmergencyYieldNode();feed(node,boundary,1.)
+    monkeypatch.setattr(node.tracker,'estimate',lambda now:None)
+    _objects(node,[(20.,0.)],speed=4.)          # predicted 20 -> 52 m along y=0
+    disks=node.obstacle_regions(node.get_clock().now().nanoseconds/1e9)
+    band=unary_union([Point(x,y).buffer(r) for x,y,r in disks])
+    r=math.hypot(6.,2.)/2+node.search_config.boundary_margin_m
+    # Covers the whole capsule of radius r around the predicted segment ...
+    assert band.covers(LineString([(20.,0.),(52.,0.)]).buffer(r,resolution=16))
+    # ... but not a point beside its middle that the old enclosing disk covered.
+    assert not band.covers(Point(36.,r+3.))
+    old_radius=r+16.
+    assert Point(36.,r+3.).distance(Point(36.,0.))<old_radius
+
+
+def test_failure_record_keeps_the_cause_of_fallback_and_error(boundary):
+    """Diagnostics only: the tick that entered FALLBACK_STOP/ERROR stays visible."""
+    boundary.overrides.update({'native_pull_over.enabled':True})
+    node=EmergencyYieldNode()
+    for t in (1.,1.6,1.7):feed(node,boundary,t,ego_x=50.)   # at the critical distance
+    native=json.loads(boundary.pubs['/v2x/emergency_yield/status'][-1].data)['native_pull_over']
+    failure=native['last_failure']
+    assert failure['state']=='FALLBACK_STOP' and failure['from_state']=='EVALUATING'
+    assert failure['reason']=='ambulance critically close'
+    assert failure['inputs']['distance_m']<=failure['inputs']['critical_distance_m']
+    assert [r['state'] for r in native['failure_history']]==['FALLBACK_STOP']
+    # Repeated ticks in the same failure do not add records.
+    feed(node,boundary,1.8,ego_x=50.)
+    native=json.loads(boundary.pubs['/v2x/emergency_yield/status'][-1].data)['native_pull_over']
+    assert native['last_failure']['seq']==failure['seq']
+    # A context change records its own cause for the next failure.
+    node.mark_context_changed('route state left SET')
+    node.mark_context_changed('route state left SET')
+    assert node.context_change_reasons==['route state left SET']
+
+
+def test_clear_failure_service_starts_gated_operator_recovery(boundary,monkeypatch):
+    from std_srvs.srv import Trigger
+    monkeypatch.setattr(EmergencyYieldNode,'uses_simulation_clock',lambda self:True)
+    boundary.overrides.update({'native_pull_over.enabled':True,'native_pull_over.dry_run':False,
+        'native_pull_over.route_actions_enabled':True,'execute_actions':True})
+    node=EmergencyYieldNode()
+    for t in (1.,1.6,1.7):feed(node,boundary,t,ego_x=50.)   # critical distance: FALLBACK_STOP
+    assert node.native.policy.state=='FALLBACK_STOP'
+    feed(node,boundary,2.,ego_x=300.)                         # ambulance 300 m away, ego stopped
+    # Without the own hold an AUTONOMOUS ego is not cleared.
+    result=node.clear_failure(Trigger.Request(),Trigger.Response())
+    assert not result.success and 'own stop hold' in result.message
+    node.on_stop(IsStopped(data=True,requested_sources=['cuip_v2x_emergency_yield']))
+    # Model the own stop call as answered and confirmed (the mock client refuses calls).
+    adapter=node.adapter
+    adapter.future=None;adapter.outcome_unknown=False;adapter.error=''
+    adapter.command_state=True
+    node.mark_context_changed('route state left SET')
+    result=node.clear_failure(Trigger.Request(),Trigger.Response())
+    assert result.success, result.message
+    assert node.native.policy.state=='RECOVERING' and node.native.policy.recover_step=='release'
+    assert not node.context_changed and node.context_change_reasons==[]
+    assert not node.policy.active                             # legacy in-lane decision reset
+    # No valid trajectory in this fixture: the hold is never released.
+    requests=sum(len(c.requests) for c in boundary.clients.values())
+    node.tick()
+    assert node.native.policy.state=='RECOVERING'
+    assert sum(len(c.requests) for c in boundary.clients.values())==requests   # no release, no route call
+
+
+def test_clear_failure_refused_in_dry_run(boundary):
+    from std_srvs.srv import Trigger
+    boundary.overrides.update({'native_pull_over.enabled':True,'native_pull_over.dry_run':True})
+    node=EmergencyYieldNode()
+    result=node.clear_failure(Trigger.Request(),Trigger.Response())
+    assert not result.success and 'dry-run' in result.message

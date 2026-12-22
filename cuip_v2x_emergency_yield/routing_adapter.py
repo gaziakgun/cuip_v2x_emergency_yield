@@ -2,7 +2,7 @@
 import copy
 from dataclasses import dataclass
 
-from autoware_adapi_v1_msgs.srv import SetRoute, SetRoutePoints
+from autoware_adapi_v1_msgs.srv import SetRoute, SetRoutePoints, ClearRoute, ChangeOperationMode
 from autoware_adapi_v1_msgs.msg import RouteSegment, RoutePrimitive
 from geometry_msgs.msg import Pose
 
@@ -11,7 +11,11 @@ SERVICES = {
     'pull_over': ('/api/routing/change_route_points', SetRoutePoints),
     'return': ('/api/routing/change_route', SetRoute),
     'set_return': ('/api/routing/set_route', SetRoute),
+    # Automatic resume after an arrival in the refuge (ARRIVED rejects change APIs).
+    'clear': ('/api/routing/clear_route', ClearRoute),
+    'engage': ('/api/operation_mode/change_to_autonomous', ChangeOperationMode),
 }
+EMPTY_REQUESTS = ('clear', 'engage')
 
 
 def pose_message(data):
@@ -23,6 +27,8 @@ def pose_message(data):
 
 def request_message(kind, data, stamp):
     _, service = SERVICES[kind]
+    if kind in EMPTY_REQUESTS:
+        return service.Request()
     msg = service.Request();msg.header.frame_id = 'map';msg.header.stamp = stamp
     msg.option.allow_goal_modification = data['allow_goal_modification']
     msg.goal = pose_message(data['goal'])
@@ -33,9 +39,14 @@ def request_message(kind, data, stamp):
             segment = RouteSegment()
             # ADAPI has preferred + alternatives; planning has a preferred object
             # plus a primitives list containing that preferred object.
+            # Match the preferred primitive by lanelet ID: the planning route
+            # leaves its primitive_type empty while primitives carries the type.
+            preferred_id = source['preferred_primitive']['id']
+            if sum(p['id'] == preferred_id for p in source['primitives']) != 1:
+                raise ValueError('preferred route primitive is not exactly one of the segment primitives')
             for p in source['primitives']:
                 primitive = RoutePrimitive();primitive.id = p['id'];primitive.type = p['primitive_type']
-                if p == source['preferred_primitive']:segment.preferred = primitive
+                if p['id'] == preferred_id:segment.preferred = primitive
                 else:segment.alternatives.append(primitive)
             msg.segments.append(segment)
     return msg

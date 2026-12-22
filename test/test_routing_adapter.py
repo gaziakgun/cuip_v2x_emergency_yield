@@ -89,3 +89,13 @@ def test_pending_stop_prevents_route_and_requests_are_immutable():
     request=data();a.submit('one','pull_over',request,0.,authorized=True)
     request['goal']['position']['x']=999.
     assert a.last_intent['request']['goal']['position']['x']==10.
+
+
+def test_clear_and_engage_requests_are_empty_service_requests():
+    from autoware_adapi_v1_msgs.srv import ClearRoute, ChangeOperationMode
+    from builtin_interfaces.msg import Time
+    from cuip_v2x_emergency_yield.routing_adapter import request_message, SERVICES
+    assert SERVICES['clear'][0]=='/api/routing/clear_route'
+    assert SERVICES['engage'][0]=='/api/operation_mode/change_to_autonomous'
+    assert isinstance(request_message('clear',{},Time()),ClearRoute.Request)
+    assert isinstance(request_message('engage',{},Time()),ChangeOperationMode.Request)

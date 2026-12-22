@@ -2,6 +2,7 @@
 import copy
 from dataclasses import replace
 
+import math
 import pytest
 
 from cuip_v2x_emergency_yield.native_mission import Mission, route_id
@@ -65,7 +66,7 @@ def waiting():
 
 
 def test_all_requested_states_and_full_observed_sequence():
-    assert set(STATES)==set('NORMAL EVALUATING REQUESTING_PULL_OVER PULLING_OVER WAITING_FOR_AMBULANCE REQUESTING_RETURN AWAITING_RESUME_CONFIRMATION RETURNING COMPLETED FALLBACK_STOP ERROR'.split())
+    assert set(STATES)==set('NORMAL EVALUATING REQUESTING_PULL_OVER PULLING_OVER WAITING_FOR_AMBULANCE REQUESTING_RETURN AWAITING_RESUME_CONFIRMATION RETURNING COMPLETED FALLBACK_STOP ERROR RESTORING_MISSION ENGAGING RECOVERING'.split())
     f=waiting()
     stopped=observation(ego_speed=0.,inside_shoulder=True,stop_observed=True,stop_accepted=True,
         distance=220.,passed_evidence=True,route_identity='temporary',route_version=2)
@@ -103,10 +104,16 @@ def test_repeated_srm_samples_do_not_confirm_or_reissue_route():
 
 @pytest.mark.parametrize('changes',[
     dict(candidate={}),dict(candidate_verified=False),dict(planner_ready=False),
-    dict(context_valid=False),dict(distance=90.),dict(stop_pending=True),dict(other_stop=True)])
+    dict(context_valid=False),dict(distance=45.),dict(stop_pending=True),dict(other_stop=True)])
 def test_unverified_unsafe_or_conflicting_candidate_uses_fallback(changes):
     f=NativePullOver();f.step(0.,observation())
     result=f.step(.5,observation(sample_time=.5,**changes))
+    waits = not any(k in changes for k in ('distance','stop_pending','other_stop'))
+    if waits:
+        # Incomplete evidence waits for one valid cycle, at most decision_window_s.
+        assert result.kind=='none' and f.state=='EVALUATING'
+        assert f.step(.9,observation(sample_time=.9,**changes)).kind=='none'
+        result=f.step(1.,observation(sample_time=1.,**changes))
     assert result.kind=='request_stop' and f.state=='FALLBACK_STOP'
     assert not f.route_attempted and f.mission is None
 
@@ -409,3 +416,423 @@ def test_authorization_loss_after_release_started_reasserts_stop():
     f,o,_=return_observed()
     assert f.step(4.3,replace(o,resume_authorization=f.resume_context(o))).kind=='release_stop'
     assert f.step(4.4,o).kind=='request_stop' and f.state=='ERROR'
+
+
+
+@pytest.mark.parametrize('changes',[dict(candidate={}),dict(candidate_verified=False),
+    dict(planner_ready=False),dict(reroute_ready=False),dict(context_valid=False)])
+def test_one_incomplete_cycle_at_the_decision_does_not_force_the_fallback(changes):
+    # Live 2026-11-15: preflight dropped the refuge for one cycle at the decision.
+    f=NativePullOver();f.step(0.,observation())
+    assert f.step(.5,observation(sample_time=.5,**changes)).kind=='none'
+    assert f.state=='EVALUATING' and f.reason.startswith('awaiting a cycle with complete evidence')
+    intent=f.step(.6,observation(sample_time=.6))
+    assert f.state=='REQUESTING_PULL_OVER' and intent.kind=='pull_over' and f.session==1
+
+
+def test_decision_window_never_outlasts_the_critical_distance():
+    f=NativePullOver();f.step(0.,observation())
+    f.step(.5,observation(sample_time=.5,candidate_verified=False))
+    assert f.state=='EVALUATING'
+    intent=f.step(.6,observation(sample_time=.6,candidate_verified=False,distance=50.))
+    assert f.state=='FALLBACK_STOP' and f.reason=='ambulance critically close'
+    assert intent.kind=='request_stop' and not f.route_attempted
+
+
+def test_decision_window_restarts_with_a_new_confirmation():
+    f=NativePullOver();f.step(0.,observation())
+    f.step(.5,observation(sample_time=.5,candidate_verified=False))
+    f.step(.6,observation(sample_time=.6,fresh=False))           # confirmation lost
+    assert f.state=='NORMAL' and f.decision_since is None
+    f.step(.7,observation(sample_time=.7))
+    f.step(1.2,observation(sample_time=1.2,candidate_verified=False))
+    assert f.state=='EVALUATING'                                 # a fresh window, not the old one
+    assert f.step(1.7,observation(sample_time=1.7,candidate_verified=False)).kind=='request_stop'
+
+
+def test_repeated_sample_times_cannot_run_out_or_extend_the_window():
+    f=NativePullOver();f.step(0.,observation())
+    for _ in range(20):
+        f.step(.5,observation(sample_time=.5,candidate_verified=False))
+    assert f.state=='EVALUATING'
+    assert f.step(1.,observation(sample_time=1.,candidate_verified=False)).kind=='request_stop'
+
+
+# ---- PULLING_OVER tolerates a single-cycle plan loss (2026-11-16) ----
+
+@pytest.mark.parametrize('lost', [dict(path_verified=False), dict(trajectory_verified=False),
+                                  dict(path_verified=False, trajectory_verified=False)])
+def test_pulling_over_tolerates_a_plan_loss_shorter_than_the_grace(lost):
+    f=pulling();grace=f.c.planner_feedback_grace_s
+    command=f.step(.7,observation(sample_time=.7,route_identity='temporary',**lost))
+    assert f.state=='PULLING_OVER' and command.kind!='pull_over'
+    assert f.reason=='path/trajectory verification lost; within planner feedback grace'
+    # Recovery restores the maneuver reason and restarts the grace.
+    f.step(.7+grace/2,observation(sample_time=.8,route_identity='temporary'))
+    assert f.state=='PULLING_OVER' and f.reason=='native route, behavior path and trajectory observed'
+    assert f.plan_lost_since is None
+
+
+@pytest.mark.parametrize('lost', [dict(path_verified=False), dict(trajectory_verified=False)])
+def test_pulling_over_plan_loss_beyond_the_grace_still_falls_back(lost):
+    f=pulling();grace=f.c.planner_feedback_grace_s
+    f.step(.7,observation(sample_time=.7,route_identity='temporary',**lost))
+    assert f.state=='PULLING_OVER'
+    command=f.step(.7+grace+1e-3,observation(sample_time=.8,route_identity='temporary',**lost))
+    assert f.state=='FALLBACK_STOP' and command.kind=='request_stop'
+    assert f.reason=='planner/path/trajectory became unavailable or invalid'
+
+
+def test_plan_loss_grace_never_advances_the_maneuver():
+    f=pulling()
+    # While the plan is unverified, a shoulder standstill is not confirmed.
+    f.step(.7,observation(sample_time=.7,route_identity='temporary',path_verified=False,
+                          ego_speed=0.,inside_shoulder=True,prearrival_stop_ready=True))
+    assert f.state=='PULLING_OVER' and not f.prearrival_stop_requested and f.stop_since is None
+
+
+def test_critical_distance_does_not_abort_an_ongoing_pull_over():
+    # 2026-11-18: the ambulance reached 50 m 2.5 m before the refuge goal; the
+    # pull-over completes instead of stopping across the lane edge.
+    f=pulling()
+    f.step(.7,observation(sample_time=.7,route_identity='temporary',distance=40.))
+    assert f.state=='PULLING_OVER'
+    # Every other PULLING_OVER check still applies.
+    f.step(.8,observation(sample_time=.8,route_identity='temporary',distance=40.,path_verified=False))
+    f.step(1.4,observation(sample_time=.9,route_identity='temporary',distance=40.,path_verified=False))
+    assert f.state=='FALLBACK_STOP' and f.reason=='planner/path/trajectory became unavailable or invalid'
+
+
+def test_critical_distance_still_aborts_the_approach_before_the_refuge_path():
+    f=requested()
+    f.step(.6,observation(sample_time=.6,rpc_key='1:pull_over',rpc_state='pending',distance=40.))
+    assert f.state=='FALLBACK_STOP' and f.reason=='ambulance critically close during maneuver'
+
+
+def test_plan_loss_grace_applies_only_while_pulling_over():
+    f=waiting()
+    f.step(2.,observation(sample_time=2.,ego_speed=0.,inside_shoulder=True,stop_observed=True,
+                          stop_accepted=True,route_identity='temporary',path_verified=False))
+    assert f.state=='FALLBACK_STOP'
+
+
+# ---- arrival in the refuge: ARRIVED + STOP mode is the end of the pull-over (2026-11-16) ----
+
+def arrived_input(t, **kw):
+    # Live: ego 0.47 m past the refined goal, fully in the refuge; Autoware ARRIVED
+    # and STOP mode; the plan ends behind the ego and readiness is not published.
+    values=dict(sample_time=t,route_identity='temporary',route_state='ARRIVED',autonomous=False,
+                inside_shoulder=True,at_refuge_goal=True,ego_speed=0.,path_verified=False,
+                trajectory_verified=False,planner_ready=False,reroute_ready=False)
+    values.update(kw)
+    return observation(**values)
+
+
+def arrived_waiting():
+    f=pulling()
+    assert f.step(.7,arrived_input(.7)).kind=='request_stop' and f.state=='PULLING_OVER'
+    assert f.step(1.8,arrived_input(1.8)).kind=='request_stop' and f.state=='PULLING_OVER'
+    f.step(1.9,arrived_input(1.9,stop_observed=True,stop_accepted=True))
+    assert f.state=='WAITING_FOR_AMBULANCE' and f.arrived
+    assert f.reason.startswith('arrived at the refuge goal')
+    return f
+
+
+def test_arrival_in_the_refuge_is_accepted_without_a_pre_arrival_stop():
+    f=arrived_waiting()
+    assert not f.prearrival_stop_requested
+    # Waiting holds the stop with STOP mode, ARRIVED and no forward plan.
+    assert f.step(2.,arrived_input(2.,stop_observed=True,stop_accepted=True)).kind=='request_stop'
+    assert f.state=='WAITING_FOR_AMBULANCE'
+
+
+def test_arrived_ego_releases_its_hold_after_the_ambulance_passed_and_completes():
+    f=arrived_waiting()
+    passed=dict(stop_observed=True,stop_accepted=True,passed_evidence=True,distance=160.)
+    f.step(2.,arrived_input(2.,**passed))
+    command=f.step(4.1,arrived_input(4.1,**passed))
+    assert command.kind=='release_stop' and f.state=='COMPLETED' and f.release_requested
+    assert 'restore the original mission and engage autonomous' in f.reason
+
+
+@pytest.mark.parametrize('change,reason', [
+    (dict(inside_shoulder=False,at_refuge_goal=False), 'arrived refuge position'),
+    (dict(at_refuge_goal=False), 'arrived refuge position'),
+    (dict(route_identity='other'), 'arrived refuge position'),
+    (dict(ego_speed=1.), 'shoulder standstill/hold lost'),
+])
+def test_arrived_waiting_fails_closed_when_position_ownership_or_standstill_is_lost(change,reason):
+    f=arrived_waiting()
+    f.step(2.,arrived_input(2.,stop_observed=True,stop_accepted=True,**change))
+    assert f.state=='ERROR' and f.reason.startswith(reason)
+
+
+def test_arrived_outside_the_refuge_is_still_an_error():
+    f=pulling()
+    f.step(.7,arrived_input(.7,inside_shoulder=False,at_refuge_goal=False))
+    assert f.state=='ERROR'
+
+
+def test_at_the_goal_before_arrived_the_missing_forward_plan_is_not_a_fallback():
+    f=pulling()
+    at_goal=dict(route_state='SET',autonomous=True,ego_speed=.5)
+    f.step(.7,arrived_input(.7,**at_goal))
+    f.step(1.5,arrived_input(1.5,**at_goal))      # beyond the plan-loss grace
+    assert f.state=='PULLING_OVER'
+
+
+def test_autonomy_is_still_required_before_arrival():
+    f=pulling()
+    f.step(.7,observation(sample_time=.7,route_identity='temporary',autonomous=False))
+    assert f.state=='ERROR' and f.reason=='autonomous mode lost; never force reengagement'
+
+
+def test_completed_after_arrival_keeps_releasing_until_the_own_hold_is_gone():
+    f=arrived_waiting()
+    passed=dict(stop_observed=True,stop_accepted=True,passed_evidence=True,distance=160.)
+    f.step(2.,arrived_input(2.,**passed));f.step(4.1,arrived_input(4.1,**passed))
+    assert f.state=='COMPLETED'
+    assert f.step(4.2,arrived_input(4.2,**passed)).kind=='release_stop'
+    assert f.step(4.3,arrived_input(4.3,stop_observed=False,passed_evidence=True,distance=170.)).kind=='none'
+
+
+# ---- automatic resume after an arrival (auto_resume_after_pass, 2026-11-16) ----
+
+PASSED = dict(stop_observed=True,stop_accepted=True,passed_evidence=True,distance=160.)
+
+
+def resuming():
+    f=arrived_waiting();f.auto_resume=True
+    f.step(2.,arrived_input(2.,**PASSED))
+    command=f.step(4.1,arrived_input(4.1,**PASSED))
+    assert f.state=='RESTORING_MISSION' and command.kind=='clear' and command.key=='1:clear'
+    return f
+
+
+def restored(f):
+    command=f.step(4.2,arrived_input(4.2,rpc_key='1:clear',rpc_state='accepted',route_state='UNSET',**PASSED))
+    assert command.kind=='set_return' and command.key=='1:set_return' and f.state=='RESTORING_MISSION'
+    command=f.step(4.3,arrived_input(4.3,rpc_key='1:set_return',rpc_state='accepted',route_state='SET',
+                                     route_identity='restored',route_verified=True,**PASSED))
+    assert f.state=='ENGAGING' and command.kind=='release_stop' and f.owned_route_id=='restored'
+    return f
+
+
+def engaged_input(t, **kw):
+    values=dict(rpc_key='1:set_return',rpc_state='accepted',route_state='SET',route_identity='restored',
+                route_verified=True,path_verified=True,trajectory_verified=True,autonomous_available=True,
+                stop_observed=False,stop_accepted=False,passed_evidence=True,distance=170.)
+    values.update(kw)
+    return arrived_input(t,**values)
+
+
+def test_automatic_resume_restores_the_mission_releases_engages_and_completes():
+    f=restored(resuming())
+    command=f.step(4.4,engaged_input(4.4))
+    assert command.kind=='engage' and command.key=='1:engage' and f.state=='ENGAGING'
+    assert f.step(4.5,engaged_input(4.5,rpc_key='1:engage',autonomous=True)).kind=='none'
+    f.step(6.,engaged_input(6.,rpc_key='1:engage',autonomous=True,ego_speed=2.,
+                            inside_shoulder=False,at_refuge_goal=False,
+                            movement_confirmed=True,inside_return_road=True))
+    assert f.state=='COMPLETED' and f.reason.startswith('automatic resume: departed')
+
+
+def test_without_auto_resume_the_operator_completes_as_before():
+    f=arrived_waiting()
+    f.step(2.,arrived_input(2.,**PASSED))
+    assert f.step(4.1,arrived_input(4.1,**PASSED)).kind=='release_stop' and f.state=='COMPLETED'
+
+
+def test_engage_waits_for_a_verified_return_plan_and_autonomous_availability():
+    f=restored(resuming())
+    for missing in (dict(path_verified=False),dict(trajectory_verified=False),dict(autonomous_available=False)):
+        assert f.step(4.4,engaged_input(4.4,**missing)).kind=='none' and f.state=='ENGAGING'
+    f.step(4.3+f.c.planning_timeout_s+.1,engaged_input(9.5,path_verified=False))
+    assert f.state=='ERROR' and 'return plan or autonomous mode not available' in f.reason
+
+
+@pytest.mark.parametrize('step,change,reason', [
+    ('clear', dict(rpc_key='1:clear',rpc_state='rejected'), 'automatic resume clear rejected'),
+    ('clear', dict(distance=140.), 'ambulance back inside the yield radius'),
+    ('clear', dict(ego_speed=1.), 'standstill/hold lost'),
+    ('clear', dict(other_stop=True), 'stop or routing outcome unknown/conflicting'),
+    ('engage', dict(route_identity='other'), 'restored original mission lost'),
+    ('engage', dict(route_verified=False), 'restored original mission lost'),
+])
+def test_automatic_resume_fails_closed(step,change,reason):
+    f=resuming()
+    if step=='clear':
+        f.step(4.2,arrived_input(4.2,**dict(PASSED,**change)))
+    else:
+        restored(f);f.step(4.4,engaged_input(4.4,**change))
+    assert f.state=='ERROR' and f.reason.startswith(reason)
+
+
+def test_restoration_not_observed_in_time_is_an_error():
+    f=resuming()
+    f.step(4.1+f.c.planning_timeout_s+.1,arrived_input(9.3,**PASSED))
+    assert f.state=='ERROR' and 'mission restoration not observed in time' in f.reason
+
+
+# ---- no re-trigger by the completed encounter's ambulance (2026-11-17/18) ----
+
+def completed():
+    f=restored(resuming())
+    f.step(4.4,engaged_input(4.4))
+    f.step(4.5,engaged_input(4.5,rpc_key='1:engage',autonomous=True))
+    f.step(6.,engaged_input(6.,rpc_key='1:engage',autonomous=True,ego_speed=2.,inside_shoulder=False,
+                            at_refuge_goal=False,movement_confirmed=True,inside_return_road=True))
+    assert f.state=='COMPLETED'
+    return f
+
+
+@pytest.mark.parametrize('rate,generation,restarts', [
+    (0., 0, False),            # passed ambulance stopped ahead; ego approaching it: no new yield
+    (2., 0, False),            # moving away
+    (-.4, 0, False),           # closing slower than the threshold (ego's own creep)
+    (-3., 0, True),            # the same ambulance closing again: yield again
+    (math.nan, 0, True),       # unknown motion: conservative
+    (0., 1, True),             # a new SRM acquisition: yield again
+])
+def test_completed_encounter_retriggers_only_for_an_approaching_or_new_ambulance(rate,generation,restarts):
+    f=completed()
+    command=f.step(7.,observation(sample_time=7.,distance=140.,opening_rate_mps=rate,track_generation=generation,
+                                 route_identity='restored'))
+    assert command.kind=='none'
+    assert (f.state=='NORMAL') is restarts
+    if not restarts:
+        assert f.state=='COMPLETED' and 'not approaching' in f.reason
+
+
+# ---- automatic resume from an in-lane fallback after a route attempt (2026-11-18) ----
+
+CLEAR = dict(distance=160.,stop_observed=True,stop_accepted=True,ego_speed=0.,return_anchor_id=1,
+             route_identity='temporary')
+
+
+def fallen_back(auto=True):
+    f=requested();f.auto_resume=auto
+    f.step(.6,observation(sample_time=.6,rpc_key='1:pull_over',rpc_state='pending',distance=40.))
+    assert f.state=='FALLBACK_STOP' and f.route_attempted
+    return f
+
+
+def test_in_lane_fallback_resumes_the_original_mission_automatically():
+    f=fallen_back()
+    assert f.step(1.,observation(sample_time=1.,**CLEAR)).kind=='request_stop' and f.state=='FALLBACK_STOP'
+    command=f.step(3.1,observation(sample_time=3.1,**CLEAR))
+    assert f.state=='RESTORING_MISSION' and command.kind=='return' and command.key=='1:return'
+    assert f.inlane_resume and f.return_anchor==1
+    command=f.step(3.2,observation(sample_time=3.2,**dict(CLEAR,rpc_key='1:return',rpc_state='accepted',
+                                                       route_identity='restored')))
+    # Still AUTONOMOUS in-lane: the hold stays until the restored plan is verified.
+    assert f.state=='ENGAGING' and command.kind=='request_stop'
+    resumed=dict(CLEAR,rpc_key='1:return',rpc_state='accepted',route_identity='restored')
+    assert f.step(3.3,observation(sample_time=3.3,**dict(resumed,path_verified=False))).kind=='request_stop'
+    assert f.step(3.4,observation(sample_time=3.4,**resumed)).kind=='release_stop'
+    assert f.step(3.5,observation(sample_time=3.5,**dict(resumed,stop_observed=False))).kind=='none'
+    f.step(6.,observation(sample_time=6.,**dict(resumed,stop_observed=False,ego_speed=3.,
+                                               movement_confirmed=True,inside_return_road=True)))
+    assert f.state=='COMPLETED' and 'in-lane stop' in f.reason
+
+
+@pytest.mark.parametrize('change', [dict(distance=140.), dict(return_anchor_id=None), dict(stop_observed=False),
+                                    dict(ego_speed=1.), dict(route_state='ARRIVED'), dict(fresh=False)])
+def test_in_lane_fallback_holds_until_every_resume_condition_holds(change):
+    f=fallen_back()
+    f.step(1.,observation(sample_time=1.,**dict(CLEAR,**change)))
+    f.step(3.1,observation(sample_time=3.1,**dict(CLEAR,**change)))
+    assert f.state=='FALLBACK_STOP'
+
+
+def test_in_lane_fallback_without_auto_resume_keeps_the_hold():
+    f=fallen_back(auto=False)
+    f.step(1.,observation(sample_time=1.,**CLEAR))
+    assert f.step(3.1,observation(sample_time=3.1,**CLEAR)).kind=='request_stop' and f.state=='FALLBACK_STOP'
+
+
+def test_in_lane_resume_fails_closed_when_the_ambulance_returns():
+    f=fallen_back()
+    f.step(1.,observation(sample_time=1.,**CLEAR));f.step(3.1,observation(sample_time=3.1,**CLEAR))
+    f.step(3.2,observation(sample_time=3.2,**dict(CLEAR,distance=120.)))
+    assert f.state=='ERROR' and 'back inside the yield radius' in f.reason
+
+
+def failed_in_refuge():
+    """ERROR while parked in the refuge on the owned temporary route."""
+    f=waiting()
+    f.fail('autonomous mode lost; never force reengagement',2.,True)
+    assert f.state=='ERROR'
+    return f
+
+
+def held(**kw):
+    values=dict(ego_fresh=True,ego_speed=0.,stop_observed=True,stop_accepted=True,distance=300.,
+                route_identity='temporary',route_version=2,inside_shoulder=True,autonomous=False)
+    values.update(kw)
+    return observation(**values)
+
+
+def test_operator_recovery_from_refuge_restores_mission_releases_and_engages():
+    f=failed_in_refuge()
+    accepted,message=f.begin_recovery(held(),3.)
+    assert accepted and f.state=='RECOVERING' and f.recover_step=='clear', message
+    assert f.recover_anchor==2                                   # road beside the refuge
+    command=f.step(3.1,held(sample_time=3.1))
+    assert command.kind=='clear' and command.key==f'{f.session}:clear'
+    command=f.step(3.2,held(sample_time=3.2,route_state='UNSET',rpc_key=f'{f.session}:clear',rpc_state='accepted'))
+    assert command.kind=='set_return' and f.recover_step=='set'
+    command=f.step(3.3,held(sample_time=3.3,route_identity='restored',route_version=3,
+                            rpc_key=f'{f.session}:set_return',rpc_state='accepted',route_verified=True))
+    assert command.kind=='request_stop' and f.recover_step=='release'
+    restored=dict(route_identity='restored',route_version=3,route_verified=True)
+    assert f.step(3.4,held(sample_time=3.4,**restored)).kind=='release_stop'   # STOP mode holds the ego
+    command=f.step(3.5,held(sample_time=3.5,stop_observed=False,autonomous_available=True,**restored))
+    assert command.kind=='none' and f.recover_step=='engage'
+    command=f.step(3.6,held(sample_time=3.6,stop_observed=False,autonomous_available=True,**restored))
+    assert command.kind=='engage'
+    f.step(3.7,held(sample_time=3.7,stop_observed=False,autonomous=True,**restored))
+    assert f.state=='NORMAL' and f.mission is None and not f.route_attempted
+
+
+def test_operator_recovery_in_lane_releases_only_after_a_valid_trajectory():
+    f=NativePullOver()
+    f.fail('stale SRM/localization or changed projection/map/acquisition',1.,True)
+    o=held(route_identity=route_id(route()),autonomous=True,inside_shoulder=False,fresh=False,
+           distance=math.inf,trajectory_verified=False)
+    accepted,_=f.begin_recovery(o,2.)
+    assert accepted and f.recover_step=='release' and f.mission is not None    # current route captured
+    assert f.step(2.1,o).kind=='request_stop'                                     # no trajectory yet
+    assert f.step(2.2,replace(o,trajectory_verified=True)).kind=='release_stop'
+    f.step(2.3,replace(o,trajectory_verified=True,stop_observed=False))
+    assert f.state=='NORMAL'
+
+
+@pytest.mark.parametrize('change,why',[
+    (dict(ego_fresh=False),'localization'),
+    (dict(fresh=True,distance=100.),'yield radius'),
+    (dict(ego_speed=1.),'standstill'),
+    (dict(autonomous=True,stop_observed=False),'hold'),
+    (dict(routing_unknown=True),'pending or unknown'),
+    (dict(other_stop=True),'another stop source'),
+])
+def test_operator_recovery_refused_when_unsafe(change,why):
+    f=failed_in_refuge()
+    accepted,message=f.begin_recovery(held(**change),3.)
+    assert not accepted and why in message and f.state=='ERROR'
+
+
+def test_operator_recovery_refused_without_a_known_original_mission():
+    f=NativePullOver()
+    f.fail('existing refuge destination has no preserved original mission; operator recovery required',1.,True)
+    accepted,message=f.begin_recovery(held(restoration_context_valid=False),2.)
+    assert not accepted and 'original mission unknown' in message
+    accepted,_=NativePullOver().begin_recovery(held(),2.)
+    assert not accepted                                     # NORMAL: nothing to clear
+
+
+def test_operator_recovery_aborts_to_error_when_the_ambulance_returns():
+    f=failed_in_refuge()
+    assert f.begin_recovery(held(),3.)[0]
+    f.step(3.1,held(sample_time=3.1,fresh=True,distance=90.))
+    assert f.state=='ERROR' and 'ambulance inside the yield radius' in f.reason

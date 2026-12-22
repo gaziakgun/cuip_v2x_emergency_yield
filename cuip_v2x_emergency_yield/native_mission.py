@@ -6,8 +6,42 @@ import math
 from dataclasses import dataclass
 
 
+# A message may carry the next simulation tick before this node's clock has
+# advanced to it. The bound is one 0.05 s tick; the simulator's clock steps of
+# 0.050000001 s must not turn that tick into a rejection, hence the 1 us margin.
+# Default for the future_stamp_tolerance_s parameter. Inputs can carry stamps a
+# few sim ticks ahead of the node clock: each node cycle takes ~0.2 s and the
+# node's own /clock update is processed after the data (measured 2 ticks, 0.1 s,
+# live on 2026-11-15). 0.2 s is twice that; a real clock-source mismatch is far
+# larger. Validated at startup to at most MAX_FUTURE_STAMP_TOLERANCE_S.
+FUTURE_STAMP_TOLERANCE_S = .2
+MAX_FUTURE_STAMP_TOLERANCE_S = .5
+# Added to the tolerance in every comparison: the sim clock steps 0.050000001 s.
+STAMP_ROUNDING_S = 1e-6
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
+def same_segments(published, expected):
+    """Same route sections: preferred lanelet IDs in order and the same set of
+    (id, type) primitives per section. Autoware republishes a set route with the
+    preferred primitive typed 'lane' (the planning route leaves it '') and may
+    reorder alternatives (2026-11-16, after set_route); neither changes the route.
+    """
+    try:
+        if len(published) != len(expected):
+            return False
+        for a, b in zip(published, expected):
+            if a['preferred_primitive']['id'] != b['preferred_primitive']['id']:
+                return False
+            if (sorted((p['id'], p['primitive_type']) for p in a['primitives']) !=
+                    sorted((p['id'], p['primitive_type']) for p in b['primitives'])):
+                return False
+        return True
+    except (KeyError, TypeError):
+        return False
 
 
 def route_id(route):
@@ -43,7 +77,11 @@ class Mission:
         ids = []
         for segment in route['segments']:
             preferred = segment['preferred_primitive']
-            if preferred not in segment['primitives'] or preferred.get('primitive_type') != 'lane':
+            # Autoware's Mission Planner publishes preferred_primitive with an
+            # empty primitive_type; the type is on the matching primitives entry.
+            matches = [p for p in segment['primitives'] if p.get('id') == preferred.get('id')]
+            if (len(matches) != 1 or matches[0].get('primitive_type') != 'lane'
+                    or preferred.get('primitive_type') not in ('', 'lane')):
                 raise ValueError('invalid original route primitive')
             ids.append(preferred['id'])
         if len(set(ids)) != len(ids):
@@ -65,6 +103,6 @@ class Mission:
     def matches_return(self, route, road_id):
         expected = self.remaining(road_id)
         return (route.get('goal_pose') == expected['goal'] and
-                route.get('segments') == expected['segments'] and
+                same_segments(route.get('segments'), expected['segments']) and
                 bool(route.get('allow_modification', False)) == expected['allow_goal_modification'])
 

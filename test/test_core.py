@@ -184,8 +184,8 @@ def test_nearby_ahead_crossing_receding_and_stationary_ambulance_all_trigger(cha
     activate(YieldDecision(), **changes)
 
 
-def test_same_radius_includes_boundary_and_releases_only_strictly_outside():
-    p = YieldDecision(); activate(p, distance=150.); waiting(p)
+def test_release_radius_includes_boundary_and_releases_only_strictly_outside():
+    p = YieldDecision(); activate(p, distance=100.); waiting(p)
     for t in (2., 5., 10.):
         assert p.step(t, outside(t, distance=150.)) != 'release_stop'
     p.step(11., outside(11., distance=150.001))

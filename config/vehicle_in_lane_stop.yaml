@@ -1,0 +1,35 @@
+# Vehicle deployment profile: direction-independent Emergency Yield with the
+# controlled in-lane stop. This profile COMMANDS the vehicle's stop gate.
+# It contains no simulation parameter. Start it with launch/vehicle.launch.py.
+/**:
+  ros__parameters:
+    use_sim_time: false
+    srm_topic: /v2x/srm
+    station_id: 19
+    # Trigger: horizontal distance <= 100 m, from any direction.
+    yield_trigger_distance_m: 100.0
+    # Release: distance > 150 m, plus explicit operator confirmation.
+    yield_release_distance_m: 150.0
+    srm_timeout_s: 1.0
+    control_update_rate_hz: 10.0
+    preferred_shoulder_side: right
+    yield_confirmation_s: 0.5
+    passed_confirmation_s: 2.0
+    stopped_confirmation_s: 1.0
+    input_timeout_s: 1.0
+    # Inputs may be stamped up to this far ahead of the node clock (the node's
+    # /clock update can lag the data by a few sim ticks under load).
+    future_stamp_tolerance_s: 0.2
+    ego_topic: /localization/kinematic_state
+    route_topic: /planning/mission_planning/route
+    trajectory_topic: /planning/scenario_planning/trajectory
+    stop_service: /control/vehicle_cmd_gate/set_stop
+    request_source: cuip_v2x_emergency_yield
+    # Real effect: requests and releases this package's own stop source only.
+    execute_actions: true
+    native_pull_over:
+      enabled: false
+      dry_run: true
+      route_actions_enabled: false
+    pull_over:
+      enabled: false

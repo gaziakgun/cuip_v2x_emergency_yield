@@ -1,4 +1,4 @@
-"""Offline dynamic screening never grants request-scoped execution authority."""
+"""Offline dynamic screening alone never grants request-scoped execution authority."""
 import copy
 
 import pytest
@@ -27,7 +27,9 @@ def test_new_shoulders_need_no_record_or_allowlist_in_dry_run(boundary,monkeypat
     assert status['candidate_preflight_ready']
     assert not status['candidate_verified'] and not status['execution_authorized']
     assert not status['planning_available']
-    assert status['blocker']=='request_scoped_shoulder_authorization_unavailable'
+    # Preflight is not a request scope: nothing has bound it to an encounter.
+    assert status['request_scope']['verified'] is False
+    assert status['request_scope']['reasons'] and status['request_scope']['binding'] is None
     assert not any(c.requests for c in boundary.clients.values())
 
 
@@ -49,7 +51,7 @@ def test_absent_or_unsafe_dynamic_shoulders_retain_fallback(boundary,monkeypatch
             else:shoulder['polygon']=[[0,20],[10,20],[10,21],[0,21]]
     assert node.native.preflight_candidates(1.,{},pose()) is None
     f=node.native.policy
-    for now in (0.,.6):
+    for now in (0.,.6,1.1):
         intent=f.step(now,NativeInput(fresh=True,autonomous=True,route_state='SET',
             distance=140.,sample_time=now,context_valid=True,planner_ready=True,reroute_ready=True))
     assert f.state=='FALLBACK_STOP' and intent.kind=='request_stop'
@@ -88,9 +90,15 @@ def test_runtime_input_never_promotes_preflight_candidate_to_authorized(boundary
     assert o.context_valid and o.planner_ready and o.reroute_ready
     assert o.candidate==chosen and not o.candidate_verified
     assert 'native_pull_over.validation_record' not in node.p
-    assert o.blocker=='request_scoped_shoulder_authorization_unavailable'
+    # No encounter is under evaluation; approach direction is not required.
+    assert o.blocker.startswith('request_scope_unverified: ')
+    assert 'no_encounter_under_evaluation' in node.native.scope_reasons
+    assert 'approach_direction_not_established' not in node.native.scope_reasons
     f.step(0.,o);o.sample_time+=.6
     f.step(.6,o)
+    assert f.state=='EVALUATING'          # waits for a cycle with complete evidence
+    o.sample_time+=.5
+    f.step(1.1,o)
     assert f.state=='FALLBACK_STOP' and not f.route_attempted
-    assert f.reason=='request_scoped_shoulder_authorization_unavailable'
+    assert f.reason==o.blocker
     assert not any(c.requests for c in boundary.clients.values())

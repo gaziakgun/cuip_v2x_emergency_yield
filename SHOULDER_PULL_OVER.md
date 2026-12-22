@@ -76,10 +76,41 @@ Screening includes:
 - exclusion of intersection/turn lanelets and crosswalk-overlapping shoulders;
 - fresh predicted objects, conservatively bounded over their entire supplied
   predicted sweep; unknown/stale/malformed predictions reject rather than clear;
-- reliable regression motion, same-direction mapped relationship and ambulance
-  approaching from behind; the original SRM validation/projection is unchanged;
-- current planner preparation distance, braking distance, target travel time,
-  approximate maneuver time and configurable extra time margin.
+- a valid ambulance distance beyond `minimum_ambulance_distance_m`; ambulance
+  speed, heading and closing are **not** required (distance-only admission since
+  2026-11-16); the original SRM validation/projection is unchanged;
+- current planner preparation distance and braking distance to the target.
+  Target travel time, maneuver time and the extra margin are still compared with
+  the ambulance catch-up time, but only as a diagnostic
+  (`pre_arrival_timing.evidence.ambulance_timing`: sufficient / insufficient /
+  not_evaluable); it never rejects a candidate.
+
+Goal Planner moves the requested goal forward as the ego approaches, up to its
+`goal_search.forward_goal_search_length` (read from the planner file; 35.4 m seen
+live into the tapered shoulder end on 2026-11-16). The request is therefore the
+farthest admissible pose from which that whole forward window still ends at an
+admissible pose (`target_selection_rule: goal_planner_forward_window`). Only when
+the window is unknown or longer than the admissible span is the target chosen as
+follows.
+
+The requested target is chosen along all admissible (fitting, prepared) shoulder
+stations by `pull_over.target_position_fraction` (default 0.5 = middle; 0 = the
+nearest, i.e. the shoulder entry). A target at the entry was moved 15.4 m forward
+and 0.47 m toward the road by Goal Planner on 2026-11-16, which then failed the
+0.30 m containment margin by 4.8 cm.
+
+The moving refuge entry/exit path and trajectory are swept against the road and
+refuge corridor with `pull_over.maneuver_sweep_margin_m` (0.20 m, never above
+`boundary_margin_m`): Goal Planner's turn-in brought the front corner 0.25 m
+from the refuge's outer edge on 2026-11-17. Parked and goal footprints and the
+pre-request current-plan check keep 0.30 m.
+
+Shoulder containment keeps `boundary_margin_m` (0.30 m) at the front, rear and
+outer side, but only `pull_over.road_side_margin_m` (default 0.10 m, capped at
+`boundary_margin_m`) on the side facing the road lane. Corridor checks over the
+road and shoulder union keep the symmetric margin. On 2026-11-16 Goal Planner
+placed the ego about 1.2 m from the outer boundary in both runs, leaving 0.251 m
+and 0.12 m to the road side; 0.10 m was chosen so both are accepted.
 
 Vehicle dimensions and planner limits are read from the configured files. The
 Pacifica envelope uses the larger of reported dimensions and axle/overhang
@@ -87,7 +118,8 @@ geometry (width 2.02 m, length 5.179 m). Files must match the actual deployed
 vehicle/planner; missing limits disable screening. Live inspection confirmed the
 current deployed parameters agree. The conflict-time budget is the earlier
 estimate from ambulance distance/ambulance speed and road-relative distance/
-closing speed. A >100 m separation alone is never a feasibility certificate.
+closing speed; it is reported only. A >50 m separation alone is never a
+feasibility certificate.
 
 Timing and occupancy results are conservative **screening estimates**, not an
 approved access path, motion prediction guarantee, free-space certificate or
@@ -96,7 +128,7 @@ A green marker/`accepted` candidate only means it passed these preliminary check
 `planning_available` remains false and `planning_result` is `not_requested` even
 when a candidate passes screening.
 
-With the feature enabled and a confirmed detection >100 m away:
+With the feature enabled and a confirmed detection >50 m away:
 
 ```
 IDLE -> MONITORING -> SEARCHING_SHOULDER -> STOPPING
@@ -104,7 +136,7 @@ IDLE -> MONITORING -> SEARCHING_SHOULDER -> STOPPING
 ```
 
 The search state is bounded to one controller update before fallback. The existing
-stop writer runs before optional diagnostic evaluation. At <=100 m, the existing
+stop writer runs before optional diagnostic evaluation. At <=50 m, the existing
 stop sequence takes priority immediately after confirmation. Loss of SRM or
 localization never authorizes release. Route/projection/control changes, existing
 stop ownership and restart recovery keep their existing release guards. No
@@ -126,7 +158,7 @@ calls, including while the decision state machine advances.
 | `enabled` | false; optional decision layer |
 | `detection_distance_m` | 150; entry/release radius when enabled |
 | `search_distance_m` | 4000; maximum forward route arc length |
-| `minimum_ambulance_distance_m` | 100; prioritize existing stop inside/equal |
+| `minimum_ambulance_distance_m` | 50; prioritize existing stop inside/equal |
 | `ambulance_confirmation_sec` | 0.5 |
 | `fallback_to_in_lane_stop` | true |
 | `publish_candidates` | true |
@@ -222,7 +254,7 @@ no stop or route command while publishing a selected target and RViz markers.
 | 1. Approaching from behind, shoulder ahead | Native-geometry fixture + reliable motion + selected target; ROS marker test. No physical maneuver. |
 | 2. Shoulder too far / insufficient time | Timing rejection, winding-route >4 km fixture, beyond-goal rejection. |
 | 3. No route shoulder | Native-adjacency/disconnected fixture; current live map has zero shoulders. |
-| 4. Ambulance <=100 m | Direct controlled-stop policy test. |
+| 4. Ambulance <=50 m | Direct controlled-stop policy test. |
 | 5. Occupied shoulder | Static/swept-region rejection and stale/missing-object rejection. |
 | 6. V2X loss while yielding | Real DDS fallback tests retain own stop; monitoring-only retains no-release decision. |
 | 7. Shoulder stop, pass and rejoin | **Blocked / not demonstrated.** Requires mapped shoulder and verified native goal/trajectory/rejoin integration. |

@@ -19,6 +19,7 @@ from geometry_msgs.msg import Point
 from autoware_perception_msgs.msg import PredictedObjects
 from autoware_map_msgs.msg import MapProjectorInfo
 from autoware_planning_msgs.msg import LaneletRoute, Trajectory
+from autoware_internal_planning_msgs.msg import VelocityLimit, VelocityLimitClearCommand
 from autoware_adapi_v1_msgs.msg import OperationModeState, RouteState
 from tier4_control_msgs.msg import IsStopped
 
@@ -27,10 +28,15 @@ from .emergency_tracker import EmergencyTracker
 from .map_info_projection import MapInfoProjection
 from .yield_decision import Config, Observation
 from .autoware_adapter import AutowareAdapter
+from types import SimpleNamespace
+from .road_geometry import project
 from .shoulder_search import (
-    SearchConfig, ShoulderSearch, load_limits, relative_motion, geometry_status, PLANNING_BLOCKER)
+    SearchConfig, ShoulderSearch, load_limits, relative_motion, geometry_status, PLANNING_BLOCKER,
+    motion_status, point_at)
+from .deployment import native_execution_blockers, native_execution_requested, startup_refusal
 from .shoulder_policy import ShoulderYieldDecision
 from .native_bridge import NativeBridge, DEFAULTS as NATIVE_DEFAULTS
+from .native_mission import FUTURE_STAMP_TOLERANCE_S, MAX_FUTURE_STAMP_TOLERANCE_S, STAMP_ROUNDING_S
 from .safety_diagnostics import (status_fields as safety_status_fields,
                                  candidate_key as safety_candidate_key, legacy_payload,
                                  unavailable_status as unavailable_safety_status)
@@ -38,6 +44,9 @@ from .safety_diagnostics import (status_fields as safety_status_fields,
 
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+VELOCITY_LIMIT_SENDER = 'cuip_v2x_emergency_yield'
 
 
 class EmergencyYieldNode(Node):
@@ -50,7 +59,8 @@ class EmergencyYieldNode(Node):
                         trajectory_topic='/planning/scenario_planning/trajectory',
                         stop_service='/control/vehicle_cmd_gate/set_stop',
                         request_source='cuip_v2x_emergency_yield',
-                        input_timeout_s=1., execute_actions=False)
+                        input_timeout_s=1., future_stamp_tolerance_s=FUTURE_STAMP_TOLERANCE_S,
+                        execute_actions=False)
         defaults.update({'pull_over.enabled': False, 'pull_over.detection_distance_m': 150.,
                          'pull_over.preferred_shoulder_side': 'right',
                          'pull_over.ambulance_confirmation_sec': .5,
@@ -58,6 +68,12 @@ class EmergencyYieldNode(Node):
                          'pull_over.publish_candidates': True,
                          'pull_over.vehicle_info_file': '', 'pull_over.planner_parameters_file': '',
                          'pull_over.objects_topic': '/perception/object_recognition/objects',
+                         # The SRM ambulance itself is not an obstacle to the yield it causes
+                         # (2026-11-16: its predicted path along the ego lane rejected the approach).
+                         'pull_over.exclude_ambulance_from_occupancy': True,
+                         'pull_over.ambulance_object_match_m': 10.,
+                         # Swept-body margin while entering/leaving the refuge (moving).
+                         'pull_over.maneuver_sweep_margin_m': .2,
                          'pull_over.map_timeout_s': 3.})
         defaults.update({'pull_over.'+k: v for k,v in SearchConfig().__dict__.items()})
         defaults.update(NATIVE_DEFAULTS)
@@ -65,6 +81,11 @@ class EmergencyYieldNode(Node):
         for key in ('srm_timeout_s', 'control_update_rate_hz', 'input_timeout_s'):
             if not math.isfinite(self.p[key]) or self.p[key] <= 0:
                 raise ValueError(key + ' must be finite and positive')
+        tolerance = self.p['future_stamp_tolerance_s']
+        if (type(tolerance) is not float or not math.isfinite(tolerance) or not 0 < tolerance <= MAX_FUTURE_STAMP_TOLERANCE_S
+                or tolerance >= self.p['input_timeout_s']):
+            raise ValueError('future_stamp_tolerance_s must be in (0, %g] and below input_timeout_s'
+                             % MAX_FUTURE_STAMP_TOLERANCE_S)
         if type(self.p['station_id']) is not int or not 0 <= self.p['station_id'] <= 4294967295:
             raise ValueError('invalid station_id')
         if self.p['preferred_shoulder_side'] != 'right':
@@ -76,14 +97,27 @@ class EmergencyYieldNode(Node):
         for key in ('pull_over.detection_distance_m', 'pull_over.ambulance_confirmation_sec', 'pull_over.map_timeout_s'):
             if not math.isfinite(self.p[key]) or self.p[key] <= 0:
                 raise ValueError(key+' must be finite and positive')
+        if (self.p['pull_over.enabled'] and self.p['pull_over.detection_distance_m']
+                <= self.search_config.minimum_ambulance_distance_m):
+            # Same rule the native mode enforces: at or inside the critical
+            # distance only the in-lane fallback is allowed, so an equal or
+            # smaller detection radius leaves no interval for shoulder planning.
+            raise ValueError(
+                'pull_over.detection_distance_m (%g m) must be greater than '
+                'pull_over.minimum_ambulance_distance_m (%g m) when pull_over.enabled is true; '
+                'raise the detection distance or lower the minimum ambulance distance'
+                % (self.p['pull_over.detection_distance_m'],
+                   self.search_config.minimum_ambulance_distance_m))
         policy_config = {key: self.p[key] for key in Config.__dataclass_fields__}
         if self.p['pull_over.enabled']:
             policy_config.update(yield_trigger_distance_m=self.p['pull_over.detection_distance_m'],
+                                 yield_release_distance_m=self.p['pull_over.detection_distance_m'],
                                  yield_confirmation_s=self.p['pull_over.ambulance_confirmation_sec'])
         if self.p['native_pull_over.enabled']:
             # Native confirmation and its unchanged-route fallback must use the
             # same radius; a smaller legacy radius must not veto a critical stop.
             policy_config.update(yield_trigger_distance_m=self.p['native_pull_over.yield_radius_m'],
+                yield_release_distance_m=self.p['native_pull_over.yield_radius_m'],
                 yield_confirmation_s=self.p['native_pull_over.confirmation_s'],
                 passed_confirmation_s=self.p['native_pull_over.passed_confirmation_s'],
                 stopped_confirmation_s=self.p['native_pull_over.stopped_confirmation_s'])
@@ -102,6 +136,16 @@ class EmergencyYieldNode(Node):
         self.screening_enabled = self.p['pull_over.enabled'] or self.p['native_pull_over.enabled']
         if not 0 < self.p['native_pull_over.maximum_path_gap_m'] <= 1.:
             raise ValueError('native maximum path gap must be positive and <=1 m')
+        source_gap = self.p['native_pull_over.maximum_source_path_gap_m']
+        if (not math.isfinite(source_gap) or
+                not self.p['native_pull_over.maximum_path_gap_m'] <= source_gap <= 3.):
+            raise ValueError('native_pull_over.maximum_source_path_gap_m must lie between '
+                             'native_pull_over.maximum_path_gap_m and 3 m')
+        # Fail closed before any subscription or client exists.
+        self.simulation_clock = self.uses_simulation_clock()
+        refusal = startup_refusal(self.p, self.simulation_clock)
+        if refusal:
+            raise ValueError(refusal)
         if self.screening_enabled:
             try:
                 self.shoulder_limits = load_limits(self.p['pull_over.vehicle_info_file'],
@@ -116,6 +160,7 @@ class EmergencyYieldNode(Node):
         self.map_id = self.route_id = self.saved_route_id = self.saved_map_id = None
         self.saved_route = None
         self.context_changed = False
+        self.context_change_reasons = []
         self.last_ros_time = None
         self.last_srm = None
         self.parse_error = self.projection_error = ''
@@ -135,6 +180,8 @@ class EmergencyYieldNode(Node):
             Trigger, '/v2x/emergency_yield/confirm_resume', self.confirm_resume)
         self.reset_service = self.create_service(
             Trigger, '/v2x/emergency_yield/prepare_reset', self.prepare_reset)
+        self.clear_failure_service = self.create_service(
+            Trigger, '/v2x/emergency_yield/clear_failure', self.clear_failure)
         self.subs = []
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              reliability=ReliabilityPolicy.RELIABLE)
@@ -157,11 +204,33 @@ class EmergencyYieldNode(Node):
             sub(PredictedObjects, self.p['pull_over.objects_topic'], self.on_objects, sensor)
         self.candidate_pub = self.create_publisher(MarkerArray, '/v2x/emergency_yield/shoulder_candidates', latched)
         self.status_pub = self.create_publisher(String, '/v2x/emergency_yield/status', latched)
+        # Approach speed limit (2026-11-16): an ego faster than Goal Planner's
+        # pull_over_velocity makes Goal Planner walk the goal forward and finally
+        # choose a lateral candidate half in the lane. Autoware's external velocity
+        # limit selector takes the minimum over senders, as the MRM comfortable stop does.
+        self.velocity_limit_pub = self.create_publisher(
+            VelocityLimit, '/planning/scenario_planning/max_velocity_candidates', latched)
+        self.velocity_clear_pub = self.create_publisher(
+            VelocityLimitClearCommand, '/planning/scenario_planning/clear_velocity_limit', latched)
+        self.velocity_limit = None
+        self.publish_velocity_limit(None, startup=True)
         self.steady = Clock(clock_type=ClockType.STEADY_TIME)
         self.timer = self.create_timer(1/self.p['control_update_rate_hz'], self.tick, clock=self.steady)
+        if native_execution_requested(self.p):
+            self.get_logger().info(
+                'SIMULATION CLOCK: native pull-over execution enabled for validation only; '
+                'unverified capabilities: ' + ', '.join(name for name, _ in native_execution_blockers()))
         self.get_logger().info(
-            f'Distance-only SRM policy; stop inside {self.policy.c.yield_trigger_distance_m:g} m, '
-            'release outside the same radius; per-source moderate stop')
+            f'Distance-only SRM policy, any direction; trigger inside '
+            f'{self.policy.c.yield_trigger_distance_m:g} m, release outside '
+            f'{self.policy.c.yield_release_distance_m:g} m; per-source moderate stop')
+
+    def uses_simulation_clock(self):
+        """use_sim_time as declared by rclpy; unknown counts as a vehicle clock."""
+        try:
+            return self.get_parameter('use_sim_time').value is True
+        except Exception:
+            return False
 
     def on_active_map(self, msg):
         try:
@@ -170,7 +239,7 @@ class EmergencyYieldNode(Node):
             search = ShoulderSearch(snapshot, self.search_config)
             ident = fingerprint(snapshot)
             if (self.policy.active or self.native and self.native.policy.owns_maneuver) and self.shoulder_map_id != ident:
-                self.context_changed = True
+                self.mark_context_changed('shoulder map changed during the encounter')
             self.shoulder_map_id = ident
             self.shoulder_search = search
             self.map_receipt = time.monotonic()
@@ -178,7 +247,7 @@ class EmergencyYieldNode(Node):
             self.shoulder_search = None
             self.shoulder_error = 'active shoulder map unavailable: '+str(exc)
             if self.policy.active or self.native and self.native.policy.owns_maneuver:
-                self.context_changed = True
+                self.mark_context_changed('shoulder map unavailable')
 
     def on_objects(self, msg):
         self.objects, self.objects_receipt = msg, time.monotonic()
@@ -186,9 +255,13 @@ class EmergencyYieldNode(Node):
     def obstacle_regions(self, now):
         self.occupancy_safety = dict(status='WAIT', reason='Fresh occupancy message is unavailable',
             evidence={}, ros_now=now, receipt=time.monotonic())
+        self.occupancy_objects = []
         if not self.fresh(self.objects, self.objects_receipt, now):
             return None
-        regions = []
+        track = self.tracker.estimate(now)
+        ambulance = ((track.x, track.y) if track is not None and track.reliable
+                     and math.isfinite(track.x) and math.isfinite(track.y) else None)
+        regions = []        # per object: list of (x, y, radius) disks
         for obj in self.objects.objects:
             shape = obj.shape
             if shape.type == shape.POLYGON:
@@ -204,15 +277,53 @@ class EmergencyYieldNode(Node):
                     reason='Occupancy input has invalid dimensions or nonfinite predicted positions',
                     evidence=dict(bounding_radius_m=radius))
                 return None
-            # Bounding disk encloses the complete predicted sweep, including between
-            # samples and all orientations; conservative rejection of the whole region.
-            x = sum(p.position.x for p in poses)/len(poses)
-            y = sum(p.position.y for p in poses)/len(poses)
-            radius += max(math.hypot(p.position.x-x,p.position.y-y) for p in poses)
-            regions.append((x,y,radius+self.search_config.boundary_margin_m))
+            # The object's band along each predicted path: overlapping disks of the
+            # object's bounding radius plus margin, at most half a radius apart and
+            # inflated 4 % so the union covers the whole capsule between samples
+            # (2026-11-17: one 18 m disk enclosing a whole predicted path rejected
+            # an approach far from that path). Still time-agnostic, hence conservative.
+            r = radius+self.search_config.boundary_margin_m
+            start_pose = obj.kinematics.initial_pose_with_covariance.pose
+            chains = [[start_pose]+list(path.path) for path in obj.kinematics.predicted_paths] or [[start_pose]]
+            disks = [(start_pose.position.x, start_pose.position.y, r*1.04)]
+            for chain in chains:
+                for a, b in zip(chain, chain[1:]):
+                    ax, ay, bx, by = a.position.x, a.position.y, b.position.x, b.position.y
+                    steps = max(1, math.ceil(math.hypot(bx-ax, by-ay)/(r/2)))
+                    disks.extend((ax+(bx-ax)*k/steps, ay+(by-ay)*k/steps, r*1.04) for k in range(1, steps+1))
+            regions.append(disks)
+            xs = [d[0] for d in disks]; ys = [d[1] for d in disks]
+            start = obj.kinematics.initial_pose_with_covariance.pose.position
+            twist = obj.kinematics.initial_twist_with_covariance.twist.linear
+            self.occupancy_objects.append(dict(
+                label=[c.label for c in obj.classification][:1], x=round(start.x, 2), y=round(start.y, 2),
+                speed_mps=round(math.hypot(twist.x, twist.y), 2), predicted_path_count=len(obj.kinematics.predicted_paths),
+                region=dict(disk_count=len(disks), radius_m=round(r*1.04, 2),
+                            extent=[round(min(xs), 1), round(min(ys), 1), round(max(xs), 1), round(max(ys), 1)]),
+                distance_to_srm_ambulance_m=(round(math.hypot(start.x-ambulance[0], start.y-ambulance[1]), 2)
+                                             if ambulance else None),
+                excluded_as_srm_ambulance=False))
+        # The SRM ambulance is the reason for the yield, not an obstacle to it: its
+        # own predicted path along the ego lane must not reject the approach. Exclude
+        # exactly one object matching the fresh SRM track; none if ambiguous. Safety
+        # against the ambulance itself is the SRM critical distance.
+        excluded = None
+        if self.p['pull_over.exclude_ambulance_from_occupancy'] and ambulance:
+            matches = [i for i, o in enumerate(self.occupancy_objects)
+                       if o['distance_to_srm_ambulance_m'] <= self.p['pull_over.ambulance_object_match_m']]
+            if len(matches) == 1:
+                excluded = matches[0]
+                self.occupancy_objects[excluded]['excluded_as_srm_ambulance'] = True
+        kept = []
+        for i, disks in enumerate(regions):
+            if i == excluded:
+                continue
+            self.occupancy_objects[i]['region']['index_range'] = [len(kept), len(kept)+len(disks)-1]
+            kept.extend(disks)
         self.occupancy_safety.update(status='OK',reason='Fresh occupancy regions constructed',
-                                    evidence=dict(region_count=len(regions)))
-        return regions
+                                    evidence=dict(region_count=len(kept), object_count=len(regions),
+                                                  srm_ambulance_excluded=excluded is not None))
+        return kept
 
     def evaluate_shoulders(self, now, observation):
         self.motion = {}
@@ -223,7 +334,9 @@ class EmergencyYieldNode(Node):
         reason = ''
         if self.shoulder_search is None or time.monotonic()-self.map_receipt > self.p['pull_over.map_timeout_s']:
             reason = 'active_map_or_observer_heartbeat_unavailable'
-        elif not observation.valid or not observation.route_ready:
+        elif not observation.valid or not (observation.route_ready or self.refuge_arrival_expected()):
+            # After arrival in the refuge the route is ARRIVED; passage evidence
+            # still needs relative motion (2026-11-16: stuck waiting otherwise).
             reason = 'fresh_ambulance_localization_and_route_required'
         elif not self.shoulder_limits:
             reason = self.shoulder_error
@@ -239,11 +352,26 @@ class EmergencyYieldNode(Node):
                                             **geometry_status(reasons=['invalid_ego_orientation']))
             else:
                 yaw = math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z))
-                ids = [s.preferred_primitive.id for s in self.route.segments]
-                self.motion = relative_motion(self.shoulder_search, self.tracker.estimate(now),p,yaw,
+                # Arrived: the refuge route ends beside the refuge, so a passing
+                # ambulance soon leaves it. Measure motion along the original route
+                # saved when the pull-over started.
+                route = (self.saved_route if self.refuge_arrival_expected() and self.saved_route is not None
+                         else self.route)
+                ids = [s.preferred_primitive.id for s in route.segments]
+                ego_ref, ego_yaw = p, yaw
+                if route is not self.route:
+                    # The parked ego lies in the refuge, outside every road lanelet:
+                    # measure along the adjoining road lanelet at the ego's station.
+                    # The separation distance stays the true straight-line distance.
+                    road = self.shoulder_search.geometry.lanes.get(
+                        (self.native.policy.candidate or {}).get('road_lanelet_id'))
+                    if road:
+                        x, y, ego_yaw = point_at(road['center'], project(road['center'], p.x, p.y)['station'])
+                        ego_ref = SimpleNamespace(x=x, y=y)
+                self.motion = relative_motion(self.shoulder_search, self.tracker.estimate(now),ego_ref,ego_yaw,
                                               self.ego.twist.twist.linear.x, observation.distance,
                                               route_ids=ids)
-                goal = self.route.goal_pose.position
+                goal = route.goal_pose.position
                 self.shoulder_result = self.shoulder_search.evaluate(ids,
                     (p.x,p.y,yaw,observation.ego_speed), (goal.x,goal.y), self.motion,
                     self.shoulder_limits, self.obstacle_regions(now),
@@ -298,10 +426,16 @@ class EmergencyYieldNode(Node):
             return None
         return gid
 
+    def mark_context_changed(self, reason):
+        """Context change ends the encounter; the reason is kept for diagnostics."""
+        self.context_changed = True
+        if reason not in self.context_change_reasons:
+            self.context_change_reasons = (self.context_change_reasons+[reason])[-5:]
+
     def invalidate_state(self, key):
         self.clear_resume_confirmation()
         if self.policy.active or self.native and self.native.policy.owns_maneuver:
-            self.context_changed = True
+            self.mark_context_changed(f'state invalidated: {key}')
         if key == 'stop':
             self.adapter.invalidate_status()
         else:
@@ -328,6 +462,33 @@ class EmergencyYieldNode(Node):
                 ready = False
         return ready
 
+    def publish_velocity_limit(self, value, startup=False):
+        """Publish (value) or clear (None) this coordinator's velocity limit."""
+        stamp = self.get_clock().now().to_msg()
+        if value is None:
+            self.velocity_clear_pub.publish(VelocityLimitClearCommand(
+                stamp=stamp, command=True, sender=VELOCITY_LIMIT_SENDER))
+        else:
+            self.velocity_limit_pub.publish(VelocityLimit(
+                stamp=stamp, max_velocity=float(value), use_constraints=False, sender=VELOCITY_LIMIT_SENDER))
+        if not startup:
+            self.get_logger().info('approach velocity limit '+('cleared' if value is None else f'{value:.2f} m/s'))
+        self.velocity_limit = value
+
+    def update_velocity_limit(self, allowed):
+        """Limit to Goal Planner's pull_over_velocity while an issued pull-over
+        request is being executed; clear it in every other state."""
+        desired = None
+        f = self.native.policy if self.native else None
+        if (allowed and f is not None and self.p['native_pull_over.approach_velocity_limit_enabled']
+                and f.state in ('REQUESTING_PULL_OVER', 'PULLING_OVER') and f.route_attempted
+                and self.shoulder_limits):
+            outcome = self.native.router.ledger.get(f'{f.session}:pull_over')
+            if outcome is not None and outcome.state in ('pending', 'accepted'):
+                desired = float(self.shoulder_limits['velocity'])
+        if desired != self.velocity_limit:
+            self.publish_velocity_limit(desired)
+
     def clear_resume_confirmation(self):
         self.resume_confirmed = False
         self.resume_binding = ()
@@ -335,6 +496,13 @@ class EmergencyYieldNode(Node):
     def routing_settled(self):
         return self.native is None or (self.native.router.future is None and
             not any(o.state == 'unknown' for o in self.native.router.ledger.values()))
+
+    def auto_legacy_resume(self):
+        """auto_resume_after_pass also releases the in-lane fallback that never
+        changed the route (legacy policy), without operator confirmation; every
+        release check (radius clearance, unchanged route, mode, trajectory) holds."""
+        return bool(self.native and self.p['native_pull_over.auto_resume_after_pass']
+                    and self.legacy_fallback())
 
     def legacy_fallback(self):
         if self.native is None:
@@ -348,7 +516,7 @@ class EmergencyYieldNode(Node):
         self.clear_resume_confirmation()
         now = self.get_clock().now().nanoseconds/1e9
         observation = self.observe(now)
-        eligible = bool(observation.valid and observation.distance > self.policy.c.yield_trigger_distance_m
+        eligible = bool(observation.valid and observation.distance > self.policy.c.yield_release_distance_m
             and self.release_checks_ready and self.adapter.hold_confirmed
             and self.routing_settled() and self.p['execute_actions'] and not self.actions_inhibited
             and self.count_publishers('/v2x/emergency_yield/status') == 1
@@ -368,6 +536,37 @@ class EmergencyYieldNode(Node):
         self.resume_confirmed = response.success
         response.message = ('resume confirmed for this encounter; continuous gates still apply'
             if response.success else 'resume refused: require confirmed clearance, own stop and ready unchanged context')
+        return response
+
+    def clear_failure(self, request, response):
+        """Operator recovery from ERROR / FALLBACK_STOP (RViz panel button).
+
+        Starts the native RECOVERING sequence: restore the original mission if a
+        maneuver changed it, release only the own hold, engage AUTONOMOUS, then
+        NORMAL. Every step is re-checked in the ordinary tick and fails closed."""
+        response.success = False
+        if not self.native:
+            response.message = 'recovery refused: native pull-over disabled'
+            return response
+        if not (self.p['execute_actions'] and not self.p['native_pull_over.dry_run']
+                and not self.actions_inhibited and self.count_publishers('/v2x/emergency_yield/status') == 1):
+            response.message = 'recovery refused: actions disabled, dry-run, inhibited or duplicate coordinator'
+            return response
+        now = self.get_clock().now().nanoseconds/1e9
+        try:
+            accepted, message = self.native.begin_recovery(now, self.observe(now))
+        except (ValueError, KeyError, TypeError, OverflowError, ShapelyError) as exc:
+            accepted, message = False, 'recovery refused: '+str(exc)
+        if accepted:
+            # The operator acknowledged the failure: its sticky context change and
+            # the legacy in-lane decision of that encounter no longer apply.
+            self.context_changed = False
+            self.context_change_reasons = []
+            self.clear_resume_confirmation()
+            legacy = self.policy
+            self.policy = ShoulderYieldDecision(legacy.c, legacy.enabled, legacy.minimum_distance, legacy.fallback)
+        response.success, response.message = accepted, message
+        self.get_logger().info('clear_failure: '+message)
         return response
 
     def prepare_reset(self, request, response):
@@ -392,7 +591,7 @@ class EmergencyYieldNode(Node):
                 self.projection.verify_autoware_info(msg)
             ident = fingerprint(message_to_ordereddict(msg))
             if (self.policy.active or self.native and self.native.policy.owns_maneuver) and self.saved_map_id != ident:
-                self.context_changed = True
+                self.mark_context_changed('map projection metadata changed')
             self.map_id = ident
             self.info = msg
             self.projection_error = ''
@@ -400,7 +599,7 @@ class EmergencyYieldNode(Node):
             self.info = None
             self.projection_error = str(exc)
             if self.policy.active or self.native and self.native.policy.owns_maneuver:
-                self.context_changed = True
+                self.mark_context_changed('map projection metadata invalid')
 
     def on_srm(self, msg):
         try:
@@ -430,7 +629,7 @@ class EmergencyYieldNode(Node):
         if self.route_id is not None and ident != self.route_id:
             self.clear_resume_confirmation()
         if self.policy.active and self.saved_route_id != ident:
-            self.context_changed = True
+            self.mark_context_changed('mission route changed by another source')
         self.route, self.route_id = msg, ident
         if self.native:self.native.on_route()
 
@@ -439,16 +638,37 @@ class EmergencyYieldNode(Node):
             return
         self.mode = msg
         self.mode_receipt = time.monotonic()
-        if (self.policy.active or self.native and self.native.policy.owns_maneuver) and not self.autonomous():
-            self.context_changed = True
+        if ((self.policy.active or self.native and self.native.policy.owns_maneuver) and not self.autonomous()
+                and not self.refuge_arrival_expected()):
+            self.mark_context_changed('operation mode left AUTONOMOUS')
 
     def on_route_state(self, msg):
         if not self.accept_state('route_state'):
             return
         self.route_state = msg
         self.route_state_receipt = time.monotonic()
-        if self.policy.active and msg.state != RouteState.SET:
-            self.context_changed = True
+        if self.policy.active and msg.state != RouteState.SET and not self.refuge_arrival_expected():
+            self.mark_context_changed('route state left SET')
+
+    def refuge_arrival_expected(self):
+        """ARRIVED on the owned refuge route, and the STOP mode Autoware enters on
+        it, are the intended end of a native pull-over, not a context change.
+        The native policy itself requires the full footprint at the refuge goal
+        and fails closed otherwise."""
+        if not self.native:
+            return False
+        f = self.native.policy
+        if f.state == 'RECOVERING':
+            # Operator recovery changes the route and mode on purpose; the policy
+            # checks every step itself.
+            return True
+        if f.arrived and f.state in ('RESTORING_MISSION', 'ENGAGING'):
+            # Automatic resume: the refuge route is cleared/replaced and the ego is
+            # in STOP mode until engaged; the policy checks every step itself.
+            return True
+        return bool(f.state in ('PULLING_OVER', 'WAITING_FOR_AMBULANCE', 'COMPLETED')
+                    and f.owned_route_id
+                    and self.route_state is not None and self.route_state.state == RouteState.ARRIVED)
 
     def on_stop(self, msg):
         if not self.accept_state('stop'):
@@ -462,17 +682,32 @@ class EmergencyYieldNode(Node):
         if self.adapter.seen_status and self.adapter.own_hold and not self.policy.active:
             self.policy.adopt_hold()
             # After a coordinator restart, route ownership context is unknown.
-            self.context_changed = True
+            self.mark_context_changed('own stop hold adopted after a coordinator restart')
 
     def autonomous(self):
         return (self.mode is not None and self.mode.mode == OperationModeState.AUTONOMOUS
                 and self.mode.is_autoware_control_enabled and not self.mode.is_in_transition)
 
     def fresh(self, msg, receipt, now):
-        if msg is None or time.monotonic()-receipt > self.p['input_timeout_s']:
+        if msg is None:
             return False
+        age = time.monotonic()-receipt
         stamp = msg.header.stamp.sec+msg.header.stamp.nanosec/1e9
-        return msg.header.frame_id == 'map' and -.05 <= now-stamp <= self.p['input_timeout_s']
+        result = (age <= self.p['input_timeout_s'] and msg.header.frame_id == 'map' and
+                  -(self.p['future_stamp_tolerance_s']+STAMP_ROUNDING_S) <= now-stamp <= self.p['input_timeout_s'])
+        if not result:
+            self.record_stale_input(msg, now, stamp, age)
+        return result
+
+    def record_stale_input(self, msg, now, stamp, age):
+        """Diagnostics only: why an input was not fresh in this tick."""
+        inputs = getattr(self, 'stale_inputs', None)
+        if inputs is None or len(inputs) >= 8:
+            return
+        finite = lambda v: round(v, 6) if math.isfinite(v) else None
+        inputs.append(dict(type=type(msg).__name__, frame_id=msg.header.frame_id,
+                           ros_now_s=finite(now), stamp_s=finite(stamp), now_minus_stamp_s=finite(now-stamp),
+                           receipt_age_s=finite(age)))
 
     def trajectory_ready(self, now):
         if not self.fresh(self.trajectory, self.trajectory_receipt, now):
@@ -533,7 +768,7 @@ class EmergencyYieldNode(Node):
                                   and not self.adapter.other_sources
                                   and self.adapter.client.service_is_ready()
                                   and self.info is not None and self.routing_settled())
-            o.resume_ready = self.release_checks_ready and self.resume_confirmed
+            o.resume_ready = self.release_checks_ready and (self.resume_confirmed or self.auto_legacy_resume())
             if not self.release_checks_ready:
                 self.clear_resume_confirmation()
             if self.info is None:
@@ -550,7 +785,7 @@ class EmergencyYieldNode(Node):
                 self.last_generation = track.generation
                 self.clear_resume_confirmation()
                 o.resume_ready = False
-            if o.distance <= self.policy.c.yield_trigger_distance_m:
+            if o.distance <= self.policy.c.yield_release_distance_m:
                 self.clear_resume_confirmation()
                 o.resume_ready = False
             o.valid = True
@@ -563,13 +798,17 @@ class EmergencyYieldNode(Node):
         return o
 
     def tick(self):
+        tick_wall = time.monotonic()
+        previous_start = getattr(self, 'tick_wall_start', None)
+        self.tick_wall_start = tick_wall
+        self.stale_inputs = []
         now = self.get_clock().now().nanoseconds/1e9
         if self.last_ros_time is not None and (now < self.last_ros_time or now-self.last_ros_time > 2.):
             self.tracker.reset('ROS clock discontinuity')
             self.policy.trigger_since = self.policy.pass_since = self.policy.stopped_since = None
             self.clear_resume_confirmation()
             if self.policy.active or self.native and self.native.policy.owns_maneuver:
-                self.context_changed = True
+                self.mark_context_changed(f'ROS clock discontinuity ({now-self.last_ros_time:+.2f} s between ticks)')
         self.last_ros_time = now
         observation = self.observe(now)
         was_active = self.policy.active
@@ -620,7 +859,23 @@ class EmergencyYieldNode(Node):
                         self.saved_route_id, self.saved_map_id = self.route_id, self.map_id
                     if self.policy.resumed:
                         self.native.policy.transition('COMPLETED', 'legacy fallback completed on unchanged mission', time.monotonic())
-                if action == 'release_stop' and not (self.resume_confirmed and observation.resume_ready):
+                # Arrival in the refuge: the route is ARRIVED and Autoware is in STOP
+                # mode, so releasing the own hold cannot move the ego; the operator
+                # restores the original mission and engages. Re-checked every tick.
+                arrived_release = bool(self.native.policy.arrived and self.mode is not None
+                    and self.mode.mode != OperationModeState.AUTONOMOUS and (
+                        (self.native.policy.state == 'COMPLETED' and self.route_state is not None
+                         and self.route_state.state == RouteState.ARRIVED)
+                        # Automatic resume releases before engaging; STOP mode holds the ego.
+                        or self.native.policy.state == 'ENGAGING'))
+                # In-lane automatic resume (auto_resume_after_pass): the policy has
+                # restored and verified the original mission and plan before this release.
+                arrived_release |= bool(self.native.policy.state == 'ENGAGING' and self.native.policy.inlane_resume
+                                        and self.p['native_pull_over.auto_resume_after_pass'])
+                # Operator recovery: the policy verified route, standstill and plan.
+                arrived_release |= self.native.policy.state == 'RECOVERING'
+                if action == 'release_stop' and not arrived_release and not (
+                        (self.resume_confirmed or self.auto_legacy_resume()) and observation.resume_ready):
                     self.clear_resume_confirmation()
                     action = 'request_stop'
                 if allowed and action in ('request_stop', 'release_stop'):
@@ -629,9 +884,11 @@ class EmergencyYieldNode(Node):
                 self.native.policy.fail('native observation/intent rejected: '+str(exc), time.monotonic(), True)
                 action = 'request_stop'
                 if allowed:self.adapter.request(True)
+        self.update_velocity_limit(allowed if self.native else False)
         status = dict(state=self.policy.state, station_id=self.p['station_id'],
                       decision_policy='distance_only',
                       yield_radius_m=self.policy.c.yield_trigger_distance_m,
+                      yield_release_radius_m=self.policy.c.yield_release_distance_m,
                       inside_yield_radius=(observation.distance <= self.policy.c.yield_trigger_distance_m)
                           if observation.valid else None,
                       autonomous=observation.autonomous, route_ready=observation.route_ready,
@@ -670,7 +927,7 @@ class EmergencyYieldNode(Node):
                           and not self.policy.active else 'in_lane_stop'),
                       shoulder_candidate_count=len(self.shoulder_result.get('candidates', [])),
                       selected_shoulder_candidate=self.shoulder_result.get('selected'),
-                      shoulder_search=self.shoulder_result, relative_motion=self.motion,
+                      shoulder_search=self.shoulder_result, relative_motion=motion_status(self.motion),
                       planning_available=False, planning_result='not_requested',
                       planning_blocker=PLANNING_BLOCKER,
                       fallback_reason=self.policy.fallback_reason)
@@ -682,6 +939,11 @@ class EmergencyYieldNode(Node):
                           closing_speed_mps=self.motion.get('closing_speed_mps'),
                           tta_s=self.motion.get('conflict_time_s'),
                           decision_policy='distance_with_optional_shoulder_screening')
+        status.update(approach_velocity_limit_mps=self.velocity_limit,
+                      occupancy_objects=list(getattr(self, 'occupancy_objects', [])))
+        status.update(native_execution=dict(
+            requested=native_execution_requested(self.p), simulation_clock=self.simulation_clock,
+            unverified_capabilities=[name for name, _ in native_execution_blockers()]))
         if self.native:
             native_status = self.native.status()
             status.update(native_pull_over=native_status,state=native_status['state'],reason=native_status['reason'],
@@ -697,7 +959,13 @@ class EmergencyYieldNode(Node):
         for key in ('shoulder_search', 'selected_shoulder_candidate', 'native_pull_over'):
             if key in status:
                 status[key] = legacy_payload(status[key])
+        status['timing'] = dict(
+            ros_now_s=now if math.isfinite(now) else None,
+            since_previous_tick_s=None if previous_start is None else round(tick_wall-previous_start, 6),
+            previous_tick_duration_s=getattr(self, 'tick_duration_s', None),
+            stale_inputs=self.stale_inputs)
         self.status_pub.publish(String(data=json.dumps(status, allow_nan=False)))
+        self.tick_duration_s = round(time.monotonic()-tick_wall, 6)
         log = (status['state'], status['reason'], status['error'])
         if log != self.last_log:
             self.get_logger().info(status['state'] + ': ' + status['reason'] + ('; '+status['error'] if status['error'] else ''))

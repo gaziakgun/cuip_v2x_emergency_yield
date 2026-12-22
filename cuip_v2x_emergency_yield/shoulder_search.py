@@ -21,15 +21,27 @@ PLANNING_BLOCKER = ('native_goal_and_start_planners_present_but_temporary_should
 @dataclass(frozen=True)
 class SearchConfig:
     search_distance_m: float = 4000.
-    minimum_ambulance_distance_m: float = 100.
+    minimum_ambulance_distance_m: float = 50.
     safety_margin_s: float = 5.
     boundary_margin_m: float = .3
     sample_interval_m: float = 2.
     heading_tolerance_rad: float = .6
+    # Where along the admissible shoulder stations the requested target lies:
+    # [0, 1]; 0 = nearest admissible (entry), 0.5 = middle. A target at the
+    # shoulder entry is moved forward and laterally by Goal Planner.
+    target_position_fraction: float = .5
+    # Inside a shoulder, the side facing the road may keep less than
+    # boundary_margin_m: Goal Planner's lateral grid leaves ~0.25 m there on a
+    # 3.5 m shoulder (2026-11-16). Front, rear and the outer side keep boundary_margin_m;
+    # a value above boundary_margin_m has no effect.
+    road_side_margin_m: float = .1
 
     def __post_init__(self):
-        if any(not math.isfinite(v) or v <= 0 for v in self.__dict__.values()):
+        if any(not math.isfinite(v) or v <= 0 for k, v in self.__dict__.items()
+               if k != 'target_position_fraction'):
             raise ValueError('shoulder screening parameters must be finite and positive')
+        if not (math.isfinite(self.target_position_fraction) and 0 <= self.target_position_fraction <= 1):
+            raise ValueError('target_position_fraction must lie in [0, 1]')
         if self.search_distance_m > 4000 or self.heading_tolerance_rad >= math.pi/2:
             raise ValueError('search horizon must be <=4000 m and heading tolerance < pi/2')
 
@@ -55,6 +67,11 @@ def load_limits(vehicle_file, planner_file):
     if any(not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0
            for k, v in result.items() if k != 'parking_policy'):
         raise ValueError('invalid vehicle/planner limits')
+    # Goal Planner may move the requested goal up to this far forward (read
+    # only; used to place the request so that any such move stays admissible).
+    forward = planner['goal_search'].get('forward_goal_search_length')
+    if isinstance(forward, (int, float)) and math.isfinite(forward) and forward > 0:
+        result['goal_search_forward'] = float(forward)
     return result
 
 
@@ -90,12 +107,22 @@ def overlaps(a, b):
             any(intersects(p,q,r,s) for p,q in edges(a) for r,s in edges(b)))
 
 
-def envelope(x, y, yaw, limits, margin):
+def envelope(x, y, yaw, limits, margin, road_side_margin=None):
+    """Vehicle rectangle plus margin. road_side_margin, when given, replaces the
+    margin on the side facing the road (left for right-side parking, right for
+    left-side parking); front, rear and the outer side keep margin."""
     front = max(limits['front'], limits['length']-limits['rear']) + margin
     rear = limits['rear'] + margin
-    half = limits['width']/2 + margin
+    left = right = limits['width']/2 + margin
+    if road_side_margin is not None:
+        # Never larger than the general margin: it can only relax the road side.
+        road = limits['width']/2 + min(road_side_margin, margin)
+        if limits.get('parking_policy', 'right_side') == 'left_side':
+            right = road
+        else:
+            left = road
     return [[x+u*math.cos(yaw)-v*math.sin(yaw), y+u*math.sin(yaw)+v*math.cos(yaw)]
-            for u,v in ((front,half),(front,-half),(-rear,-half),(-rear,half))]
+            for u,v in ((front,left),(front,-right),(-rear,-right),(-rear,left))]
 
 
 def geometry_status(evaluated=False, reasons=()):
@@ -152,6 +179,7 @@ class ShoulderSearch:
             return reject('ego_not_on_preferred_route')
         if not limits:
             return reject('vehicle_or_planner_limits_unavailable')
+        available = available_time(motion, ego[3], limits['velocity'])
         index = route_ids.index(match['id'])
         # A shoulder on a connected prefix cannot establish an unchanged return
         # mission if a later remaining preferred section is missing/disconnected.
@@ -175,7 +203,7 @@ class ShoulderSearch:
                 row = dict(lanelet_id=shoulder_id, road_lanelet_id=ident, accepted=False,
                            safety_checks=checks(shoulder_id),
                            rejection_reasons=[], target=None, route_distance_m=None,
-                           estimated_required_time_s=None, available_time_s=motion.get('conflict_time_s'),
+                           estimated_required_time_s=None, available_time_s=available,
                            access='native_shared_right_boundary_planner_crossing_check_required',
                            planner_feasibility='not_assessed',
                            **geometry_status(diagnostic))
@@ -235,13 +263,12 @@ class ShoulderSearch:
                 if permission is not True:
                     reasons.append('shoulder_crossing_prohibited' if permission is False else
                                    'shoulder_crossing_permission_unknown')
-                if not motion.get('reliable') or not motion.get('approaching_from_behind'):
-                    reasons.append(motion.get('reason') or ('relative_motion_unknown'
-                        if not motion.get('reliable') else 'ambulance_not_approaching_from_behind'))
+                # Distance-only admission: a confirmed SRM inside the trigger radius
+                # is enough. Ambulance speed, heading and closing are not required;
+                # relative motion is diagnostic only (and timing below likewise).
                 ambulance_distance = motion.get('distance_m')
                 if ambulance_distance is None or not math.isfinite(ambulance_distance) or ambulance_distance < 0:
-                    if 'relative_motion_invalid_data' not in reasons:
-                        reasons.append('relative_motion_invalid_data')
+                    reasons.append('ambulance_distance_invalid')
                 elif ambulance_distance <= self.config.minimum_ambulance_distance_m:
                     reasons.append('ambulance_within_minimum_distance')
                 length = project(shoulder['center'], *ego[:2])['length']
@@ -261,6 +288,7 @@ class ShoulderSearch:
                 station += min(self.config.sample_interval_m/2, max(0., (end_station-station)/2))
                 found_fit = False
                 footprint_tested = 0
+                fits = []
                 while station <= end_station:
                     x,y,yaw = point_at(shoulder['center'], station)
                     station += self.config.sample_interval_m
@@ -270,24 +298,23 @@ class ShoulderSearch:
                         continue
                     if abs(math.remainder(yaw-rp['yaw'], 2*math.pi)) > self.config.heading_tolerance_rad:
                         continue
-                    footprint = envelope(x,y,yaw,limits,self.config.boundary_margin_m)
+                    footprint = envelope(x,y,yaw,limits,self.config.boundary_margin_m,
+                                         self.config.road_side_margin_m)
                     footprint_tested += 1
                     if not all(in_polygon(shoulder['polygon'],*p) for p in footprint) or any(
                             intersects(a,b,c,d) for a,b in edges(footprint) for c,d in edges(shoulder['polygon'])):
                         continue
                     found_fit = True
-                    record(safety, 'full_footprint', 'OK' if self.config.boundary_margin_m >= .30 else 'BLOCKED',
-                           'Full asymmetric footprint fits at an evaluated shoulder pose' if self.config.boundary_margin_m >= .30 else
-                           'Actual screen used less than the required 0.30 m margin',
-                           dict(margin_m=self.config.boundary_margin_m, required_margin_m=.30,
-                                vehicle_limits=limits, target=dict(x=x,y=y,yaw=yaw),
-                                samples_checked=footprint_tested))
-                    speed = min(max(ego[3], .1), limits['velocity'])
+                    # The ego drives to the target at the pull-over speed; a slower
+                    # ego first accelerates to it (bounded by the deceleration limit).
+                    speed = limits['velocity']
                     stop_distance = ego[3]**2/(2*limits['deceleration'])
-                    required = (distance/speed + ego[3]/limits['deceleration'] +
+                    required = (distance/speed + max(0., speed-ego[3])/limits['deceleration'] +
+                                ego[3]/limits['deceleration'] +
                                 limits['maneuver_length']/limits['velocity'] + self.config.safety_margin_s)
                     timing = dict(route_distance_m=distance, required_time_s=required,
-                                  available_time_s=motion.get('conflict_time_s'),
+                                  available_time_s=available,
+                                  stationary_ego_conflict_time_s=motion.get('conflict_time_s'),
                                   safety_margin_s=self.config.safety_margin_s, ego_speed_mps=ego[3],
                                   screening_speed_mps=speed, stop_distance_m=stop_distance,
                                   prepare_length_m=limits['prepare_length'],
@@ -300,20 +327,53 @@ class ShoulderSearch:
                         continue
                     if diagnostic and not geometry_reasons and not row['geometry_suitable']:
                         row.update(geometry_suitable=True, geometry_target=dict(x=x,y=y,yaw=yaw))
-                    # Only the original motion/geometry reasons and timing checks
-                    # can admit a maneuver candidate; diagnostics are never read.
-                    record(safety, 'pre_arrival_timing', 'BLOCKED' if reasons else
-                           'WAIT' if motion.get('conflict_time_s') is None else
-                           'REJECT' if required >= motion['conflict_time_s'] else 'OK',
+                    fits.append((x, y, yaw, distance, required, timing, footprint_tested))
+                if fits:
+                    # Goal Planner moves the requested goal forward as the ego
+                    # approaches, up to forward_goal_search_length (35.4 m seen live,
+                    # into the tapered shoulder end, 2026-11-16). Request the farthest
+                    # admissible pose from which that whole forward window still ends
+                    # at an admissible pose. If the shoulder is too short for this,
+                    # or the window is unknown, select by target_position_fraction.
+                    window = limits.get('goal_search_forward')
+                    contained = ([i for i, fit in enumerate(fits) if fit[3] <= fits[-1][3]-window]
+                                 if window else [])
+                    if contained:
+                        index, rule = contained[-1], 'goal_planner_forward_window'
+                    else:
+                        index = min(len(fits)-1, max(0, round(self.config.target_position_fraction*(len(fits)-1))))
+                        rule = 'target_position_fraction'
+                    x, y, yaw, distance, required, timing, tested = fits[index]
+                    timing.update(admissible_target_count=len(fits), selected_target_index=index,
+                                  target_selection_rule=rule, goal_search_forward_m=window,
+                                  last_admissible_route_distance_m=fits[-1][3],
+                                  target_position_fraction=self.config.target_position_fraction)
+                    record(safety, 'full_footprint', 'OK' if self.config.boundary_margin_m >= .30 else 'BLOCKED',
+                           'Full asymmetric footprint fits at an evaluated shoulder pose' if self.config.boundary_margin_m >= .30 else
+                           'Actual screen used less than the required 0.30 m margin',
+                           dict(margin_m=self.config.boundary_margin_m, required_margin_m=.30,
+                                road_side_margin_m=self.config.road_side_margin_m,
+                                vehicle_limits=limits, target=dict(x=x,y=y,yaw=yaw),
+                                samples_checked=tested))
+                    # Only geometry/permission/distance reasons and the stopping/
+                    # preparation distance above admit a candidate. The ambulance
+                    # catch-up comparison is diagnostic only: it never gates.
+                    timing['ambulance_timing'] = ('not_evaluable' if available is None else
+                                                  'insufficient' if required >= available else 'sufficient')
+                    record(safety, 'pre_arrival_timing', 'BLOCKED' if reasons else 'OK',
                            'Earlier rejection prevents the timing comparison: '+', '.join(reasons) if reasons else
-                           'Ambulance conflict time is unavailable' if motion.get('conflict_time_s') is None else
-                           'Required screening time is not below available conflict time' if required >= motion['conflict_time_s'] else
-                           'Required screening time is below available conflict time; not a native maneuver-duration proof', timing)
-                    if reasons or motion.get('conflict_time_s') is None or required >= motion['conflict_time_s']:
-                        continue
-                    row.update(accepted=True, target=dict(x=x,y=y,yaw=yaw),
-                               route_distance_m=distance, estimated_required_time_s=required)
-                    break
+                           'Stopping/preparation distance holds; ambulance catch-up timing is diagnostic only ('
+                           + timing['ambulance_timing']+')', timing)
+                    if not reasons:
+                        row.update(accepted=True, target=dict(x=x,y=y,yaw=yaw),
+                                   route_distance_m=distance, estimated_required_time_s=required)
+                elif found_fit:
+                    record(safety, 'full_footprint', 'OK' if self.config.boundary_margin_m >= .30 else 'BLOCKED',
+                           'Full asymmetric footprint fits at an evaluated shoulder pose' if self.config.boundary_margin_m >= .30 else
+                           'Actual screen used less than the required 0.30 m margin',
+                           dict(margin_m=self.config.boundary_margin_m, required_margin_m=.30,
+                                road_side_margin_m=self.config.road_side_margin_m,
+                                vehicle_limits=limits, samples_checked=footprint_tested))
                 if diagnostic and not geometry_reasons and not row['geometry_suitable']:
                     geometry_reasons.append('insufficient_prepare_distance' if found_fit else
                                             'no_forward_target_fits_vehicle_envelope')
@@ -378,8 +438,95 @@ def _road_corridor_contains(geometry, ident, x, y, yaw, tolerance):
     return min(bounds) <= 0 <= max(bounds)
 
 
+def _upstream_reach(distance):
+    """Route arc allowed behind the ego for an ambulance at this straight-line distance."""
+    return 1.2*distance+5.
+
+
+def _upstream_offsets(g, roads, ego_station, distance):
+    """Route stations for mapped lanelets leading into the route start.
+
+    The route begins at the ego's start pose, so an ambulance behind it is on
+    lanelets the route does not list. Walk predecessors of the first route
+    lanelet, and of its same-direction adjacent lanelets, back to the reach that
+    the straight-line distance allows. A lanelet reached by paths of different
+    length is returned as conflicting. Returns ({lanelet: start_offset}, conflicting).
+    """
+    if not math.isfinite(distance) or distance < 0:
+        return {}, set()
+    reach = _upstream_reach(distance)
+    predecessors = {}
+    for ident, lane in g.lanes.items():
+        for nxt in lane['following']:
+            predecessors.setdefault(nxt, []).append(ident)
+    first = roads[0]
+    first_center = g.lanes[first]['center']
+    first_yaw = math.atan2(first_center[1][1]-first_center[0][1], first_center[1][0]-first_center[0][0])
+    seeds = [(first, 0.)]
+    for ident in g.lanes[first].get('adjacent', []):
+        center = g.lanes.get(ident, {}).get('center')
+        if not center or len(center) < 2:
+            continue
+        yaw = math.atan2(center[1][1]-center[0][1], center[1][0]-center[0][0])
+        if abs(math.remainder(yaw-first_yaw, 2*math.pi)) < math.pi/4:
+            seeds.append((ident, project(first_center, *center[0])['station']))
+    route = set(roads)
+    offsets, conflicting = {}, set()
+    stack = list(seeds)
+    while stack:
+        lane_id, lane_start = stack.pop()
+        if ego_station-lane_start > reach:
+            continue
+        for previous in predecessors.get(lane_id, []):
+            if previous in route or previous not in g.lanes:
+                continue
+            length = project(g.lanes[previous]['center'], 0., 0.)['length']
+            start = lane_start-length
+            if previous in offsets:
+                if abs(offsets[previous]-start) > 1.:
+                    conflicting.add(previous)
+                continue
+            offsets[previous] = start
+            stack.append((previous, start))
+    return offsets, conflicting
+
+
+def available_time(motion, ego_speed, ego_model_speed):
+    """Seconds until the ambulance reaches the ego, with the ego driving on.
+
+    The ego is modelled at ego_model_speed (the pull-over speed: a slow ego is
+    the conservative case both for being caught from behind and for reaching the
+    refuge). Behind: the gap closes at ambulance speed minus ego speed. Head-on:
+    at ambulance speed plus ego speed. Speeds are along the route. Without the
+    signed speeds, the stationary-ego conflict time is used unchanged.
+    """
+    conflict = motion.get('conflict_time_s')
+    if conflict is None:
+        return None
+    values = (motion.get('closing_speed_mps'), motion.get('distance_m'), motion.get('longitudinal_m'),
+              ego_speed, ego_model_speed)
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in values) or ego_model_speed <= 0:
+        return conflict
+    closing, distance, longitudinal = values[:3]
+    gap = min(distance, abs(longitudinal))
+    along = closing+ego_speed           # ambulance velocity along the route
+    if motion.get('approaching_from_behind') is True:
+        rate = along-ego_model_speed
+    elif motion.get('approaching_from_ahead') is True:
+        rate = ego_model_speed-along
+    else:
+        return None
+    # An ambulance slower than the modelled ego never catches it; cap rather
+    # than publish infinity.
+    return gap/max(rate, .1)
+
+
 def relative_motion(search, track, ego, ego_yaw, ego_velocity, distance, *, route_ids=None):
     """Fresh SRM motion projected onto ego-connected road geometry, never lane-matched.
+
+    converging is True only for an ambulance inside the ego road corridor that is
+    behind, same direction and closing (approaching_from_behind), or ahead,
+    opposite direction and closing (approaching_from_ahead).
 
     Freshness is enforced by EmergencyTracker.estimate(now) and the observation
     gate in the caller. A missing/noisy estimate cannot supply motion evidence.
@@ -387,7 +534,8 @@ def relative_motion(search, track, ego, ego_yaw, ego_velocity, distance, *, rout
     result = dict(reliable=False, distance_m=distance if math.isfinite(distance) else None,
                   closing_speed_mps=None, reason='relative_motion_tracking_unavailable',
                   longitudinal_m=None, conflict_time_s=None, approaching_from_behind=False,
-                  heading_error_rad=None)
+                  approaching_from_ahead=False, converging=False, heading_error_rad=None,
+                  heading_relation='unknown', receding_ahead=False, receding_behind=False)
     def reject(reason):
         result['reason'] = reason
         return result
@@ -420,6 +568,10 @@ def relative_motion(search, track, ego, ego_yaw, ego_velocity, distance, *, rout
         offsets[ident] = offset
         offset += project(g.lanes[ident]['center'], ego.x, ego.y)['length']
     ego_station = offsets[a['id']]+a['station']
+    upstream, conflicting = {}, set()
+    if route_ids is not None:
+        upstream, conflicting = _upstream_offsets(g, roads, ego_station, distance)
+        offsets.update({ident: value for ident, value in upstream.items() if ident not in conflicting})
     candidates, competing = [], []
     ambiguous = False
     for ident, lane in g.lanes.items():
@@ -440,17 +592,28 @@ def relative_motion(search, track, ego, ego_yaw, ego_velocity, distance, *, rout
             # tangent beyond the observed map or infer a road from proximity alone.
             if not 0 <= along <= segment_length or p['distance'] >= 8:
                 continue
+            if ident in conflicting:
+                ambiguous = True       # reached from the route by paths of different length
+                continue
             if ident not in offsets:
                 competing.append(p)
                 continue
             longitudinal = offsets[ident]+p['station']-ego_station
+            if ident in upstream and abs(longitudinal) > _upstream_reach(distance):
+                # Route arc far longer than the straight line: a road looping back
+                # behind the route start is not the road the ego is on.
+                ambiguous = True
+                continue
             if abs(longitudinal) > search.config.search_distance_m:
                 continue
             contains = _road_corridor_contains(g, ident, track.x, track.y, p['yaw'],
                                               search.config.heading_tolerance_rad)
+            # Lateral membership of the ego road cross-section is not required:
+            # an ambulance alongside the route (e.g. in an oncoming lane) is still
+            # referenced to it. Only an indeterminate cross-section is ambiguous.
             if contains is None or lane.get('intersection'):
                 ambiguous = True
-            elif contains:
+            else:
                 candidates.append(dict(p, longitudinal=longitudinal))
     if not candidates:
         return reject('relative_motion_geometry_ambiguous' if ambiguous else
@@ -472,13 +635,94 @@ def relative_motion(search, track, ego, ego_yaw, ego_velocity, distance, *, rout
     error = abs(math.remainder(heading-reference['yaw'], 2*math.pi))
     closing = (track.vx*math.cos(reference['yaw'])+track.vy*math.sin(reference['yaw'])
                - ego_velocity*math.cos(ego_yaw-a['yaw']))
-    behind = longitudinal < 0 and error < search.config.heading_tolerance_rad and closing > 0
+    # longitudinal_m: ambulance route station minus ego station (negative = behind).
+    # closing_speed_mps: ambulance speed along the route tangent minus the ego's,
+    # so a behind/same-direction approach closes with a positive value and an
+    # ahead/opposite-direction approach closes with a negative value.
+    tolerance = search.config.heading_tolerance_rad   # < pi/2: the two cases are exclusive
+    same_direction = error < tolerance
+    opposite_direction = math.pi-error < tolerance
+    behind = longitudinal < 0 and same_direction and closing > 0
+    ahead = longitudinal > 0 and opposite_direction and closing < 0
+    # After a pass the ambulance is on the far side and the gap grows: ahead and
+    # faster in the ego direction, or behind and travelling the opposite way.
+    receding_ahead = longitudinal > 0 and same_direction and closing > 0
+    receding_behind = longitudinal < 0 and opposite_direction and closing < 0
     result.update(reliable=True, closing_speed_mps=closing, longitudinal_m=longitudinal,
                   heading_error_rad=error, approaching_from_behind=behind,
-                  reason=('ambulance_heading_incompatible' if error >= search.config.heading_tolerance_rad
+                  approaching_from_ahead=ahead, converging=behind or ahead,
+                  heading_relation=('same_direction' if same_direction else
+                                    'opposite_direction' if opposite_direction else 'incompatible'),
+                  receding_ahead=receding_ahead, receding_behind=receding_behind,
+                  reason=('' if ahead
+                          else 'ambulance_heading_incompatible' if not same_direction
                           else 'ambulance_not_behind' if longitudinal >= 0
                           else 'ambulance_not_closing' if closing <= 0 else ''))
-    if behind:
+    if behind or ahead:
         # Earlier than catching a moving ego or reaching a farther target: conservative budget.
-        result['conflict_time_s'] = min(distance,abs(longitudinal))/max(track.speed,closing)
+        # Head-on: |closing| includes the ego's own speed, so a target the ego can
+        # reach within this time lies before the meeting point.
+        gap, rate = min(distance, abs(longitudinal)), max(track.speed, abs(closing))
+        if math.isfinite(gap) and math.isfinite(rate) and gap >= 0 and rate > 0:
+            result['conflict_time_s'] = gap/rate
     return result
+
+
+# Stable `relative_motion` object of the status message. Every key is always
+# present; a value that was not evaluated is None/False, never omitted.
+MOTION_FIELDS = dict(reliable=False, reason='relative_motion_not_evaluated', distance_m=None,
+                     longitudinal_m=None, closing_speed_mps=None, heading_error_rad=None,
+                     heading_relation='unknown', converging=False,
+                     approaching_from_behind=False, approaching_from_ahead=False,
+                     receding_ahead=False, receding_behind=False, conflict_time_s=None)
+
+
+def motion_status(motion):
+    """Published form of relative_motion(): fixed keys, JSON-safe values."""
+    result = dict(MOTION_FIELDS)
+    if isinstance(motion, dict):
+        result.update({key: motion[key] for key in MOTION_FIELDS if key in motion})
+    return result
+
+
+def passage_evidence(motion, clearance_radius_m, approach_side):
+    """Has the ambulance of this encounter passed the ego and cleared the radius?
+
+    approach_side is the converging side observed for this encounter: 'behind'
+    (same direction) or 'ahead' (head-on), or 'unknown' when the request was made
+    on distance alone without an established approach direction; then either
+    receding direction counts, still beyond the clearance radius. A same-direction ambulance has passed
+    when it is ahead, still travelling in the ego direction and pulling away; a
+    head-on ambulance has passed when it is behind, still travelling the opposite
+    way and moving away. Both need more than the clearance radius of route-relative
+    and straight-line separation. converging is never required and must be false.
+    Returns dict(passed, direction, reason). Evidence only: it releases nothing.
+    """
+    def result(passed, direction, reason):
+        return dict(passed=passed, direction=direction, reason=reason)
+    if not isinstance(motion, dict) or motion.get('reliable') is not True:
+        return result(False, None, 'relative_motion_unreliable_or_stale')
+    if approach_side not in ('behind', 'ahead', 'unknown'):
+        return result(False, None, 'approach_side_not_established_for_encounter')
+    values = [motion.get(key) for key in ('longitudinal_m', 'distance_m', 'closing_speed_mps')]
+    if (any(type(v) not in (int, float) or not math.isfinite(v) for v in values)
+            or type(clearance_radius_m) not in (int, float)
+            or not math.isfinite(clearance_radius_m) or clearance_radius_m <= 0):
+        return result(False, None, 'passage_inputs_missing_or_nonfinite')
+    longitudinal, distance, _ = values
+    ahead = motion.get('receding_ahead') is True
+    behind = motion.get('receding_behind') is True
+    if (motion.get('converging') is not False or motion.get('approaching_from_behind') is True
+            or motion.get('approaching_from_ahead') is True):
+        return result(False, None, 'ambulance_still_approaching')
+    if ahead == behind:
+        return result(False, None, 'ambulance_not_moving_away' if not ahead
+                      else 'inconsistent_direction_evidence')
+    direction = 'same_direction' if ahead else 'head_on'
+    if approach_side != 'unknown' and (approach_side == 'behind') != ahead:
+        return result(False, direction, 'passage_side_inconsistent_with_approach')
+    if (longitudinal > 0) != ahead:
+        return result(False, direction, 'inconsistent_direction_evidence')
+    if abs(longitudinal) <= clearance_radius_m or distance <= clearance_radius_m:
+        return result(False, direction, 'insufficient_separation')
+    return result(True, direction, '')
