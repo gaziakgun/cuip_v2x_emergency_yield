@@ -356,3 +356,15 @@ def test_can_rx_without_akit_frames_reports_the_raw_frame_ids(tmp_path):
 def test_no_can_rx_recorded_means_can_cmd_none(tmp_path):
     out, _, _ = run(tmp_path, series('B2'))
     assert out['runs'][0]['can_cmd'] is None
+
+
+def test_can_rx_summary_ends_at_the_takeover(tmp_path):
+    # After B raptor_dbw_can sends zeroed frames (open loop): they must not enter the run's command summary.
+    s = with_can_rx(series('B3'))
+    t_take = RA.analyze(series('B3'))['runs'][0]['_t']['takeover']
+    s['can_rx'] = [row if row[0] < t_take else (row[0],) + RA.encode_akit(
+        RA.AKIT_MESSAGES[row[1]][0], {}) + (True,) for row in s['can_rx']]
+    out, _, _ = run(tmp_path, s)
+    c = out['runs'][0]['can_cmd']
+    assert c['brake_req_types'] == ['vehicle closed loop (speed mode)'] and c['decel_limit_in_frame'] is True
+    assert c['window_s'][1] == pytest.approx(out['runs'][0]['takeover_s'], abs=.01)

@@ -30,7 +30,7 @@ source removed after it was placed) or at the next arm / the end of the bag. Per
                       PosJerkLim, RoadSlope) and AKit_BrakeRequest (0x2F04, extended: AKit_BrakeCtrlReqType,
                       AKit_SpeedModeDecelLim, AKit_SpeedModeNegJerkLim, BrakePedalReq); gate 0 -> stop summaries, the
                       values beside the gate target at the request / target drop / gate 0 / onset / stop, and the frame
-                      IDs seen (raw, so an unknown layout still shows which IDs carry commands)
+                      IDs seen (summaries: gate 0 -> the stop, or the takeover if that comes first) (raw, so an unknown layout still shows which IDs carry commands)
   takeover_s          stop request -> first Raptor report enabled false (B), and the operation mode leaving AUTONOMOUS
 
 PASS per run (H2B_SESSION_COMMANDS.md): decel onset <= 2.0 s after gate 0; stop within 15 m of the stop request;
@@ -526,7 +526,9 @@ def analyze_run(s, t_arm, t_end, t_r1, source=SOURCE):
         failures.append(f'stopped {r["stop_distance_m"]:.1f} m after the stop request > {PASS_STOP_M:g} m')
     if r['hold_motion_m'] is not None and r['hold_motion_m'] > PASS_HOLD_M:
         failures.append(f'moved {r["hold_motion_m"]:.2f} m while held > {PASS_HOLD_M:g} m')
-    r['can_cmd'] = can_cmd_report(s, t_req, t_drop, t_gate0, onset, t_stop, t_end, lo, hi)
+    # The CAN summary covers what the system commanded: gate 0 -> the stop, or the takeover / disengagement first
+    # (after B, raptor_dbw_can sends zeroed frames, open loop).
+    r['can_cmd'] = can_cmd_report(s, t_req, t_drop, t_gate0, onset, t_stop, t_end, lo, min(hi, t_system_end))
     r['failures'] = failures
     r['verdict'] = 'PASS' if not failures else 'FAIL'
     r['_t'] = dict(req=t_req, gate0=t_gate0, onset=onset, stop=t_stop, takeover=t_takeover, r1=t_r1, inject=inject)
@@ -554,7 +556,7 @@ def can_cmd_report(s, t_req, t_drop, t_gate0, onset, t_stop, t_end, lo, hi):
         ids[k] = ids.get(k, 0) + 1
     acc = [row for row in s.get('akit_accel') or [] if lo <= row[0] <= hi]
     brk = [row for row in s.get('akit_brake') or [] if lo <= row[0] <= hi]
-    out = dict(frame_ids=dict(sorted(ids.items())), samples=dict(AKit_AccelPdlRequest=len(acc), AKit_BrakeRequest=len(brk)),
+    out = dict(window_s=[round(lo - t_req, 3), round(hi - t_req, 3)], frame_ids=dict(sorted(ids.items())), samples=dict(AKit_AccelPdlRequest=len(acc), AKit_BrakeRequest=len(brk)),
                AKit_AccelPdlRequest=field_summary(acc) or None, AKit_BrakeRequest=field_summary(brk) or None)
     out['accel_req_types'] = sorted({REQ_TYPES.get(int(f['AKit_AccelReqType']), str(f['AKit_AccelReqType']))
                                      for _, f in acc}) or None
