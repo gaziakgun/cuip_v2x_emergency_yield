@@ -14,6 +14,9 @@ std_srvs and diagnostic_msgs.
   situation (its heartbeat is fresh, reports its OWN stop confirmed, and the command
   gate shows the yield node's source, for ``watchdog.adopt_hold_s``), or the operator
   runs ``reset_stop`` (which calls ``~/reset`` here). No timeout.
+- Pull-over phases (pulling_over / on_shoulder / returning): the same stop and hold
+  in place; the supervisor never drives the ego back to the lane (the Autoware route
+  is the temporary refuge route then). The alarm names the operator recovery.
 - ``execute_actions`` false: alarm and diagnostics only, never a stop request.
 - A supervisor restart finds its own source in the command gate and keeps holding.
 
@@ -25,7 +28,7 @@ import json
 import math
 import time
 
-from .heartbeat import PROTECTIVE, WATCHDOG_DEFAULTS, WATCHDOG_SOURCE, YIELD_SOURCE, decode
+from .heartbeat import PROTECTIVE, PULLOVER_MODES, WATCHDOG_DEFAULTS, WATCHDOG_SOURCE, YIELD_SOURCE, decode
 
 OK, WARN, ERROR = 0, 1, 2
 LEVEL_NAMES = {OK: 'OK', WARN: 'WARN', ERROR: 'ERROR'}
@@ -54,6 +57,7 @@ class Watchdog:
         self.last_rx = None             # receipt time of the last valid heartbeat
         self.last = None                # last valid heartbeat (dict)
         self.malformed = 0
+        self.pullover_interrupted = False
         self.latched = False            # the supervisor's stop is wanted
         self.latch_reason = ''
         self.latched_at = None
@@ -78,6 +82,7 @@ class Watchdog:
             # A new process without a detected gap (faster than the timeout): the
             # old one died in this mode.
             if not self.latched and not self.loss_handled and prev['mode'] in PROTECTIVE:
+                self.pullover_interrupted |= prev['mode'] in PULLOVER_MODES
                 self._latch(now, f'yield node restarted (pid {prev.get("pid")} -> {d.get("pid")}) '
                                  f'while {prev["mode"]}')
             self.events.append((WARN, f'yield node is back (pid {d.get("pid")}, mode {d["mode"]})'))
@@ -97,6 +102,7 @@ class Watchdog:
         """Operator reset (``reset_stop``): drop the stop and the alarm; the current loss
         episode does not latch again."""
         was = self.latched
+        self.pullover_interrupted = False
         self.latched = False
         self.latch_reason = ''
         self.adopt_since = None
@@ -131,13 +137,17 @@ class Watchdog:
         if not fresh and self.last is not None and not self.loss_handled:
             mode = self.last['mode']
             if mode in PROTECTIVE:
-                self._latch(now, f'yield node heartbeat missing for {now-self.last_rx:.2f} s; last mode {mode}')
+                self.pullover_interrupted |= mode in PULLOVER_MODES
+                self._latch(now, f'yield node heartbeat missing for {now-self.last_rx:.2f} s; last mode {mode}'
+                            + ('; pull-over interrupted: holding in place, no automatic return to the lane; '
+                               'operator recovery: README "Watchdog: pull-over"' if mode in PULLOVER_MODES else ''))
             else:
                 self.loss_handled = True
                 self.events.append((WARN, f'yield node heartbeat missing for {now-self.last_rx:.2f} s; last mode '
                                           f'{mode}: no stop'))
         if self.latched:
-            adopted = fresh and self.last['own_stop'] and self.gate_yield
+            adopted = (fresh and self.last['own_stop'] and self.gate_yield
+                       and not self.pullover_interrupted)
             if adopted:
                 self.adopt_since = self.adopt_since if self.adopt_since is not None else now
                 if now-self.adopt_since >= self.c.adopt_hold_s:
@@ -166,6 +176,7 @@ class Watchdog:
         level, message = self.level(now)
         age = self.age(now)
         return dict(level=LEVEL_NAMES[level], message=message, alarm=self.latched,
+                    pullover_interrupted=self.pullover_interrupted,
                     stop_wanted=bool(self.latched and self.c.execute_actions), latch_reason=self.latch_reason or None,
                     heartbeat_age_s=round(age, 3) if age is not None else None,
                     last_mode=self.last['mode'] if self.last else None,

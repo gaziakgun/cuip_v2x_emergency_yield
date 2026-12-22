@@ -54,7 +54,7 @@ flowchart LR
 | # | File | Look for |
 |---|---|---|
 | 1 | `emergency_yield_node.py` | Every release path checks hold, grant and suppression; `own_velocity_limit` bookkeeping; the shutdown path. |
-| 2 | `srm_hold.py` | The case is fixed at the start of the hold; a grant never bypasses the release checks; `max_hold_s <= 0` holds indefinitely. |
+| 2 | `srm_hold.py` | The case is fixed at the start of the hold; a grant never bypasses the release checks; only a confirmed passage of the same encounter is granted (`passed_grace`); `max_hold_s` escalates to the operator and never releases; `max_hold_s <= 0` escalates at once. |
 | 3 | `reset_stop.py` | Inhibit (`prepare_reset`) before removing the stop; refuse with duplicate coordinators. |
 | 4 | `yield_decision.py`, `native_pull_over.py`, `native_bridge.py` | The grant and the hold flow into the observation; the refuge/fallback resume rules. |
 | 5 | `retrigger.py` | Suppression never hides an ambulance during an active yield. |
@@ -71,6 +71,9 @@ flowchart LR
 | Exit clears only an own limit and never releases a stop; a second signal cannot interrupt the shutdown | `test_srm_hold.py::test_main_handles_sigint_and_sigterm_and_clears_only_an_own_limit` |
 | An SRM timeout alone never releases a yield (grant needed; release checks still apply) | `test_srm_hold.py::test_without_a_grant_an_srm_timeout_keeps_holding`, `::test_grant_never_bypasses_the_release_checks`, `::test_losing_the_grant_while_resuming_reasserts_the_stop` |
 | Unknown or never-seen ambulance: max hold, not the short grace | `test_srm_hold.py::test_unknown_last_state_also_uses_max_hold`, `::test_never_seen_ambulance_uses_max_hold` |
+| Communication loss is never passage: max hold escalates to the operator and keeps the stop (2026-12-10) | `test_srm_hold.py::test_case2_holds_for_max_hold_warning_each_second_then_escalates_without_release`, `::test_srm_max_hold_escalates_to_the_operator_and_never_grants_a_release`; `test_rejection_recovery.py` SRM-loss cases A–E |
+| Passage evidence must be confirmed and belong to the same encounter | `test_rejection_recovery.py` (passage confirmation, foreign-encounter and reset tests) |
+| A definitively rejected pull-over request hands over to in-lane yield only when every handover condition holds; otherwise ERROR with the protective hold | `test_rejection_recovery.py` (handover and parametrized blocker tests, real-bridge tests) |
 | Operator release refused for adopted / context-changed stops and with actions disabled | `test_srm_hold.py::test_release_yield_refuses_an_adopted_or_context_changed_stop`, `::test_release_yield_is_refused_when_actions_are_disabled` |
 | Suppression never hides an ambulance during a yield | `test_retrigger.py::test_suppression_does_not_hide_the_ambulance_during_a_yield` |
 | `reset_stop` inhibits a running coordinator | `test_srm_hold.py::test_reset_stop_waits_for_the_coordinator_service_not_a_graph_snapshot`, `test_watchdog.py::test_reset_stop_inhibits_a_running_coordinator_from_a_fresh_process` |

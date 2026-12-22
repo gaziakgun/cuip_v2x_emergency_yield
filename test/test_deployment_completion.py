@@ -398,14 +398,46 @@ def test_native_vehicle_profile_fails_closed_at_startup(boundary):
     assert 'native pull-over execution is not available on a vehicle' in str(error.value)
 
 
+@pytest.mark.parametrize('name,classifier', [('vehicle_in_lane_stop.yaml', False),
+                                             ('vehicle_ev_classifier.yaml', True)])
+def test_vehicle_input_modes(boundary, monkeypatch, name, classifier):
+    """Classifier off: SRM-only, legacy radius, no BSM subscription. Stage-4 profile:
+    classifier on, BSM primary (subscribed), SRM fallback; oncoming/crossing off."""
+    topics, depth = [], {}
+
+    def subscription(self, cls, topic, callback, qos, *a, **kw):
+        topics.append(topic)
+        depth[topic] = qos.depth
+        return NS()
+    monkeypatch.setattr(Node, 'create_subscription', subscription)
+    params = profile(name)
+    assert params['use_sim_time'] is False and params['execute_actions'] is True
+    boundary.overrides.update(flat(params))
+    node = EmergencyYieldNode()
+    assert node.ev_enabled is classifier
+    assert ('/v2x/bsm' in topics) is classifier and '/v2x/srm' in topics
+    # Several vehicles may send back-to-back: a deeper queue in classifier mode; the
+    # legacy SRM-only subscription is unchanged (depth 1).
+    assert depth['/v2x/srm'] == (20 if classifier else 1)
+    if classifier:
+        assert depth['/v2x/bsm'] == 20
+    if classifier:
+        assert params['monitored_station_ids'] == [19]
+        assert params['input'] == dict(params['input'], primary='bsm', bsm=dict(enabled=True), srm=dict(enabled=True))
+        assert params['oncoming']['enabled'] is False and params['crossing']['enabled'] is False
+        assert node.input_config.bsm_enabled and node.input_config.primary == 'bsm'
+
+
 def test_vehicle_profiles_and_launch_have_no_simulation_or_developer_content():
     for name in ('config/vehicle_in_lane_stop.yaml', 'config/vehicle_native_pull_over.yaml',
+                 'config/vehicle_ev_classifier.yaml',
                  'launch/vehicle.launch.py', 'cuip_v2x_emergency_yield/deployment.py'):
         text = (PACKAGE/name).read_text()
         assert '/home/' not in text and 'use_sim_time: true' not in text
     launch = (PACKAGE/'launch/vehicle.launch.py').read_text()
     assert "use_sim_time='false'" in launch and "DeclareLaunchArgument('use_sim_time'" not in launch
     assert 'vehicle_in_lane_stop.yaml' in launch and 'vehicle_native_pull_over.yaml' in launch
+    assert 'vehicle_ev_classifier.yaml' in launch
 
 
 def test_development_defaults_are_unchanged():
@@ -716,9 +748,10 @@ def test_owned_scope_mismatch_fails_closed_with_a_diagnostic(boundary, monkeypat
     assert status['selected_action'] == 'request_stop'
 
 
-def scope_input(**changes):
+def scope_input(node, **changes):
+    # Tracker generations are unique per process (emergency_tracker.py): bind to the node's.
     values = dict(fresh=True, autonomous=True, context_valid=True, planner_ready=True, reroute_ready=True,
-                  route_state='SET', track_generation=0, restoration_context_valid=True)
+                  route_state='SET', track_generation=node.last_generation, restoration_context_valid=True)
     values.update(changes)
     return NativeInput(**values)
 
@@ -758,7 +791,7 @@ def pre_scope_fixture(boundary, monkeypatch):
 
 def test_pre_request_scope_accepts_complete_evidence(boundary, monkeypatch):
     e, node, data, chosen = pre_scope_fixture(boundary, monkeypatch)
-    assert node.native._pre_request_scope(scope_input(), data, chosen) == []
+    assert node.native._pre_request_scope(scope_input(node), data, chosen) == []
     assert approach_side(node.motion) == 'behind'
 
 
@@ -770,7 +803,7 @@ def test_pre_request_scope_names_each_missing_or_mismatched_field(boundary, monk
         boundary.publisher_count[0] = 2
     elif mutate:
         mutate(node)
-    reasons = node.native._pre_request_scope(scope_input(**changes), data, chosen)
+    reasons = node.native._pre_request_scope(scope_input(node, **changes), data, chosen)
     assert reasons == [fault.split('/')[0]]
 
 
@@ -790,7 +823,7 @@ def test_pre_request_scope_rejects_missing_candidate_or_route_identity(boundary,
             data['uuid']['uuid'] = [0]*16
         else:
             data['segments'] = data['segments']*2
-    assert node.native._pre_request_scope(scope_input(), data, chosen) == [expected]
+    assert node.native._pre_request_scope(scope_input(node), data, chosen) == [expected]
 
 
 def test_scope_is_never_verified_without_evaluation_and_has_no_override(boundary):
@@ -958,3 +991,37 @@ def test_published_orientation_rounding_pins_only_at_rounding_level(boundary, mo
     assert (status['state'] == 'PULLING_OVER') is accepted, (status['state'], status['reason'])
     if not accepted:
         assert status['reason'] == 'published route/modified goal failed verification'
+
+
+def test_every_test_file_is_registered_with_colcon():
+    """colcon test runs only the files registered in CMakeLists.txt (2026-12-05: two
+    files were silently missing)."""
+    import pathlib
+    import re
+    root = pathlib.Path(__file__).resolve().parent.parent
+    cmake = (root/'CMakeLists.txt').read_text()
+    registered = set(re.findall(r'ament_add_pytest_test\(\s*\S+\s+(test/test_\w+\.py)', cmake))
+    files = {f'test/{p.name}' for p in (root/'test').glob('test_*.py')}
+    assert files <= registered, sorted(files-registered)
+
+
+@pytest.mark.parametrize('drift_start_x,accepted', [(160., True), (60., False)])
+def test_return_plan_is_validated_up_to_the_return_horizon(boundary, monkeypatch, drift_start_x, accepted):
+    """2026-12-03: a corridor infringement 290 m ahead (lanelet kink) blocked every
+    departure from the refuge; only return_check_horizon_m (100 m) is validated."""
+    from rosidl_runtime_py.convert import message_to_ordereddict
+    from cuip_v2x_emergency_yield.native_mission import route_id
+    e, now = pulling_over(boundary, monkeypatch)
+    node, f = e.node, e.node.native.policy
+    assert f.c.return_check_horizon_m == 100.
+    f.state = 'AWAITING_RESUME_CONFIRMATION'
+    returned = copy.deepcopy(e.route); returned.uuid.uuid[0] = 3
+    node.on_route(returned)
+    f.owned_route_id = route_id(message_to_ordereddict(returned))
+    drift = lambda x: 0. if x < drift_start_x else min(2.5, .1*(x-drift_start_x))
+    plan = [(x, drift(x), math.atan(.1) if drift_start_x < x < drift_start_x+25 else 0., 2., [1])
+            for x in (20.+i*.5 for i in range(361))]
+    e.plan = plan
+    status = e.tick(round(now+.1, 6))
+    verified = status['native_pull_over']['path_verified'], status['native_pull_over']['trajectory_verified']
+    assert verified == ((True, True) if accepted else (False, False))

@@ -85,7 +85,13 @@ def test_pulling_over_needs_path_and_trajectory_beyond_the_grace():
     f.step(.9+f.c.planner_feedback_grace_s+1e-3, observation(sample_time=1., path_verified=False,
                                                         route_identity='temporary'))
     assert f.state == 'FALLBACK_STOP'
-    assert f.reason == 'planner/path/trajectory became unavailable or invalid'
+    assert f.reason.startswith('planner/path/trajectory became unavailable or invalid')
+    assert f.operator_hold and f.lateral_move_started
+    assert 'no automatic return' in f.reason
+    # Restored planner feedback cannot authorize an automatic route restore/return.
+    for now in (2., 10., 40.):
+        intent = f.step(now, observation(sample_time=now, route_identity='temporary'))
+        assert f.state == 'FALLBACK_STOP' and intent.kind not in ('request_return', 'restore_mission')
 
 
 # ---------------------------------------------------------------- diagnostics only

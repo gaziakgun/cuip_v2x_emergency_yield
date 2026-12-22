@@ -5,6 +5,9 @@
 profile:=in_lane_stop      controlled in-lane stop (config/vehicle_in_lane_stop.yaml)
 profile:=native_pull_over  refuge pull-over (config/vehicle_native_pull_over.yaml); the node
                            refuses to start while a required capability is unverified
+profile:=ev_classifier     stage 4: in-lane stop with the emergency-vehicle classifier, BSM
+                           primary + SRM fallback (config/vehicle_ev_classifier.yaml); the other
+                           profiles are SRM-only with the legacy distance radius
 """
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -15,7 +18,8 @@ import os
 import yaml
 
 PROFILES = {'in_lane_stop': 'vehicle_in_lane_stop.yaml',
-            'native_pull_over': 'vehicle_native_pull_over.yaml'}
+            'native_pull_over': 'vehicle_native_pull_over.yaml',
+            'ev_classifier': 'vehicle_ev_classifier.yaml'}
 
 
 def profile_file(profile):
@@ -51,7 +55,7 @@ def include(context):
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument('profile', description='in_lane_stop or native_pull_over'),
+        DeclareLaunchArgument('profile', description='in_lane_stop, native_pull_over or ev_classifier'),
         DeclareLaunchArgument('vehicle_model', default_value='',
                               description='Autoware vehicle model; reads <vehicle_model>_description vehicle_info'),
         DeclareLaunchArgument('vehicle_info_file', default_value=''),

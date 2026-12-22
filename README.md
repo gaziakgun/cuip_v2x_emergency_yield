@@ -30,7 +30,7 @@ Defaults are for a real vehicle and are non-actuating:
   `planner_parameters_file:=` to override. If either is missing, shoulder
   screening reports `vehicle/planner limits unavailable` and stays disabled.
 - The node subscribes to `/v2x/srm` (`std_msgs/msg/String`, JSON) and tracks the
-  configured `station_id`. See `srm_subscriber.py` for the accepted schema.
+  configured `station_id`. See `srm_adapter.py` for the accepted schema.
 
 The sections below were written during simulation development. They remain as
 the design record; paths to `validation/`, `scripts/run_integration.sh` and
@@ -38,22 +38,21 @@ the design record; paths to `validation/`, `scripts/run_integration.sh` and
 
 The default-disabled native pull-over lifecycle, typed Autoware routing adapter,
 dry-run guarantees and current ARRIVED/clearance blockers are documented in
-[NATIVE_PULL_OVER.md](NATIVE_PULL_OVER.md). Native integration is implemented but
-has not been deployed or validated as a complete live CARLA maneuver.
+[NATIVE_PULL_OVER.md](NATIVE_PULL_OVER.md). Native route actions remain disabled in
+vehicle profiles. This branch adds per-yield classifier pull-over to the simulator
+profile only; its live simulator sweep and scenario runs are recorded in design
+document section 15 before freeze.
 
-Optional right-shoulder identification, timing/footprint screening and RViz
-diagnostics are now available, disabled by default. See
-[SHOULDER_PULL_OVER.md](SHOULDER_PULL_OVER.md) for the inspected native Autoware
-capabilities, launch commands, tests and current blockers. Physical pull-over and
-pull-out are not implemented or demonstrated; the live active Lanelet2 map
-inspected on 2026-10-30 contained zero road-shoulder lanelets. The previous
-controlled-stop behavior remains the default. The historical `left_side`
-observation below has been superseded by a live `right_side` parameter reading.
+Right-shoulder identification, footprint screening and RViz diagnostics are
+available. See [SHOULDER_PULL_OVER.md](SHOULDER_PULL_OVER.md) for native Autoware
+capabilities and the historical screening validation. The default and all vehicle
+profiles retain the existing controlled-stop behavior; `pullover.enabled` is false
+in every vehicle profile.
 
-This package consumes the existing `/v2x/srm` (`std_msgs/msg/String`) and provides
-automatic **radius entry → controlled stop → wait → radius exit → release own stop** on an
-unchanged active Autoware route. It does not implement or claim shoulder driving.
-The existing ambulance services and SRM schema are preserved.
+The legacy distance policy consumes `/v2x/srm` (`std_msgs/msg/String`). The optional
+emergency-vehicle classifier consumes `/v2x/bsm` as primary input and `/v2x/srm` as
+fallback, through `EmergencyVehicleObservation`. In the sim profile, each yield
+selects an in-lane stop or a native shoulder pull-over from that fused observation.
 
 ## Inspected deployment (2026-10-16)
 
@@ -71,6 +70,10 @@ ROS 2 Humble, installed Autoware in `/home/gazi/cuip_aai_ws`, CARLA 0.9.15 at
 | Current planned trajectory | `/planning/scenario_planning/trajectory`, `autoware_planning_msgs/msg/Trajectory` |
 | Controlled stop and release | `/control/vehicle_cmd_gate/set_stop`, `tier4_control_msgs/srv/SetStop` |
 | Stop ownership, other stop requesters | `/control/vehicle_cmd_gate/is_stopped`, `tier4_control_msgs/msg/IsStopped` |
+| Stop/slow-down reason (published every tick; empty `factors` when idle) | `/planning/planning_factors/v2x_emergency_yield`, `autoware_internal_planning_msgs/msg/PlanningFactorArray` (module `v2x_emergency_yield`, detail = reason) |
+| RViz walls for the same (DELETEALL + 1 s lifetime) | `/v2x/emergency_yield/virtual_wall`, `visualization_msgs/msg/MarkerArray` |
+| AD API reason aggregate (read only) | `/api/planning/velocity_factors`, `/api/planning/steering_factors` (`autoware_adapi_v1_msgs`); the aggregator's topic list and module map are compiled in, so our module needs a fork patch to appear there |
+| Existing wall for our 0 m/s limit (read only) | `/planning/scenario_planning/velocity_smoother/virtual_wall`, `MarkerArray`, labelled with the limit sender; the moderate stop has no wall or factor |
 
 The installed `vehicle_cmd_gate/src/moderate_stop_interface.cpp` maintains a stop
 map indexed by `request_source`; aggregate stop is the OR of all requesters.
@@ -128,6 +131,154 @@ timestamps are ignored and actual time reversal/gaps reacquire the position.
 SRM lacks source timestamps/sequence numbers: receipt ROS time is used for sample
 confirmation and monotonic wall time for transport watchdogs. Sender delay/replay
 cannot be established from this format.
+
+### Stop reason in RViz and the AD API (planning factors)
+
+The node explains its own stops and velocity limits as a planning factor (EV_CLASSIFIER.md,
+"Planning factors and RViz walls"). Autoware's stock `autoware.rviz` does not subscribe to
+our topics; add either display (a ready config is used in the sim verification):
+
+```yaml
+- Class: tier4_planning_factor_rviz_plugin/PlanningFactorRvizPlugin
+  Name: PlanningFactor(V2xEmergencyYield)
+  Topic: {Value: /planning/planning_factors/v2x_emergency_yield, Depth: 5,
+          Durability Policy: Volatile, Reliability Policy: Reliable, History Policy: Keep Last}
+- Class: rviz_default_plugins/MarkerArray
+  Name: VirtualWall (V2xEmergencyYield)
+  Topic: {Value: /v2x/emergency_yield/virtual_wall, Depth: 5,
+          Durability Policy: Volatile, Reliability Policy: Reliable, History Policy: Keep Last}
+```
+
+`/api/planning/velocity_factors` does not include our factor: the AD API aggregator
+(`autoware_default_adapi_universe/src/planning.cpp`) subscribes to a compiled-in topic list
+and drops unknown modules and every `detail`. No Autoware change is made by this package.
+An optional 18-line aggregator patch (our topic, existing `UNKNOWN` behavior, our reason in
+`detail`) is kept outside this repository, on the Autoware fork branch `feature/adapi-v2x-factor`
+(sim-verified, not pushed; the fork's deployed branch is unchanged). To use it, build
+`autoware_default_adapi_universe` from that branch in an overlay and source it after Autoware.
+No new PlanningBehavior value is proposed.
+
+### Inputs: BSM primary, SRM adapter (EV classifier)
+
+**Two input modes:**
+
+| mode | profile | inputs | trigger |
+|---|---|---|---|
+| classifier off (legacy) | `vehicle_in_lane_stop.yaml`, `vehicle_native_pull_over.yaml` | SRM only (wrapper `lat`/`lon`), no BSM subscription | distance radius (100 m trigger / 150 m release) |
+| classifier on | `vehicle_ev_classifier.yaml` (stage 4, `vehicle.launch.py profile:=ev_classifier`), `sim_ev_classifier.yaml` | BSM primary (`bsm_topic`, `/v2x/bsm`) + SRM fallback and intent (`srm_topic`) | classifier (time trigger, follow, oncoming, crossing; Move Over in the sim profile only) with the radius as backstop |
+
+Each message passes through its adapter (`bsm_adapter.py` / `srm_adapter.py`), which
+produces an `EmergencyVehicleObservation`. Each field of an observation carries a quality
+flag: `measured`, `derived` or `missing`. Observations are fused per vehicle
+(`input_fusion.py`, `ev_coordinator.py`).
+
+- **Which BSMs count:** only with vehicleAlerts `responseType` = emergency AND the lightbar
+  OR the siren in use. Anything else is ignored (no track, no yield; status
+  `input_stats.bsm.ignored_reasons`: "ignored: not active: ..."). The station allowlist
+  `monitored_station_ids` is a separate filter (tests: `[19]`; empty in real use).
+- **Identity:** the sender's stable id (BSM TemporaryID = SRM stationID). Fallback, always
+  active: an unknown id within the association gate of a track's predicted position,
+  with a consistent heading and speed, joins that track (BSM id rotation, or an SRM id that
+  differs from the BSM id). The track keeps its identity and settle state: no reset,
+  re-settle or re-trigger.
+- **Adaptive gate:** with a valid BSM `coreData.accuracy` (1 sigma semi-major axis) the gate
+  is `clamp(input.assoc_gate_k * sigma, input.assoc_gate_min_m, input.assoc_gate_max_m)`
+  (4 x sigma in [2, 10] m), and the tracker noise tolerance of the track's BSM and SRM to
+  `input.tracker_noise_k * sigma` (never below 1 m; the SRM borrows the track's BSM
+  accuracy). Without an accuracy (absent or "unavailable", or no BSM on the track): the
+  fixed 5 m gate and the fixed 1 m tracker tolerance. The conflict threshold per track is
+  `max(input.position_conflict_m, gate + input.conflict_margin_m)` (10 m; 3 m), so the gate is
+  always below it and a real conflict is never hidden. Status per track:
+  `inputs.assoc_gate_m`, `gate_basis`, `bsm_accuracy`, `position_conflict_m`.
+- **Ambiguous association prefers a split:** an id change while another track is inside
+  the gate, more than one candidate track inside the gate, or another id change nearby at
+  the same time (simultaneous rotation) opens a new track instead of joining one (event
+  "ambiguous"). The tracks it could belong to become re-merge partners; no merge while a
+  third live track is inside the gate or a simultaneous-rotation WARN is younger than
+  `remerge_persist_s`. If an active yield's track falls silent this way (nothing for
+  `input.coast_max_s`), the yield follows the most threatening new track ("yield
+  handover", no re-trigger): logged at INFO with both track ids, the reason and tau,
+  `yield_handover` in the status, "; handover 19 -> 1023" in the factor detail.
+- **Inherited prior:** a track opened by an ambiguous id change starts from the nearest
+  predecessor's velocity (and uncertainty) and settle state; if the candidates disagree,
+  the one with the higher closing speed. Its own samples take over (inverse-variance
+  fusion, prior expires after 3 s); the prior never delays a trigger (prior alone and own
+  samples alone stay trigger alternatives).
+- **Duplicate tracks** (display / clean-up only): a silent track (nothing for
+  `input.coast_max_s`) whose id has a live successor is removed (never the yield's track
+  before its handover); tracks within each other's gate are grouped in the status as
+  "ambiguous cluster (N tracks)"; the planning factor has one entry per active yield (the
+  deciding track; a limit from another track of its cluster is noted in it). Safety cap
+  `max_tracks` (16): WARN and drop the oldest silent track first.
+- **Coasting:** a position outlier (e.g. a 15 m jump) does not reset a source track: it
+  coasts on its prediction for up to `input.coast_max_s` (0.5 s) (status `coasting`, flag
+  "coasting (srm)"); consistent samples resume it, otherwise it resets and the sample
+  starts the new track. The track stays tracked meanwhile (no "not tracked", no SRM-timeout
+  hold).
+- **Simultaneous rotation:** two tracks within `input.rotation_sync_radius_m` (30 m) whose
+  ids change within `input.rotation_sync_window_s` (0.2 s) log a WARN and show
+  "simultaneous ID rotation nearby" in the status flags (10 s) and `rotation_warning`.
+- **Source selection:** kinematics and time come from `input.primary` (default `bsm`)
+  while it is fresh. After `input.fallback_after_s` (0.5 s) without it, they come from the
+  other source.
+- **Source conflict** (smoothed BSM and SRM positions more than the per-track threshold
+  apart for `input.conflict_persist_s`, 1 s): if the
+  ids are not guaranteed identical, the sources are split into two tracks. If they are
+  identical, the track is UNRELIABLE: the trigger uses the more threatening position, and an
+  active yield is never released while it lasts (only when the conflict resolves or by
+  the operator). Status and planning factor: "source conflict". During a conflict the
+  factor detail shows both positions and the one driving the decision, e.g. "ambulance 19
+  behind, 120 m (used: SRM) / BSM 135 m, tau 8.0 s, source conflict"; otherwise the short
+  single-distance text. The status always has per-source values
+  (`inputs.sources.<bsm|srm>.values`: distance, tau, speed, heading) next to the quality
+  flags.
+- **After a split:** a track left with the SRM only keeps triggering (a second vehicle cannot
+  be told from a faulty source) and is marked "unconfirmed: SRM-only after split" in the
+  status and the factor detail. When the split tracks agree again (gate, heading, speed)
+  for `input.remerge_persist_s` (2 s) they merge back into the older track: its key,
+  class, settle and trigger state are kept (no re-trigger, no reset).
+- **Measured kinematics first:** the BSM speed/heading (8191 / 28800 = missing) are used;
+  the values derived from positions are a consistency check (> 3 m/s or 30 deg for > 1 s:
+  `kinematics_inconsistent`: the class then follows the position-derived motion, and the
+  trigger also evaluates the measured kinematics; the higher closing speed wins). No
+  heading is derived below 1 m/s.
+- **SRM position:** classifier mode uses J2735 `requestor.position` when present, else the
+  wrapper `lat`/`lon`; the two are cross-checked (> 5 m: unreliable). Legacy: the wrapper.
+- **Intent:** SRM intent (inBound/outBound lanes) is kept as data only.
+- **Status:** per track, which source supplied which field, the ids seen and how each source
+  is linked (`id` / `position`), `unreliable`, `flags`; pending associations. Rejected and
+  ignored messages are counted per source and reason in `ev_classifier.input_stats`.
+
+**Feed requirements:**
+- **BSM:** 10 Hz, coreData `id`, `secMark`, `lat`, `long`, `elev`, `speed`, `heading`,
+  `accuracy` (a real 1-sigma value, or "unavailable"), plus partII vehicleAlerts
+  `lightsUse`, `sirenUse`, `responseType`.
+- **Sender IDs:**
+  - preferred: an emergency vehicle on duty keeps a **stable** temporary ID (equal to its
+    SRM stationID, or a mapping is provided);
+  - if policy requires rotation: each vehicle rotates **independently, with randomized
+    timing**, never fleet-synchronized. Two nearby vehicles that rotate at the same moment
+    become ambiguous (split into new tracks, re-settling; see the separation sweep in
+    `EV_CLASSIFIER.md`); the node warns ("simultaneous ID rotation nearby");
+  - **hard precondition for stage 4 when the measured BSM sigma (VEHICLE_TEST_PLAN stage 3b)
+    is above 1 m:** stable IDs OR independently randomized rotation timing.
+  The position association is a fallback only.
+- **SRM, optional fields to request:** `timeStamp`/`second`, `requestor.position.position`,
+  `heading`, `speed`, `outBoundLane`.
+- **Senders:** UTC time sync on every sender.
+
+Details: `EV_CLASSIFIER.md` ("Inputs") and design doc section 13.
+
+### SRM age limit and latency monitor (EV classifier)
+
+`ev_classifier.max_srm_age_s` (default 1.0 s) rejects source-timed SRMs older than that
+when the host clock is synced. The status field `ev_classifier.latency_monitor` reports the
+arrival delay (receipt minus source time) over `latency_window_s` (default 300 s): p50,
+p95, p99, min and max, the sample count, the rejected-as-stale count (window and total)
+and `suggested_max_srm_age_s` (p99 + 0.3 s, once at least 100 samples exist). Per station,
+the same block is in the track's time status. **Once the delay has been measured on the
+real radio link, set `max_srm_age_s` to about the p99 latency + 0.3 s.** The 1.0 s default
+is a sim value, not a measured one.
 
 ## State and route handling
 
@@ -187,8 +338,17 @@ velocity from the SRM track, classified against the ego heading and odometry.
 
 | Last known state | Behaviour |
 |---|---|
-| Ahead of the ego along its heading **and** range opening by more than `min_opening_mps` ("passed and moving away") | Release after `passed_release_grace_s` (2.0 s) through the normal `RESUMING → IDLE` path. |
-| Anything else: behind, beside, approaching, stationary, head-on (already passed but behind), unreliable track, never seen | Hold for `max_hold_s` (30.0 s), WARN every `warn_period_s` (1 s) with the remaining time, then release through `RESUMING` with a clear WARN. `max_hold_s <= 0` holds indefinitely. |
+| Passage **confirmed for the same encounter**: last known state ahead of the ego along its heading **and** range opening by more than `min_opening_mps`, observed continuously for `passage_confirmation_s` (1.0 s) before the loss | Release after `passed_release_grace_s` (2.0 s) through the normal `RESUMING → IDLE` path. |
+| Anything else: behind, beside, approaching, stationary, head-on (already passed but behind), unreliable track, never seen, a single "passed" sample, or a passage recorded for another station/generation | Protective hold. WARN every `warn_period_s` (1 s) with the remaining time; when `max_hold_s` (30.0 s) elapses the hold **escalates** (ERROR log, `srm_hold.operator_required`, event `escalated`) and keeps the stop. It is never released by the timer: communication loss is not passage. `max_hold_s <= 0` escalates immediately and holds indefinitely. |
+
+Changed 2026-12-10: before, case 2 released through `RESUMING` when `max_hold_s`
+elapsed, and one "passed" sample was enough for case 1. Both could release a stop
+whose ambulance was never seen to pass. Recovery from an escalated hold is a fresh
+SRM showing the ambulance beyond the release distance (normal clearance), or the
+operator (`~/release_yield`, or the `reset_stop` procedure for an adopted stop);
+`operator_action` in the status names the procedure. It also does so for a native
+pull-over in ERROR, for an interrupted lateral maneuver, and for a `FALLBACK_STOP`
+that cannot resume because its context is not verified.
 
 - The case is fixed when the hold starts.
 - A new valid SRM during the hold cancels the timeout (INFO log) and normal
@@ -201,14 +361,21 @@ velocity from the SRM track, classified against the ego heading and odometry.
   refuge, and then returns on the original mission (automatic resume) or requests
   the return (operator confirmation), exactly as after a measured pass. An in-lane
   `FALLBACK_STOP` resumes with the grant when `auto_resume_after_pass` is true.
+- Passage evidence is kept per encounter (classifier station, else SRM track
+  generation) while SRMs flow; it is cleared when the ambulance is no longer ahead
+  and opening, and a reacquired SRM of a different encounter never inherits it.
 - Status `/v2x/emergency_yield/status`: `srm_hold` (`active`, `case`,
-  `release_granted`, `remaining_s`, `elapsed_s`, `reason`, `last_known_ambulance`),
-  `release_grant`, `hold_reason`, `hold_remaining_s`.
+  `release_granted`, `remaining_s`, `elapsed_s`, `reason`, `last_known_ambulance`,
+  `operator_required`, `passage_basis` = `confirmed_passage` /
+  `passage_not_confirmed` / `passage_of_another_encounter` / `no_passage_evidence`,
+  `last_known_encounter`, `passage_confirmation_s`), `release_grant`, `hold_reason`,
+  `hold_remaining_s`, and `operator_action` (`required`, `reasons`, `procedure`).
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `srm_hold.passed_release_grace_s` | 2.0 | Case 1 grace. |
-| `srm_hold.max_hold_s` | 30.0 | Case 2 maximum hold; `<= 0` = indefinite. |
+| `srm_hold.max_hold_s` | 30.0 | Case 2: time until the hold escalates to the operator (it is not released); `<= 0` = escalate at once. |
+| `srm_hold.passage_confirmation_s` | 1.0 | How long "ahead and opening" must be observed before the loss to count as a confirmed passage. |
 | `srm_hold.min_opening_mps` | 0.5 | Opening rate needed for "moving away". |
 | `srm_hold.warn_period_s` | 1.0 | WARN period during the hold. |
 
@@ -230,6 +397,10 @@ ros2 service call /emergency_yield/release_yield std_srvs/srv/Trigger
   context change: the release checks cannot pass there. Check the scene, stop the
   coordinator, then `ros2 run cuip_v2x_emergency_yield reset_stop --confirm-scene-clear`.
   (A coordinator that keeps running re-requests its adopted stop.)
+- Move Over (sim profile only, EV_CLASSIFIER.md "Move Over"): in a clearance hold
+  ("HOLD BEHIND: insufficient clearance") the call lets the ego pass the scene at the pass
+  speed with the maximum in-lane shift instead; logged as "move over: OPERATOR allowed the
+  pass" with the call context and the scene geometry.
 - Every call is logged at WARN with state, distance, SRM age, ROS and wall time.
   `std_srvs/Trigger` carries no caller identity (`caller=unknown`); record the
   operator in the test log.
@@ -271,6 +442,14 @@ factor (seen in the planning simulator, universe 95a63318c).
   selector falls back to the next limit or its default. Never send a clear for a
   sender that has no entry.
 
+- Standstill latch (EV classifier): once the node has published 0 m/s, it keeps 0
+  until the computed limit reaches 1 m/s (`follow_policy.standstill_latch`). Stop
+  limits are 0 below 0.5 m/s, and at standstill BSM position noise toggled them
+  between 0 and 0.5 m/s. In the sim, after such a 0.5 -> 0 step, Autoware's velocity
+  smoother kept its 0 m/s point a stop distance ahead of the ego. It does not
+  re-evaluate an unchanged 0, so the ego drove off at up to 8 m/s past a stopped
+  ambulance with our 0 m/s limit still in the selector. Status: `ev_classifier.zero_limit_latched`.
+
 ## Yield node watchdog (`yield_supervisor`)
 
 A separate, minimal node, `emergency_yield_supervisor` (`yield_supervisor.py`), has
@@ -279,20 +458,24 @@ ego if the yield node dies while it was protecting the ego.
 
 - **Heartbeat.** The yield node publishes `/v2x/emergency_yield/heartbeat` once per
   tick (10 Hz, std_msgs/String JSON). The payload is `seq`, `mode`, `own_stop`,
-  `watchdog_stop_adopted`, `tracks` (here: the station and its distance), `reason`
-  and `pid`. Modes, most protective first:
-  - `hold`: the SRM-timeout hold of a yield (SRMs stopped while the ego yields);
+  `watchdog_stop_adopted`, `tracks` (top 3: station, class, response, distance,
+  s_rel, tau; in distance mode the station and its distance), `reason` and `pid`.
+  Modes, most protective first:
+  - `hold`: the SRM-timeout hold of a yield (SRMs stopped while the ego yields), or,
+    with no yield running, an own velocity limit (follow, queue stop, clearance hold,
+    junction stop);
   - `stopping`, `waiting`, `resuming`: the in-lane yield in the policy states
     STOPPING, WAITING_FOR_AMBULANCE and RESUMING;
   - `yield_active`: a native pull-over;
-  - `approaching`: a confirmation of a trigger is running, or a fresh SRM is inside
-    the release radius or closing;
-  - `monitoring` (an SRM is known, nothing needed) and `idle`;
+  - `scene`: a Move Over approach or pass;
+  - `approaching`: a yield class within twice the trigger time or the release radius;
+    in distance mode, a trigger confirmation running or an SRM inside the release
+    radius or closing;
+  - `monitoring` and `idle`;
   - `inhibited`: actions inhibited (operator reset in progress). With `execute_actions`
     false the node reports the mode of its dry-run decisions.
 
-  The EV classifier branch adds `scene` (Move Over) and uses `hold` for its own
-  velocity limits too; the module and the supervisor are the same on both branches.
+  `heartbeat.py` and the supervisor are identical on the in-lane branch.
 - **Loss.** A heartbeat older than `watchdog.timeout_s` (0.5 s) counts as missing.
   So does a malformed heartbeat, and a new pid while the last mode was protective
   (a restart faster than the timeout). The supervisor's response depends on the
@@ -320,7 +503,8 @@ ego if the yield node dies while it was protecting the ego.
   supervisor's process has started. Both have `respawn: true` with
   `watchdog.respawn_delay_s` (12 s). The supervisor is independent of the yield
   node's restarts. `watchdog.enabled: false` launches the yield node alone, with no
-  respawn. The supervisor is on in every profile.
+  respawn. The supervisor is on in every profile, including the legacy distance
+  (SRM) profiles.
 - **Why 12 s.** A SIGKILLed process stays in the other participants' graph until
   its DDS lease expires (Cyclone DDS 10 s). A node with the same name started inside
   that window makes Autoware's `duplicated_node_checker` report ERROR, and Autoware
@@ -344,8 +528,28 @@ ego if the yield node dies while it was protecting the ego.
   should own the stop: both together give two stop sources to recover from.
 - **Limitation: moderate stop only.** The watchdog uses the same moderate stop as
   the node. If the node dies close to a hazard, the ego may not stop before it (a
-  kill at 11 m/s took 9.0 s and 55.9 m to standstill in the sim). Future item:
-  escalate to a harder stop based on the distance to the last known hazard.
+  kill at 11 m/s took 9.0 s and 55.9 m to standstill on the Move Over approach,
+  8.3 s and 51.2 m in-lane). Future item: escalate to a harder stop based on the
+  distance to the last known hazard.
+
+### Pull-over watchdog and partial-shift recovery (operator)
+
+The heartbeat uses `pulling_over`, `on_shoulder` (including the wait on the shoulder),
+and `returning`. If the node dies in any of these modes, the supervisor alarms and
+requests a stop. It holds in place and never starts a return. Its own stop remains
+latched after respawn; ordinary stop adoption cannot release a pull-over watchdog
+hold. Check the supervisor
+alarm, last heartbeat mode and scene; keep the vehicle stopped and take it out of
+autonomous mode. Restore the original route only at standstill, verify the route and
+local plan, then use the documented watchdog recovery sequence below. Do not clear
+the supervisor stop before that verification.
+
+If the pull-over falls back after the lateral shift has started (native `FALLBACK_STOP`,
+the former run d case), it holds at the current position for the operator. Do not use
+Start Planner to return automatically. `~/release_yield` and `~/clear_failure`
+refuse an automatic return from this partial-shift hold. At standstill, inspect the vehicle pose, original
+route and shoulder/road clearance, restore the original route under STOP mode, verify
+the plan, then recover the stop as an operator action.
 
 ### Recovery after a watchdog stop (operator)
 
@@ -364,7 +568,7 @@ ego if the yield node dies while it was protecting the ego.
 4. Restart the yield node: send SIGINT to its process and the launch respawns it
    after `respawn_delay_s`, or restart the launch.
 5. Wait until the heartbeat shows the new pid and a mode other than `inhibited`,
-   then check `/planning/scenario_planning/max_velocity`.
+   plus a few seconds for the tracks, then check `/planning/scenario_planning/max_velocity`.
    A limit with sender `cuip_v2x_emergency_yield` left by the killed process stays
    in the selector until the new process publishes or clears its own (see
    "Velocity limit ownership").
@@ -375,9 +579,19 @@ before deciding that they are not running. A one-shot graph query right after it
 own start missed a running coordinator in the sim. It then released the stop without
 inhibiting the node, which stopped again at once.
 
+### Watchdog sim results, EV classifier build (2026-12-05, `~/ev_classifier_work/ev/kill_*.json`)
+
+| kill -9 while | alarm / stop in gate | ego | respawn / adoption | recovery |
+|---|---|---|---|---|
+| idle, 11.2 m/s | none (WARN only) | kept 11.2 m/s, no MRM | 12.9 s / - | - |
+| Move Over clearance hold, 158 m to scene, 11.1 m/s | 0.51 s / 0.58 s | standstill 9.0 s, 55.9 m (about 102 m short of the scene) | 12.9 s / 14.1 s | STOP mode, reset_stop, restart; re-engaged: held 23 m behind the scene as without a kill |
+| behind approach, tau 22 s | 0.45 s / 0.51 s | standstill 2.8 s, 5.5 m | 12.8 s / 14.0 s | after the pass: same sequence, drove on |
+
+Maximum tick 16 ms, maximum heartbeat interval 113 ms (timeout 0.5 s).
+
 ### Watchdog sim results, in-lane mode
 
-2026-12-06, this branch, `vehicle_in_lane_stop.yaml`, planning simulator (harness
+2026-12-06, in-lane branch build (`fix/in-lane-velocity-and-srm-hold`), `vehicle_in_lane_stop.yaml`, planning simulator (harness
 `~/ev_classifier_work/ev/kill_run.sh`, results `ev/kill_il_kill_*.json`). Ambulance
 from 160 m behind at 15 m/s (waiting: 12 m/s, so the ego waits with it still behind).
 
@@ -393,6 +607,40 @@ gate, so the ego stops (or stays stopped) even without the watchdog; the watchdo
 adds the alarm and its own source. While approaching, only the watchdog stops the
 ego. The MRM state stayed NORMAL in every run; the only ERROR on `/diagnostics` was
 the watchdog's own.
+
+## Shoulder eligibility (pull-over refuges)
+
+The map observer (`src/map_observer.cpp`) publishes raw lanelet2 facts; the policy
+is in `shoulder_rules.py` and is applied for screening and for the native bridge.
+
+| Rule | Accepted | Rejected (`shoulder_search.candidates[].rejection_reasons`) |
+|---|---|---|
+| Shared road ↔ shoulder boundary (road right bound = shoulder left bound) | `line_thin` / `line_thick` with subtype `solid` or `dashed`. A solid white edge line may be crossed to yield to an emergency vehicle. | `shoulder_boundary_physical_barrier:<type>` (road_border, curbstone, guard_rail, wall, fence), `shoulder_boundary_virtual:virtual`, `shoulder_boundary_rejected_type:<type>` (keepout, stop_line, markings), `shoulder_boundary_type_not_allowed:<type>`, `shoulder_boundary_subtype_not_allowed:<type>/<subtype>`, `shoulder_boundary_type_unknown` |
+| `turn_direction` of the road and the shoulder lanelet | none, `straight` | `turn_direction_left`, `turn_direction_right`, `turn_direction_unknown:<value>`; a lanelet referencing an `intersection_area`: `intersection_area_lanelet` |
+| Intersection proximity (per vehicle footprint) | footprint ≥ `intersection_clearance_m` from every intersection feature | `near_intersection` when no admissible pose is left. Features: `intersection_area` polygons, stop lines, and lanelet conflict areas (overlap of two road lanelets that are not predecessor/successor/neighbours, i.e. where paths cross or merge). |
+| Side road / driveway | footprint overlaps no other road lanelet | `shoulder_crossed_by_road_lanelet` |
+
+Unchanged: subtype `road_shoulder`, native adjacency on the forward-connected
+route, minimum length (`insufficient_shoulder_length`), crosswalk overlap,
+full-footprint containment with 0.30 m margin (0.10 m on the road side), the
+ambulance between `minimum_ambulance_distance_m` (50 m) and the 150 m radius,
+obstacles, preparation/braking distance. Candidate rows also report
+`samples_near_intersection`, `nearest_intersection_feature`,
+`samples_crossed_by_road` and `crossing_road_lanelet_id`. Goal Planner's refined
+goal must also keep the intersection clearance, or the maneuver is not accepted.
+
+Whole left/right lanelets are not intersection features: edney_fhwa tags long
+approach lanes `left` along 200 m of straight road. Before 2026-12-03 the
+observer required `lane_change=yes` on the boundary and rejected any lanelet with
+a `turn_direction` tag (including `straight`); on edney_fhwa that left no shoulder.
+
+| Parameter (`pull_over.`) | Default |
+|---|---|
+| `allowed_boundary_types` | `[line_thin, line_thick]` |
+| `allowed_boundary_subtypes` | `[solid, dashed]` |
+| `rejected_boundary_types` | `[road_border, curbstone, guard_rail, wall, fence, virtual, keepout, stop_line, zebra_marking, pedestrian_marking, bike_marking]` |
+| `rejected_turn_directions` | `[left, right]` (`straight` cannot be listed) |
+| `intersection_clearance_m` | 10.0 |
 
 ## Build and run
 

@@ -60,6 +60,21 @@ private:
           s << '[' << p.x() << ',' << p.y() << ']';
         }
       };
+      // Raw map facts only. Eligibility policy (boundary line types, turn
+      // direction, intersection proximity) is applied by shoulder_rules.py.
+      auto text = [&s](const std::string & value) {
+        s << '"';
+        for (const char c : value) {
+          if (c == '"' || c == '\\') s << '\\';
+          if (static_cast<unsigned char>(c) >= 0x20) s << c;
+        }
+        s << '"';
+      };
+      auto lane_facts = [&](const lanelet::ConstLanelet & lane) {
+        s << ",\"turn_direction\":"; text(lane.attributeOr("turn_direction", std::string()));
+        s << ",\"intersection_area\":";
+        text(lane.hasAttribute("intersection_area") ? lane.attribute("intersection_area").value() : std::string());
+      };
       bool first = true;
       for (const auto & lane : map->laneletLayer) {
         if (lane.attributeOr("subtype", std::string()) != "road" || !rules->canPass(lane)) continue;
@@ -68,6 +83,16 @@ private:
         first = false;
         s << '"' << lane.id() << "\":{\"center\":[";
         points(lane.centerline());
+        // Road elevation: Autoware's mission planner gives a route goal the
+        // height of the route lanelet, not of the (possibly sloped) shoulder.
+        s << "],\"center3d\":[";
+        bool first_road_point = true;
+        for (const auto & point : lane.centerline()) {
+          if (!std::isfinite(point.z())) throw std::runtime_error("nonfinite road elevation");
+          if (!first_road_point) s << ',';
+          first_road_point = false;
+          s << '[' << point.x() << ',' << point.y() << ',' << point.z() << ']';
+        }
         s << "],\"polygon\":["; points(lane.polygon2d());
         s << "],\"following\":[";
         bool initial = true;
@@ -83,8 +108,8 @@ private:
           if (!initial) s << ',';
           initial = false; s << next->id();
         }
-        s << "],\"intersection\":" <<
-          ((lane.hasAttribute("intersection_area") || lane.attributeOr("turn_direction", std::string()) != "") ? "true" : "false");
+        s << "]";
+        lane_facts(lane);
         s << ",\"right_shoulders\":[";
         initial = true;
         // Same native boundary identity and orientation as RouteHandler::getRightShoulderLanelet.
@@ -95,15 +120,18 @@ private:
           if (!initial) s << ',';
           initial = false; s << other.id();
         }
-        s << "],\"right_shoulder_permissions\":{";
+        // Shared boundary line type/subtype (no permission is decided here).
+        s << "],\"right_shoulder_boundaries\":{";
         initial = true;
         for (const auto & other : map->laneletLayer.findUsages(lane.rightBound())) {
           if (other.attributeOr("subtype", std::string()) != "road_shoulder" ||
               other.leftBound() != lane.rightBound()) continue;
           if (!initial) s << ',';
           initial = false;
-          s << '"' << other.id() << "\":" <<
-            (lane.rightBound().attributeOr("lane_change", std::string()) == "yes" ? "true" : "false");
+          s << '"' << other.id() << "\":{\"type\":";
+          text(lane.rightBound().attributeOr("type", std::string()));
+          s << ",\"subtype\":"; text(lane.rightBound().attributeOr("subtype", std::string()));
+          s << '}';
         }
         s << "}}";
       }
@@ -130,8 +158,8 @@ private:
         s << "],\"native_lane_type\":\"" << (parking_refuge ? "parking" : "shoulder") << "\"";
         s << ",\"simulation_refuge\":" <<
           (lane.attributeOr("simulation_refuge", std::string()) == "yes" ? "true" : "false");
-        s << ",\"intersection\":" <<
-          ((lane.hasAttribute("intersection_area") || lane.attributeOr("turn_direction", std::string()) != "") ? "true" : "false") << '}';
+        lane_facts(lane);
+        s << '}';
       }
       s << "},\"crosswalks\":[";
       first = true;
@@ -139,6 +167,20 @@ private:
         if (lane.attributeOr("subtype", std::string()) != "crosswalk") continue;
         if (!first) s << ',';
         first = false; s << '['; points(lane.polygon2d()); s << ']';
+      }
+      s << "],\"intersection_areas\":[";
+      first = true;
+      for (const auto & area : map->polygonLayer) {
+        if (area.attributeOr("type", std::string()) != "intersection_area" || area.size() < 3) continue;
+        if (!first) s << ',';
+        first = false; s << '['; points(area); s << ']';
+      }
+      s << "],\"stop_lines\":[";
+      first = true;
+      for (const auto & line : map->lineStringLayer) {
+        if (line.attributeOr("type", std::string()) != "stop_line" || line.size() < 2) continue;
+        if (!first) s << ',';
+        first = false; s << '['; points(line); s << ']';
       }
       s << "]}";
       out.data = s.str(); valid_ = true;
