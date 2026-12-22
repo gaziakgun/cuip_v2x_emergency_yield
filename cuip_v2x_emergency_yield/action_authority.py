@@ -36,6 +36,8 @@ PROFILE_INTERFACES = {
     # Architecture C (EXPERIMENTAL; REQUIRES VEHICLE TEAM REVIEW, vehicle_hil_approval.py):
     # the coordinator's own moderate-stop source only; no velocity limit, routing or operation mode.
     'vehicle_hil_stop_only': frozenset((STOP,)),
+    # H2b (creep-speed braking test, DBW enabled): the same single grant; nothing more.
+    'vehicle_hil_h2b': frozenset((STOP,)),
     'native_pull_over': INTERFACES,
 }
 PROFILES = tuple(PROFILE_INTERFACES)

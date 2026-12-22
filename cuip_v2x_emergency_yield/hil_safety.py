@@ -18,6 +18,11 @@ behaviour.
   and every release are blocked (``block``), protective stops are sent anyway (``protective``), and a latched
   operator alarm ``dbw_not_disabled`` is raised (test card A11: abort, press B). It never disarms and never
   removes a stop: the operator and the safety driver recover. ``/vehicle/status/control_mode`` is not used (D13).
+  H2b (``dbw_interlock.require`` = ``enabled``, profile vehicle_hil_h2b only): the DBW must instead be verified
+  ENABLED on all three reports to arm. While armed, a DBW the safety driver disabled (takeover, B) blocks new
+  stops and releases WITHOUT an alarm (the expected end of a run; our stop stays); a fault, a stale or missing
+  report latches the alarm ``dbw_fault_or_unknown`` (protective stops still go out). The operator reset (R1)
+  needs the DBW verified DISABLED in both modes.
 * ``ContextAlarm`` (Y6): a latched, operator-acknowledged alarm when localization, trajectory or
   route, once fresh, becomes stale (``context_lost_<kind>``). It does not command a stop: without
   context the coordinator cannot decide a yield, so the alarm tells the operator (and the test
@@ -30,11 +35,13 @@ import math
 
 ARMING_MAX_WINDOW_S = 900.
 H2_MAX_SPEED_LIMIT_MPS = .5          # the H2 (stationary) lock may not be set above this on a vehicle
+H2B_MAX_SPEED_LIMIT_MPS = 3.5        # the H2b (creep-speed) lock may not be set above this on a vehicle
 CONTEXT_KINDS = ('localization', 'trajectory', 'route')
 H2_SPEED_LOCK = 'h2_speed_lock'
 CONTEXT_LOST = {kind: 'context_lost_'+kind for kind in CONTEXT_KINDS}
 DBW_NOT_DISABLED = 'dbw_not_disabled'
-OPERATOR_ALARMS = (H2_SPEED_LOCK,) + tuple(CONTEXT_LOST.values()) + (DBW_NOT_DISABLED,)
+DBW_FAULT = 'dbw_fault_or_unknown'   # H2b: the DBW report faulted, went stale or missing while armed
+OPERATOR_ALARMS = (H2_SPEED_LOCK,) + tuple(CONTEXT_LOST.values()) + (DBW_NOT_DISABLED, DBW_FAULT)
 
 # Raptor DBW reports (raptor_dbw_msgs): report key -> (message type name, fault flags in that message).
 DBW_NAMESPACE = '/raptor_dbw_interface'
@@ -44,6 +51,14 @@ DBW_REPORTS = dict(brake=('BrakeReport', ('fault_brake_system',)),
 DBW_REPORT_MAX_AGE_S = 'dbw_report_max_age_s'
 DBW_REPORT_MAX_AGE_LIMIT_S = 1.0     # the vehicle profile may not accept older reports than this
 DBW_DISABLED, DBW_ENABLED, DBW_UNKNOWN = 'DBW DISABLED', 'DBW ENABLED OR FAULT: ABORT (A11)', 'DBW UNKNOWN: do not arm (P4)'
+# H2b: what the DBW must be for arming (dbw_interlock.require) and whether arming needs AUTONOMOUS.
+DBW_REQUIRE = 'dbw_interlock.require'
+DBW_REQUIRE_DISABLED, DBW_REQUIRE_ENABLED = 'disabled', 'enabled'
+ARMING_REQUIRE_AUTONOMOUS = 'arming.require_autonomous'
+# H2b verdicts; every one starts with 'H2b' (the station and the observer show the H2b banner from it).
+H2B_ENABLED, H2B_TAKEOVER = 'H2b DBW ENABLED: vehicle moving', 'H2b DBW DISABLED: driver took over'
+H2B_FAULT, H2B_UNKNOWN = 'H2b DBW FAULT: ABORT (B)', 'H2b DBW UNKNOWN: do not arm / ABORT (B)'
+H2B_RESET_REFUSAL = 'take over (B) and disengage first'
 
 HIL_TRIGGER_WITHOUT_AUTONOMOUS = 'hil_trigger_without_autonomous'
 HIL_INTEGRATION_NOTE = 'HIL integration mode: AUTONOMOUS not required; no physical effect only while the DBW is not enabled'
@@ -64,7 +79,10 @@ DEFAULTS = {'arming.enabled': False, 'arming.window_s': 300.,
             # sets it, any other profile refuses to start with it (deployment.py). Release rules are unchanged.
             HIL_TRIGGER_WITHOUT_AUTONOMOUS: False,
             # DBW interlock (decision 2026-12-19): default off; only vehicle_hil_stop_only enables it.
-            'dbw_interlock.enabled': False, 'dbw_interlock.namespace': DBW_NAMESPACE, DBW_REPORT_MAX_AGE_S: .5}
+            'dbw_interlock.enabled': False, 'dbw_interlock.namespace': DBW_NAMESPACE, DBW_REPORT_MAX_AGE_S: .5,
+            # H2b (vehicle_hil_h2b only; deployment.py refuses them anywhere else): DBW must be ENABLED to arm, and
+            # Autoware AUTONOMOUS.
+            DBW_REQUIRE: DBW_REQUIRE_DISABLED, ARMING_REQUIRE_AUTONOMOUS: False}
 
 
 def _positive(value, name):
@@ -167,13 +185,25 @@ class H2Lock:
 
 
 class DbwInterlock:
-    """The DBW must be verified disabled (three Raptor reports). Monotonic clock. No ROS."""
+    """The DBW must be verified disabled (three Raptor reports), or in H2b (``require`` 'enabled') verified
+    enabled to arm. Monotonic clock. No ROS."""
 
-    def __init__(self, max_age_s, available=True):
+    def __init__(self, max_age_s, available=True, require=DBW_REQUIRE_DISABLED):
         self.max_age_s = _positive(max_age_s, DBW_REPORT_MAX_AGE_S)
+        if require not in (DBW_REQUIRE_DISABLED, DBW_REQUIRE_ENABLED):
+            raise ValueError(f'{DBW_REQUIRE} must be {DBW_REQUIRE_DISABLED!r} or {DBW_REQUIRE_ENABLED!r}')
+        self.require = require
         self.available = available   # False: raptor_dbw_msgs not importable -> never verified (fail closed)
         self.reports = {}            # key -> dict(enabled, faults, t)
         self.latched = None          # dict(since, detail)
+
+    @property
+    def h2b(self):
+        return self.require == DBW_REQUIRE_ENABLED
+
+    @property
+    def alarm_name(self):
+        return DBW_FAULT if self.h2b else DBW_NOT_DISABLED
 
     def observe(self, key, msg, now):
         faults = [f for f in DBW_REPORTS[key][1] if bool(getattr(msg, f, False))]
@@ -197,7 +227,51 @@ class DbwInterlock:
                 out.append(f'{key} report {now-r["t"]:.2f} s old > {DBW_REPORT_MAX_AGE_S} {self.max_age_s:g}')
         return out
 
+    def enabled_problems(self, now):
+        """H2b: every reason the DBW is not verified ENABLED (empty = all three enabled, fault-free, fresh)."""
+        if not self.available:
+            return ['raptor_dbw_msgs not installed']
+        out = []
+        for key in DBW_REPORTS:
+            r = self.reports.get(key)
+            if r is None:
+                out.append(f'{key} report missing')
+                continue
+            if not r['enabled']:
+                out.append(f'{key} not enabled')
+            if r['faults']:
+                out.append(f'{key} fault '+','.join(r['faults']))
+            if now-r['t'] > self.max_age_s:
+                out.append(f'{key} report {now-r["t"]:.2f} s old > {DBW_REPORT_MAX_AGE_S} {self.max_age_s:g}')
+        return out
+
+    def state(self, now):
+        """'enabled' | 'disabled' (all three, fault-free, fresh) | 'takeover' (fault-free and fresh, some disabled:
+        a disengagement in progress) | 'fault' (any fault flag) | 'unknown' (missing, stale or not installed)."""
+        if not self.available or any(self.reports.get(k) is None for k in DBW_REPORTS):
+            return 'unknown'
+        reports = [self.reports[k] for k in DBW_REPORTS]
+        if any(r['faults'] for r in reports):
+            return 'fault'
+        if any(now-r['t'] > self.max_age_s for r in reports):
+            return 'unknown'
+        enabled = [r['enabled'] for r in reports]
+        return 'enabled' if all(enabled) else 'disabled' if not any(enabled) else 'takeover'
+
+    def arm_problem(self, now):
+        """Why arming is refused by the DBW ('' = it allows arming). Never latches."""
+        if self.h2b:
+            return '; '.join(self.enabled_problems(now))
+        return self.block(now, latch=False)
+
+    def release_problem(self, now):
+        """Why the operator reset (R1) is refused by the DBW: in both modes it needs the DBW verified DISABLED."""
+        return '; '.join(self.problems(now))
+
     def verdict(self, now):
+        if self.h2b:
+            return dict(enabled=H2B_ENABLED, disabled=H2B_TAKEOVER, takeover=H2B_TAKEOVER, fault=H2B_FAULT,
+                        unknown=H2B_UNKNOWN)[self.state(now)]
         problems = self.problems(now)
         if not problems:
             return DBW_DISABLED
@@ -207,7 +281,18 @@ class DbwInterlock:
 
     def block(self, now, latch=True):
         """Why NEW behaviour (arming, a new stop, a release) must not start ('' = DBW verified disabled).
-        Latches the alarm unless ``latch`` is False (status and arming-precondition queries never latch)."""
+        Latches the alarm unless ``latch`` is False (status and arming-precondition queries never latch).
+        H2b: '' while verified enabled; a takeover blocks without an alarm; a fault or an unknown state latches."""
+        if self.h2b:
+            state = self.state(now)
+            if state == 'enabled':
+                return ''
+            if state in ('disabled', 'takeover'):
+                return 'DBW disabled by the safety driver (takeover): ' + '; '.join(self.enabled_problems(now))
+            detail = '; '.join(self.enabled_problems(now))
+            if latch and self.latched is None:
+                self.latched = dict(since=round(now, 3), detail=detail)
+            return detail
         problems = self.problems(now)
         if not problems:
             return ''
@@ -217,14 +302,23 @@ class DbwInterlock:
         return detail
 
     def protective(self, now):
-        """A protective stop is NEVER blocked; the alarm latches if the DBW is not verified disabled."""
+        """A protective stop is NEVER blocked; the alarm latches if the DBW is not verified disabled
+        (H2b: if it is faulted or unknown; enabled and a takeover are expected while moving)."""
         why = self.block(now, latch=False)
+        if self.h2b and self.state(now) in ('enabled', 'disabled', 'takeover'):
+            return ''
         if why and self.latched is None:
             self.latched = dict(since=round(now, 3), detail='protective stop sent while '+why)
         return why
 
     def acknowledge(self, now):
-        """Clears the alarm only while the DBW is verified disabled again (after B)."""
+        """Clears the alarm only while the DBW is verified disabled again (after B). H2b: while it is fault-free
+        and fresh again (enabled, disabled or a takeover)."""
+        if self.h2b:
+            if self.state(now) in ('fault', 'unknown'):
+                return False, 'DBW faulted or unknown: ' + '; '.join(self.enabled_problems(now))
+            self.latched = None
+            return True, ''
         why = self.block(now, latch=False)
         if why:
             return False, 'DBW not verified disabled: '+why
@@ -233,7 +327,7 @@ class DbwInterlock:
 
     def status(self, now):
         return dict(verdict=self.verdict(now), blocking=self.block(now, latch=False) or None, alarm=self.latched,
-                    max_age_s=self.max_age_s,
+                    max_age_s=self.max_age_s, require=self.require,
                     reports={k: None if r is None else dict(enabled=r['enabled'], faults=r['faults'],
                                                             age_s=round(now-r['t'], 2))
                              for k, r in ((k, self.reports.get(k)) for k in DBW_REPORTS)})

@@ -11,6 +11,11 @@ One DDS participant. Reads commands, one per line, on stdin; writes one JSON res
   inject start LAT LON HEADING_DEG SPEED_MPS [DURATION_S]
                                       start a test: create the /v2x_hil BSM publisher and send the synthetic
                                       station 0xF0000001 at 10 Hz, dead-reckoned from the start point
+  inject behind DIST SPEED [--lateral M] [--side left|right] [--duration S]
+                                      as inject start, from the ego pose (/localization/kinematic_state, refused
+                                      if older than 0.5 s): DIST m back along the ego heading and M m to the side
+                                      (default 3.5 left), heading = ego heading; default duration
+                                      ceil((DIST+40)/(SPEED-ego speed)+10) s, at most MAX_TEST_S
   inject speed SPEED_MPS              change the synthetic speed (0 = parked)
   inject pause | resume               stop / restart sending (the publisher stays; loss-of-input tests)
   inject stop                         end the test: stop sending and DESTROY the publisher
@@ -33,6 +38,12 @@ sends is ignored. The GUI therefore needs no DDS participant of its own.
 
 The temporary set_stop client used by "reset" exists only during that explicit operator command
 (reset_stop.py), as before.
+
+--profile vehicle_hil_h2b (H2b, DBW ENABLED, vehicle moving; H2B_SESSION_COMMANDS.md): the station checks the
+H2b approval stage, shows the banner "H2b — DBW ENABLED — vehicle moving", and refuses R1 unless it sees the
+DBW DISABLED on all three reports AND Autoware not in AUTONOMOUS (/api/operation_mode/state; second layer,
+the coordinator refuses prepare_reset likewise). The pose and the map projector (for `inject behind`) and the
+operation mode are extra SUBSCRIPTIONS of the same node (no new participant) in both profiles.
 """
 import argparse
 import json
@@ -49,16 +60,22 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
-from .deployment import HIL_STATION_ID, HIL_TOPIC_PREFIX, VEHICLE_HIL_REVIEW_NOTE
+from .deployment import (HIL_STATION_ID, HIL_TOPIC_PREFIX, VEHICLE_HIL_REVIEW_NOTE, VEHICLE_HIL_PROFILE,
+                         VEHICLE_HIL_H2B_PROFILE, VEHICLE_HIL_PROFILES)
 from .reset_stop import SOURCE, WATCHDOG_SOURCE, StopReset
 from . import status_split
 from .hil_safety import DBW_DISABLED, DBW_ENABLED, DBW_NAMESPACE, DBW_REPORTS, DBW_UNKNOWN  # noqa: F401
+from .hil_safety import H2B_ENABLED, H2B_TAKEOVER, H2B_FAULT, H2B_UNKNOWN, H2B_RESET_REFUSAL
 
 BSM_TOPIC = HIL_TOPIC_PREFIX + 'observations/bsm'
 STATION_HEX = '%08X' % HIL_STATION_ID
 MAX_TEST_S = 600.
 RATE_HZ = 10.
 EARTH_R = 6378137.
+POSE_MAX_AGE_S = .5                 # inject behind: the ego pose may be at most this old
+BEHIND_LATERAL_M = 3.5              # inject behind: default lateral offset (one lane width, left)
+H2B_BANNER = 'H2b — DBW ENABLED — vehicle moving'
+H2_BANNER = 'H2 — stationary — DBW must be DISABLED'
 SERVICES = dict(arm='/v2x/emergency_yield/arm', disarm='/v2x/emergency_yield/disarm',
                 ack='/v2x/emergency_yield/acknowledge_alarms', confirm='/v2x/emergency_yield/confirm_resume')
 
@@ -97,6 +114,83 @@ def advance(lat, lon, heading_deg, distance_m):
     h = math.radians(heading_deg)
     dn, de = distance_m * math.cos(h), distance_m * math.sin(h)
     return lat + math.degrees(dn / EARTH_R), lon + math.degrees(de / (EARTH_R * math.cos(math.radians(lat))))
+
+
+def behind_offset(x, y, yaw, dist_m, lateral_m=BEHIND_LATERAL_M, side='left'):
+    """Map point ``dist_m`` back along the heading ``yaw`` (rad, map frame) and ``lateral_m`` to ``side`` of (x, y).
+    Same geometry as h2_tools h2_inject_cmd --mode geometric and the panel generator's straight seeding behind
+    (amb_s = ego_s - initial_gap_m), without a lane: the start heading is the ego heading."""
+    if side not in ('left', 'right'):
+        raise ValueError('--side must be left or right')
+    for name, v in (('DIST', dist_m), ('--lateral', lateral_m)):
+        if not math.isfinite(v) or v < 0:
+            raise ValueError(name + ' must be finite and >= 0')
+    sgn = 1. if side == 'left' else -1.
+    c, s = math.cos(yaw), math.sin(yaw)
+    return x - dist_m * c - sgn * lateral_m * s, y - dist_m * s + sgn * lateral_m * c
+
+
+def behind_duration(dist_m, speed_mps, ego_speed_mps):
+    """Default test duration: the ambulance closes DIST, passes 40 m beyond, plus 10 s; capped at MAX_TEST_S."""
+    closing = speed_mps - max(0., ego_speed_mps)
+    if not closing > 0:
+        raise ValueError(f'SPEED {speed_mps:g} m/s does not exceed the ego speed {ego_speed_mps:.2f} m/s: the '
+                         'ambulance would never close; give --duration explicitly')
+    return float(min(MAX_TEST_S, math.ceil((dist_m + 40.) / closing + 10.)))
+
+
+def yaw_of(q):
+    """Yaw (rad) of a geometry_msgs quaternion."""
+    return math.atan2(2. * (q.w * q.z + q.x * q.y), 1. - 2. * (q.y * q.y + q.z * q.z))
+
+
+class MapGeo:
+    """Map x/y <-> WGS84 with the coordinator's own projector (map_info_projection), plus the true-north
+    bearing of a map direction (as h2_inject_cmd true_heading)."""
+
+    def __init__(self, info):
+        from .map_info_projection import MapInfoProjection
+        from pyproj import Geod
+        from pyproj.enums import TransformDirection
+        self.proj = MapInfoProjection(info)
+        self.geod = Geod(ellps='WGS84')
+        self.inverse_direction = TransformDirection.INVERSE
+
+    def inverse(self, x, y):
+        lon, lat = self.proj.transformer.transform(x, y, direction=self.inverse_direction)
+        return lat, lon
+
+    def forward(self, lat, lon):
+        return self.proj.forward(lat, lon)
+
+    def heading_deg(self, x, y, yaw):
+        """Bearing clockwise from true north (deg) of map direction ``yaw`` at (x, y): the BSM heading."""
+        lat1, lon1 = self.inverse(x, y)
+        lat2, lon2 = self.inverse(x + 10. * math.cos(yaw), y + 10. * math.sin(yaw))
+        az, _, _ = self.geod.inv(lon1, lat1, lon2, lat2)
+        return az % 360.
+
+
+def parse_behind(args):
+    """``inject behind DIST SPEED [--lateral M] [--side left|right] [--duration S]`` -> dict."""
+    usage = 'inject behind DIST SPEED [--lateral M] [--side left|right] [--duration S]'
+    pos, opt, i = [], dict(lateral=BEHIND_LATERAL_M, side='left', duration=None), 0
+    while i < len(args):
+        a = args[i]
+        if a in ('--lateral', '--side', '--duration'):
+            if i + 1 >= len(args):
+                raise ValueError(usage)
+            opt[a[2:]] = args[i + 1] if a == '--side' else float(args[i + 1])
+            i += 2
+        else:
+            pos.append(float(a))
+            i += 1
+    if len(pos) != 2:
+        raise ValueError(usage)
+    dist, speed = pos
+    if not math.isfinite(dist) or dist <= 0 or not math.isfinite(speed) or speed < 0:
+        raise ValueError('DIST must be > 0 and SPEED >= 0 (finite)')
+    return dict(dist=dist, speed=speed, **opt)
 
 
 class Injector:
@@ -149,8 +243,9 @@ DBW_FRESH_S = .5                    # = hil_safety.DEFAULTS[dbw_report_max_age_s
 class DbwMonitor:
     """Pure state of the three Raptor reports (no ROS). Display only."""
 
-    def __init__(self, namespace=DBW_NAMESPACE, available=True, fresh_s=DBW_FRESH_S):
+    def __init__(self, namespace=DBW_NAMESPACE, available=True, fresh_s=DBW_FRESH_S, h2b=False):
         self.namespace, self.available, self.fresh_s = namespace.rstrip('/'), available, fresh_s
+        self.h2b = h2b                  # H2b: enabled is the expected state while moving (not recorded as bad)
         self.reports = {}
         self.seen_bad = []              # (wall time, report, kind): latched until the station exits
 
@@ -161,7 +256,7 @@ class DbwMonitor:
         faults = [f for f in DBW_REPORTS[key][1] if bool(getattr(msg, f, False))]
         enabled = bool(getattr(msg, 'enabled', False))
         self.reports[key] = dict(enabled=enabled, faults=faults, t=now)
-        for kind, bad in (('enabled', enabled), ('fault', bool(faults))):
+        for kind, bad in (('enabled', enabled and not self.h2b), ('fault', bool(faults))):
             if bad and not any(r == key and k == kind for _, r, k in self.seen_bad):
                 self.seen_bad.append((time.time() if wall is None else wall, key, kind))
 
@@ -187,7 +282,13 @@ class DbwMonitor:
             verdict = DBW_DISABLED
         else:
             verdict = DBW_UNKNOWN
-        return dict(verdict=verdict, disabled=verdict == DBW_DISABLED, alarms=alarms, reports=reports,
+        fresh = all(v['age_s'] is not None and v['age_s'] <= self.fresh_s for v in reports.values())
+        enabled_all = fresh and all(v['enabled'] and not v['faults'] for v in reports.values())
+        if self.h2b:
+            faulted = any(v['faults'] for v in reports.values())
+            verdict = (H2B_FAULT if faulted else H2B_UNKNOWN if not fresh else H2B_ENABLED if enabled_all
+                       else H2B_TAKEOVER)
+        return dict(verdict=verdict, disabled=not alarms, enabled_all=enabled_all, alarms=alarms, reports=reports,
                     namespace=self.namespace, msgs_available=self.available,
                     seen_this_session=[dict(t=round(t, 1), report=r, kind=k) for t, r, k in self.seen_bad])
 
@@ -201,9 +302,37 @@ def dbw_message_types():
     return {key: getattr(raptor, name) for key, (name, _) in DBW_REPORTS.items()}
 
 
+def h2b_reset_refusal(dbw_summary, operation_mode):
+    """H2b R1 rule at the station (second layer): '' only if the DBW is verified DISABLED on all three reports AND
+    Autoware's operation mode is known and not AUTONOMOUS. ``operation_mode``: the mode name or None."""
+    why = []
+    if not dbw_summary.get('disabled'):
+        why.append('DBW not verified disabled on all three reports ('
+                   + ', '.join(dbw_summary.get('alarms') or ['unknown']) + ')')
+    if operation_mode is None:
+        why.append('Autoware operation mode unknown (/api/operation_mode/state not received)')
+    elif operation_mode == 'AUTONOMOUS':
+        why.append('Autoware still AUTONOMOUS')
+    return ('reset refused: ' + H2B_RESET_REFUSAL + ': ' + '; '.join(why)) if why else ''
+
+
+def mode_banner(h2b, dbw_summary):
+    """The station's profile banner (shown by the observer)."""
+    if not h2b:
+        return H2_BANNER
+    verdict = dbw_summary.get('verdict')
+    return H2B_BANNER if verdict == H2B_ENABLED else 'H2b — ' + str(verdict)
+
+
+OPERATION_MODES = {1: 'STOP', 2: 'AUTONOMOUS', 3: 'LOCAL', 4: 'REMOTE'}
+
+
 class Station(StopReset):
-    def __init__(self, dbw_namespace=DBW_NAMESPACE):
+    def __init__(self, dbw_namespace=DBW_NAMESPACE, profile=VEHICLE_HIL_PROFILE):
         super().__init__(NODE_NAME)
+        if profile not in VEHICLE_HIL_PROFILES:
+            raise ValueError(f'--profile must be one of {VEHICLE_HIL_PROFILES}')
+        self.profile, self.h2b = profile, profile == VEHICLE_HIL_H2B_PROFILE
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.latest = {}
         # Coordinator: the compact status (10 Hz) and, when the bench enables it, the detailed one (status_split.py).
@@ -213,15 +342,38 @@ class Station(StopReset):
             self.create_subscription(String, topic, lambda m, key=key: self.on_json(key, m), latched)
         # DBW monitor: subscriptions only (best effort is compatible with Raptor's reliable publishers).
         types = dbw_message_types()
-        self.dbw = DbwMonitor(dbw_namespace, available=types is not None)
+        self.dbw = DbwMonitor(dbw_namespace, available=types is not None, h2b=self.h2b)
         for key, cls in (types or {}).items():
             self.create_subscription(cls, self.dbw.topic(key),
                                      lambda m, key=key: self.dbw.update(key, m, time.monotonic()),
                                      QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        # inject behind (ego pose + map projector) and the H2b R1 rule (operation mode): subscriptions only.
+        from nav_msgs.msg import Odometry
+        from autoware_map_msgs.msg import MapProjectorInfo
+        from autoware_adapi_v1_msgs.msg import OperationModeState
+        self.pose, self.geo, self.geo_error, self.operation_mode = None, None, '', None
+        self.create_subscription(Odometry, '/localization/kinematic_state', self.on_pose,
+                                 QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self.create_subscription(MapProjectorInfo, '/map/map_projector_info', self.on_projector, latched)
+        self.create_subscription(OperationModeState, '/api/operation_mode/state', self.on_operation_mode, latched)
         self.injector = Injector()
         self.bsm_pub = None
         self.create_timer(1./RATE_HZ, self.on_timer)
         self.events = []
+
+    def on_pose(self, msg):
+        p, v = msg.pose.pose, msg.twist.twist.linear
+        self.pose = dict(x=p.position.x, y=p.position.y, yaw=yaw_of(p.orientation), speed=math.hypot(v.x, v.y),
+                         t=time.monotonic())
+
+    def on_projector(self, msg):
+        try:
+            self.geo, self.geo_error = MapGeo(msg), ''
+        except (ValueError, ImportError) as exc:
+            self.geo, self.geo_error = None, str(exc)
+
+    def on_operation_mode(self, msg):
+        self.operation_mode = OPERATION_MODES.get(msg.mode, f'mode {msg.mode}')
 
     def on_json(self, key, msg):
         try:
@@ -241,6 +393,31 @@ class Station(StopReset):
         self.injector.start(time.monotonic(), lat, lon, heading, speed, duration)
         self.bsm_pub = self.create_publisher(String, BSM_TOPIC, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
         return f'test started: station 0x{STATION_HEX} on {BSM_TOPIC} at {RATE_HZ:g} Hz'
+
+    def inject_behind(self, opts, now=None):
+        """``inject behind``: start the synthetic ambulance behind the ego (see the module docstring)."""
+        now = time.monotonic() if now is None else now
+        pose = self.pose
+        if pose is None:
+            raise RuntimeError('inject behind refused: no ego pose received on /localization/kinematic_state')
+        age = now - pose['t']
+        if age > POSE_MAX_AGE_S:
+            raise RuntimeError(f'inject behind refused: ego pose {age:.2f} s old > {POSE_MAX_AGE_S:g} s')
+        if self.geo is None:
+            raise RuntimeError('inject behind refused: no map projector (/map/map_projector_info) '
+                               + (self.geo_error or 'received'))
+        x, y = behind_offset(pose['x'], pose['y'], pose['yaw'], opts['dist'], opts['lateral'], opts['side'])
+        lat, lon = self.geo.inverse(x, y)
+        heading = self.geo.heading_deg(x, y, pose['yaw'])
+        duration = opts['duration'] if opts['duration'] is not None else behind_duration(
+            opts['dist'], opts['speed'], pose['speed'])
+        message = self.inject_start(lat, lon, heading, opts['speed'], duration)
+        return (f"{message}; start {opts['dist']:g} m behind, {opts['lateral']:g} m {opts['side']} of the ego: "
+                f"map x {x:.2f} y {y:.2f}, lat {lat:.7f} lon {lon:.7f}, heading {heading:.2f} deg (ego heading), "
+                f"speed {opts['speed']:g} m/s, ego speed {pose['speed']:.2f} m/s, duration {duration:g} s"), dict(
+                    x=round(x, 3), y=round(y, 3), lat=lat, lon=lon, heading_deg=round(heading, 3), duration_s=duration,
+                    ego=dict(x=round(pose['x'], 3), y=round(pose['y'], 3), yaw=round(pose['yaw'], 5),
+                             speed_mps=round(pose['speed'], 3), age_s=round(age, 3)))
 
     def inject_stop(self, why='operator'):
         self.injector.test = None
@@ -272,7 +449,13 @@ class Station(StopReset):
         ack = c.get('stop_acknowledgment') or {}
         ctx = hs.get('context') or {}
         stale = ctx.get('stale') if 'stale' in ctx else sorted(k for k, v in (ctx.get('fresh') or {}).items() if not v)
+        h2b = getattr(self, 'h2b', False)
+        dbw = self.dbw.summary(now)
+        pose = getattr(self, 'pose', None)
         return dict(label='HIL TEST STATION — '+VEHICLE_HIL_REVIEW_NOTE,
+                    profile=getattr(self, 'profile', VEHICLE_HIL_PROFILE), mode_banner=mode_banner(h2b, dbw),
+                    operation_mode=getattr(self, 'operation_mode', None),
+                    ego=None if pose is None else dict(speed_mps=round(pose['speed'], 2), age_s=round(now-pose['t'], 2)),
                     coordinator=dict(age_s=None if ct is None else round(now-ct, 2), state=c.get('state'),
                                      reason=c.get('reason'), faults=c.get('faults'), armed=(hs.get('arming') or {}),
                                      encounter_armed=hs.get('encounter_armed'), alarms=hs.get('alarms'),
@@ -292,7 +475,7 @@ class Station(StopReset):
                     supervisor=dict(age_s=None if st is None else round(now-st, 2), node_state=s.get('node_state'),
                                     alarm=s.get('alarm'), latch_reason=s.get('latch_reason'),
                                     operator_alarms=s.get('operator_alarms')),
-                    dbw=self.dbw.summary(now),
+                    dbw=dbw,
                     gate_sources=None if self.state is None else list(self.state.requested_sources),
                     injector=self.injector.status(now))
 
@@ -312,7 +495,12 @@ class Station(StopReset):
             if '--confirm-scene-clear' not in args:
                 return dict(ok=False, message='reset needs --confirm-scene-clear (operator confirms the scene is clear)')
             dbw = self.dbw.summary(time.monotonic())
-            if not dbw['disabled']:
+            if getattr(self, 'h2b', False):
+                # H2b: DBW verified DISABLED on all three AND Autoware not AUTONOMOUS (the coordinator also refuses).
+                why = h2b_reset_refusal(dbw, getattr(self, 'operation_mode', None))
+                if why:
+                    return dict(ok=False, message=why)
+            elif not dbw['disabled']:
                 # R1 removes our stops: never while the DBW is enabled or unknown (card A11 / §5). This also
                 # covers a coordinator that is down (run_reset would then skip prepare_reset).
                 return dict(ok=False, message='reset refused: DBW not verified disabled on all three reports ('
@@ -329,6 +517,9 @@ class Station(StopReset):
                 if len(values) not in (4, 5):
                     raise ValueError('inject start LAT LON HEADING_DEG SPEED_MPS [DURATION_S]')
                 return dict(ok=True, message=self.inject_start(*values))
+            if sub == 'behind':
+                message, start = self.inject_behind(parse_behind(args[1:]))
+                return dict(ok=True, message=message, start=start)
             if sub == 'stop':
                 return dict(ok=True, message=self.inject_stop())
             if self.injector.test is None:
@@ -343,7 +534,7 @@ class Station(StopReset):
             if sub in ('pause', 'resume'):
                 self.injector.test['sending'] = sub == 'resume'
                 return dict(ok=True, message=sub+'d')
-            raise ValueError('inject start|speed|pause|resume|stop')
+            raise ValueError('inject start|behind|speed|pause|resume|stop')
         raise ValueError('unknown command '+cmd)
 
     def run_reset(self):
@@ -418,15 +609,17 @@ def main(args=None):
     parser.add_argument('--status-socket', default='')
     parser.add_argument('--dbw-namespace', default=DBW_NAMESPACE,
                         help='namespace of the Raptor {brake,accelerator_pedal,steering}_report topics (subscribe only)')
+    parser.add_argument('--profile', default=VEHICLE_HIL_PROFILE, choices=VEHICLE_HIL_PROFILES,
+                        help='the coordinator profile this session runs (vehicle_hil_h2b: H2b rules and banner)')
     o = parser.parse_args(args)
     from .deployment import vehicle_hil_approval_warnings, vehicle_hil_isolation_refusal
-    refusal = vehicle_hil_isolation_refusal(os.environ)
+    refusal = vehicle_hil_isolation_refusal(os.environ, profile=o.profile)
     if refusal:
         raise SystemExit(refusal)
     for text in vehicle_hil_approval_warnings(os.environ):
         print('WARNING (approved mode): ' + text, file=sys.stderr, flush=True)
     rclpy.init()
-    node = Station(o.dbw_namespace)
+    node = Station(o.dbw_namespace, o.profile)
     commands = queue.Queue()
 
     def reader():
@@ -435,7 +628,8 @@ def main(args=None):
         commands.put('quit')
     threading.Thread(target=reader, daemon=True).start()
     stream = StatusStream(o.status_socket) if o.status_socket else None
-    print(json.dumps(dict(ok=True, message='station ready; '+VEHICLE_HIL_REVIEW_NOTE)), flush=True)
+    print(json.dumps(dict(ok=True, message=f'station ready ({mode_banner(node.h2b, node.dbw.summary(time.monotonic()))}'
+                          f' / {o.profile}); '+VEHICLE_HIL_REVIEW_NOTE)), flush=True)
     next_status = 0.
     try:
         while True:

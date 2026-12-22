@@ -583,7 +583,7 @@ def test_dbw_interlock_default_off_and_only_the_vehicle_profile_enables_it():
     assert params['dbw_interlock'] == dict(enabled=True, namespace='/raptor_dbw_interface')
     assert params['dbw_report_max_age_s'] == .5
     for name in os.listdir(os.path.join(PACKAGE, 'config')):
-        if name != 'vehicle_hil_stop_only.yaml' and name.endswith('.yaml'):
+        if name not in ('vehicle_hil_stop_only.yaml', 'vehicle_hil_h2b.yaml') and name.endswith('.yaml'):
             assert 'dbw_interlock' not in open(os.path.join(PACKAGE, 'config', name)).read(), name
 
 
@@ -1137,7 +1137,7 @@ def test_status_split_is_pure_and_used_only_for_publishing():
 def test_status_split_defaults_leave_every_other_profile_unchanged():
     assert split.DEFAULTS['status.compact'] is False
     for name in os.listdir(os.path.join(PACKAGE, 'config')):
-        if name.endswith('.yaml') and name != 'vehicle_hil_stop_only.yaml':
+        if name.endswith('.yaml') and name not in ('vehicle_hil_stop_only.yaml', 'vehicle_hil_h2b.yaml'):
             with open(os.path.join(PACKAGE, 'config', name)) as f:
                 assert 'status:' not in f.read().replace('_status:', ''), name
 

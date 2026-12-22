@@ -686,15 +686,16 @@ def main(args=None):
                    'watchdog.status_topic': '/v2x/emergency_yield/supervisor/status',
                    'watchdog.diagnostics_rate_hz': 2.}).items()}
             self.p = p
-            from .deployment import (HIL_PROFILE, VEHICLE_HIL_PROFILE, hil_domain_refusal, hil_isolation_refusal,
+            from .deployment import (HIL_PROFILE, VEHICLE_HIL_PROFILES, hil_domain_refusal, hil_isolation_refusal,
                                      supervisor_vehicle_hil_refusal, vehicle_hil_domain_refusal)
             if p['deployment_profile'] == HIL_PROFILE:
                 refusal = hil_isolation_refusal() or hil_domain_refusal(self.context.get_domain_id())
                 if refusal:
                     raise ValueError(refusal)
-            arch_c = p['deployment_profile'] == VEHICLE_HIL_PROFILE
+            arch_c = p['deployment_profile'] in VEHICLE_HIL_PROFILES
             if arch_c:
-                refusal = supervisor_vehicle_hil_refusal(p) or vehicle_hil_domain_refusal(self.context.get_domain_id())
+                refusal = supervisor_vehicle_hil_refusal(p) or vehicle_hil_domain_refusal(
+                    self.context.get_domain_id(), profile=p['deployment_profile'])
                 if refusal:
                     raise ValueError(refusal)
                 from .deployment import vehicle_hil_approval_warnings
