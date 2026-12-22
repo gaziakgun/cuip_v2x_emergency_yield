@@ -8,7 +8,8 @@ station (--profile vehicle_hil_h2b) is the only injector (`inject behind`) and o
 
   B1  arm REFUSED: DBW disabled / one report stale / not AUTONOMOUS / speed 4 m/s (each names its condition);
       arm accepted with everything nominal
-  B2  nominal: arm -> inject behind 60 15 -> stop request <= 1.1 s -> plant stops; bag analysis PASS
+  B2  nominal: arm -> inject behind 60 15 -> stop request <= 1.5 s -> plant stops; bag analysis PASS
+      (1.5 s = classifier min_track_age_s 1.0 s + its 10 Hz tick + BSM/status transport; measured 1.11-1.26 s)
   B3  D1 fault plant (no deceleration): bag analysis FAIL with "no decel onset" (a reproduced hazard: FAIL)
   B4  DBW disabled mid-run (takeover): (a) before the stop: no new stop; (b) after: our stop stays, no release,
       no alarm
@@ -47,6 +48,7 @@ PROFILE = 'vehicle_hil_h2b'
 CRUISE = 3.
 REPORTS = ('brake', 'accelerator_pedal', 'steering')
 DEFAULT_PLANT = dict(decel=1.5, onset=.3, d1=False, force_speed=None)
+INJECT_TO_REQUEST_MAX_S = 1.5   # H2B_SESSION_COMMANDS.md: stop request within 1.5 s of the inject
 H2B_TOPICS = ['/raptor_dbw_interface/brake_report', '/raptor_dbw_interface/accelerator_pedal_report',
               '/raptor_dbw_interface/steering_report', '/raptor_dbw_interface/accelerator_pedal_cmd',
               '/raptor_dbw_interface/brake_cmd', '/control/vehicle_cmd_gate/is_stopped',
@@ -284,8 +286,9 @@ def b2(ctx):
     r = stopped_run(ctx, 'B2')
     run = (r['analysis']['runs'] or [{}])[0]
     ok = r['analysis']['result'] == 'PASS' and r['inject_to_request_s'] is not None and \
-        r['inject_to_request_s'] <= 1.1 and r['r1_sources_gone']
-    return dict(passed=ok, analysis_verdict=run.get('verdict'), analysis_failures=run.get('failures'), **r)
+        r['inject_to_request_s'] <= INJECT_TO_REQUEST_MAX_S and r['r1_sources_gone']
+    return dict(passed=ok, inject_to_request_max_s=INJECT_TO_REQUEST_MAX_S, analysis_verdict=run.get('verdict'),
+                analysis_failures=run.get('failures'), **r)
 
 
 def b3(ctx):

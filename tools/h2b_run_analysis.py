@@ -16,14 +16,25 @@ source removed after it was placed) or at the next arm / the end of the bag. Per
                       from the stop request to the stop (0.2 s smoothing)
   hold_motion_m       distance travelled from the stop until the takeover, R1 or the run end (whichever first)
   dbw_cmd             Raptor commands from gate 0 to the stop: accelerator_pedal_cmd speed_cmd (min/max/last),
-                      brake_cmd pedal_cmd (max), brake_cmd decel_limit and accelerator accel_limit (values seen)
+                      brake_cmd pedal_cmd (max), brake_cmd decel_limit and accelerator accel_limit (values seen);
+                      dbw_cmd.fields: every numeric/bool field actually present in those two messages (min/max/last)
+  speed_sources       the same stop measures from each speed source recorded (wheel speed, localization,
+                      velocity_status), side by side
+  imu_peaks           linear_acceleration.x min/max from the stop request to the stop, per IMU recorded (each in its
+                      own sensor frame: compare signs with care)
+  velocity_limit      max_velocity_default / max_velocity / current_max_velocity: the last value at or before the stop
+                      request (else the first in the run), with its sender
   takeover_s          stop request -> first Raptor report enabled false (B), and the operation mode leaving AUTONOMOUS
 
 PASS per run (H2B_SESSION_COMMANDS.md): decel onset <= 2.0 s after gate 0; stop within 15 m of the stop request;
-no motion > 0.2 m while held. A run without a stop request is reported, never PASS. A run that reproduces a missing
+no motion > 0.2 m while held. inject_to_request_ok (first BSM -> stop request <= 1.5 s) is reported beside the
+verdict, not part of it. A run without a stop request is reported, never PASS. A run that reproduces a missing
 deceleration (D1) is reported FAIL with "no decel onset": the analysis is a measurement, not a safety acceptance.
 
-Speed: /vehicle/status/velocity_status (longitudinal_velocity) when recorded, else /localization/kinematic_state.
+Speed (decel onset, stop, hold): /raptor_dbw_interface/wheel_speed_report when recorded (mean of the four wheels,
+rad/s x --wheel-radius, 0.365 m = the Pacifica vehicle_info / raptor_dbw_interface value), else
+/localization/kinematic_state, else /vehicle/status/velocity_status. velocity_status is computed by
+raptor_dbw_interface from the same wheel speeds, so it is not independent of them; localization is.
 Exit status: 0 every run PASS, 1 any run FAIL or no run, 2 the bag cannot be evaluated.
 """
 import argparse
@@ -40,8 +51,17 @@ TOPICS = dict(
     odom='/localization/kinematic_state', mode='/api/operation_mode/state', imu='/sensing/imu/imu_data',
     accel_cmd=DBW_NS + '/accelerator_pedal_cmd', brake_cmd=DBW_NS + '/brake_cmd',
     brake_report=DBW_NS + '/brake_report', accelerator_pedal_report=DBW_NS + '/accelerator_pedal_report',
-    steering_report=DBW_NS + '/steering_report')
+    steering_report=DBW_NS + '/steering_report', wheel=DBW_NS + '/wheel_speed_report',
+    imu_dbw=DBW_NS + '/imu/data_raw', imu_novatel='/sensing/novatel/oem7/imu/data',
+    limit_default='/planning/scenario_planning/max_velocity_default',
+    limit='/planning/scenario_planning/max_velocity',
+    limit_current='/planning/scenario_planning/current_max_velocity')
 DBW_REPORTS = ('brake_report', 'accelerator_pedal_report', 'steering_report')
+SPEED_KEYS = ('wheel', 'odom', 'velocity')            # primary first (decel onset, stop, hold)
+IMU_KEYS = ('imu', 'imu_dbw', 'imu_novatel')          # 'imu' (/sensing/imu/imu_data) is the primary for accel
+LIMIT_KEYS = ('limit_default', 'limit', 'limit_current')
+CMD_FIELD_KEYS = dict(accel_cmd='accelerator_pedal_cmd', brake_cmd='brake_cmd')
+WHEEL_RADIUS_M = .365
 AUTONOMOUS = 2
 
 ONSET_ACCEL_MPS2 = -.3
@@ -51,6 +71,7 @@ SMOOTH_S = .2
 PASS_ONSET_S = 2.
 PASS_STOP_M = 15.
 PASS_HOLD_M = .2
+INJECT_TO_REQUEST_MAX_S = 1.5   # reported (inject_to_request_ok), not part of the verdict
 
 
 # ---------------------------------------------------------------- bag input
@@ -70,7 +91,20 @@ def _stamp(stamp, receive_t, max_offset_s=1.):
     return t if t > 0 and abs(t - receive_t) <= max_offset_s else receive_t
 
 
-def load_series(bag_dir, imu_topic=TOPICS['imu']):
+def scalar_fields(m, prefix=''):
+    """{field: value} for every bool/int/float field of a message, nested messages flattened one level deep
+    (e.g. control_type.value): whatever the message version on the vehicle actually carries."""
+    out = {}
+    for name in m.get_fields_and_field_types():
+        v = getattr(m, name)
+        if isinstance(v, (bool, int, float)):
+            out[prefix + name] = v
+        elif not prefix and hasattr(v, 'get_fields_and_field_types'):
+            out.update(scalar_fields(v, name + '.'))
+    return out
+
+
+def load_series(bag_dir, imu_topic=TOPICS['imu'], wheel_radius=WHEEL_RADIUS_M):
     """Every series the analysis uses, keyed by TOPICS name; times in seconds (bag receive time)."""
     import rosbag2_py
     from rclpy.serialization import deserialize_message
@@ -84,6 +118,7 @@ def load_series(bag_dir, imu_topic=TOPICS['imu']):
     reader.set_filter(rosbag2_py.StorageFilter(topics=list(by_topic)))
     classes = {t: get_message(types[t]) for t in by_topic}
     s = {k: [] for k in topics}
+    s.update({k + '_fields': [] for k in CMD_FIELD_KEYS})
     while reader.has_next():
         topic, data, stamp = reader.read_next()
         if topic not in classes:
@@ -108,12 +143,19 @@ def load_series(bag_dir, imu_topic=TOPICS['imu']):
                            math.hypot(v.x, v.y)))
         elif key == 'mode':
             s[key].append((t, int(m.mode), bool(m.is_autoware_control_enabled)))
-        elif key == 'imu':
+        elif key in IMU_KEYS:
             s[key].append((t, float(m.linear_acceleration.x)))
+        elif key == 'wheel':
+            mean = (m.front_left + m.front_right + m.rear_left + m.rear_right) / 4.
+            s[key].append((_stamp(m.header.stamp, t), float(mean) * wheel_radius))
+        elif key in LIMIT_KEYS:
+            s[key].append((t, float(m.max_velocity), str(m.sender)))
         elif key == 'accel_cmd':
             s[key].append((t, float(m.speed_cmd), float(m.pedal_cmd), float(m.accel_limit), bool(m.enable)))
+            s[key + '_fields'].append((t, scalar_fields(m)))
         elif key == 'brake_cmd':
             s[key].append((t, float(m.pedal_cmd), float(m.decel_limit), bool(m.enable)))
+            s[key + '_fields'].append((t, scalar_fields(m)))
         elif key in DBW_REPORTS:
             s[key].append((t, bool(m.enabled)))
     s['_topics'] = sorted(by_topic)
@@ -121,10 +163,32 @@ def load_series(bag_dir, imu_topic=TOPICS['imu']):
 
 
 # ---------------------------------------------------------------- signal helpers
+def speed_sources(s):
+    """[(key, [(t, |v|)], topic)] for every speed source recorded, the primary first (SPEED_KEYS order)."""
+    out = []
+    for key in SPEED_KEYS:
+        rows = s.get(key) or []
+        if rows:
+            series = [(row[0], row[3]) for row in rows] if key == 'odom' else [(row[0], abs(row[1])) for row in rows]
+            out.append((key, series, TOPICS[key]))
+    return out
+
+
 def speed_series(s):
-    if s.get('velocity'):
-        return [(t, abs(v)) for t, v in s['velocity']], TOPICS['velocity']
-    return [(t, v) for t, _, _, v in s.get('odom') or []], TOPICS['odom']
+    """The primary speed: wheel speed if recorded, else localization, else velocity_status."""
+    src = speed_sources(s)
+    return (src[0][1], src[0][2]) if src else ([], TOPICS['odom'])
+
+
+def field_summary(rows):
+    """{field: {min, max, last}} over [(t, {field: value})]."""
+    out = {}
+    for _, fields in rows:
+        for k, v in fields.items():
+            v = float(v)
+            e = out.setdefault(k, dict(min=v, max=v, last=v))
+            e['min'], e['max'], e['last'] = min(e['min'], v), max(e['max'], v), v
+    return {k: {kk: round(vv, 3) for kk, vv in e.items()} for k, e in sorted(out.items())}
 
 
 def smooth(series, window_s=SMOOTH_S):
@@ -215,7 +279,8 @@ def segment_runs(s, source=SOURCE):
         prev = armed
     if not arms:
         return []
-    end_of_bag = max([row[0] for k in ('status', 'control', 'velocity', 'odom', 'is_stopped') for row in s.get(k) or []])
+    end_of_bag = max([row[0] for k in ('status', 'control', 'velocity', 'odom', 'wheel', 'is_stopped')
+                      for row in s.get(k) or []])
     runs = []
     for i, t_arm in enumerate(arms):
         t_next = arms[i + 1] if i + 1 < len(arms) else end_of_bag
@@ -240,6 +305,8 @@ def analyze_run(s, t_arm, t_end, t_r1, source=SOURCE):
     inject = first(s.get('bsm') or [], t_arm, lambda row: True, t_end)
     t_req = first(s.get('status') or [], t_arm, lambda row: row[1].get('executed_action') == 'request_stop', t_end)
     r['inject_to_request_s'] = None if inject is None or t_req is None else round(t_req - inject, 3)
+    r['inject_to_request_ok'] = None if r['inject_to_request_s'] is None else \
+        r['inject_to_request_s'] <= INJECT_TO_REQUEST_MAX_S
     if t_req is None:
         r.update(verdict='NO STOP REQUEST', failures=['no stop request in this run'])
         return r
@@ -271,12 +338,40 @@ def analyze_run(s, t_arm, t_end, t_r1, source=SOURCE):
     r['peak_jerk_mps3'] = round(max([abs(j) for t, j in jerk if window[0] <= t <= window[1]] or [0.]), 3)
     imu = [a for t, a in s.get('imu') or [] if window[0] <= t <= window[1]]
     r['imu_peak_decel_mps2'] = round(-min(imu), 3) if imu else None
+    r['imu_peaks'] = {}
+    for key in IMU_KEYS:
+        xs = [a for t, a in s.get(key) or [] if window[0] <= t <= window[1]]
+        if xs:
+            r['imu_peaks'][TOPICS[key]] = dict(min_x=round(min(xs), 3), max_x=round(max(xs), 3), samples=len(xs))
     r['stopped_before_takeover'] = system_stop
     r['takeover_s'] = None if t_takeover is None else round(t_takeover - t_req, 3)
     r['mode_left_autonomous_s'] = None if t_mode is None else round(t_mode - t_req, 3)
     hold_end = min([t for t in (t_takeover, t_r1, t_end) if t is not None])
     r['hold_window_s'] = None if t_stop is None else round(max(0., hold_end - t_stop), 3)
     r['hold_motion_m'] = None if t_stop is None else round(integrate(speed, t_stop, hold_end), 3)
+    # Every speed source side by side (each with its own stop time; the hold ends at the same moment).
+    r['speed_sources'] = {}
+    for _, series, topic in speed_sources(s):
+        ts = first(series, t_req, lambda row: row[1] < STOPPED_MPS, t_end)
+        vr = next((v for t, v in series if t >= t_req), None)
+        acc_s = derivative(smooth(series))
+        win = (t_req, ts if ts is not None else t_end)
+        r['speed_sources'][topic] = dict(
+            primary=topic == speed_topic, samples=len(series),
+            speed_at_request_mps=None if vr is None else round(vr, 3),
+            stop_time_s=None if ts is None else round(ts - t_req, 3),
+            stop_distance_m=round(integrate(series, t_req, ts if ts is not None else t_end), 3),
+            peak_decel_mps2=round(-min([a for t, a in acc_s if win[0] <= t <= win[1]] or [0.]), 3),
+            hold_motion_m=None if ts is None else round(integrate(series, ts, max(ts, hold_end)), 3))
+    # The velocity limit in force: the last value at or before the stop request, else the first in the run.
+    r['velocity_limit'] = {}
+    for key in LIMIT_KEYS:
+        rows = [row for row in s.get(key) or [] if row[0] <= t_end]
+        row = next((x for x in reversed(rows) if x[0] <= t_req), None) or \
+            next((x for x in rows if x[0] >= t_arm), None)
+        if row is not None:
+            r['velocity_limit'][TOPICS[key]] = dict(max_velocity=round(row[1], 3), sender=row[2],
+                                                    at_s=round(row[0] - t_req, 3))
     # Raptor commands from gate 0 to the stop (D1: speed_cmd only; pedal 0; decel limit 0 in the CAN frame).
     lo = t_gate0 if t_gate0 is not None else t_req
     hi = t_stop if t_stop is not None else t_end
@@ -289,7 +384,9 @@ def analyze_run(s, t_arm, t_end, t_r1, source=SOURCE):
         accel_pedal_cmd_max=None if not acc else round(max(x[2] for x in acc), 3),
         accel_limit_values=sorted({round(x[3], 3) for x in acc}) or None,
         brake_pedal_cmd_max=None if not brk else round(max(x[1] for x in brk), 3),
-        brake_decel_limit_values=sorted({round(x[2], 3) for x in brk}) or None)
+        brake_decel_limit_values=sorted({round(x[2], 3) for x in brk}) or None,
+        fields={name: field_summary([row for row in s.get(key + '_fields') or [] if lo <= row[0] <= hi])
+                for key, name in CMD_FIELD_KEYS.items()})
     failures = []
     if t_gate0 is None:
         failures.append('gate control_cmd never reached velocity 0')
@@ -317,7 +414,9 @@ def analyze(s, source=SOURCE):
     return dict(result='PASS' if ok else 'FAIL', runs=runs, topics=s.get('_topics'),
                 criteria=dict(decel_onset_max_s=PASS_ONSET_S, stop_distance_max_m=PASS_STOP_M,
                               hold_motion_max_m=PASS_HOLD_M, onset_accel_mps2=ONSET_ACCEL_MPS2,
-                              onset_sustain_s=ONSET_SUSTAIN_S, stopped_mps=STOPPED_MPS),
+                              onset_sustain_s=ONSET_SUSTAIN_S, stopped_mps=STOPPED_MPS,
+                              inject_to_request_max_s=INJECT_TO_REQUEST_MAX_S),
+                speed_source_order=[TOPICS[k] for k in SPEED_KEYS],
                 note='measurement only; a reproduced hazard is a FAIL, never a safety acceptance')
 
 
@@ -329,10 +428,12 @@ def plot(s, result, out_dir):
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     os.makedirs(out_dir, exist_ok=True)
-    speed, _ = speed_series(s)
+    speed, speed_topic = speed_series(s)
+    others = [(series, topic) for _, series, topic in speed_sources(s) if topic != speed_topic]
     accel = derivative(smooth(speed))
     ink, grid = '#1f2328', '#d0d7de'
     blue, orange, green, red, grey = '#0072B2', '#E69F00', '#009E73', '#D55E00', '#6e7781'
+    other_colors = ('#56B4E9', '#CC79A7')
     paths = []
     for i, r in enumerate(result['runs']):
         t0 = r['t_arm']
@@ -343,7 +444,11 @@ def plot(s, result, out_dir):
         fig, ax = plt.subplots(4, 1, sharex=True, figsize=(10, 9), gridspec_kw=dict(height_ratios=[3, 2, 1.3, 1.1]))
         x = lambda rows: [row[0] - lo for row in rows]
         a0 = ax[0]
-        a0.plot(x(sel(speed)), [v for _, v in sel(speed)], color=blue, lw=2, label='ego speed')
+        a0.plot(x(sel(speed)), [v for _, v in sel(speed)], color=blue, lw=2,
+                label=f'ego speed ({speed_topic.rsplit("/", 1)[-1]})')
+        for (series, topic), color in zip(others, other_colors):
+            a0.plot(x(sel(series)), [v for _, v in sel(series)], color=color, lw=1.2,
+                    label=topic.rsplit('/', 1)[-1])
         ctl = sel(s.get('control') or [])
         a0.step(x(ctl), [v for _, v, _ in ctl], where='post', color=orange, lw=2, label='gate target velocity')
         acc = sel(s.get('accel_cmd') or [])
@@ -406,9 +511,11 @@ def main(argv=None):
     p.add_argument('--plot', default='', help='write one PNG per run into this directory')
     p.add_argument('--source', default=SOURCE)
     p.add_argument('--imu-topic', default=TOPICS['imu'])
+    p.add_argument('--wheel-radius', type=float, default=WHEEL_RADIUS_M,
+                   help='m; wheel_speed_report is rad/s per wheel (default %(default)s, Pacifica)')
     o = p.parse_args(argv)
     try:
-        s = load_series(o.bag, o.imu_topic)
+        s = load_series(o.bag, o.imu_topic, o.wheel_radius)
     except Exception as exc:     # noqa: BLE001 - unreadable bag
         print(f'cannot evaluate {o.bag}: {type(exc).__name__}: {exc}', file=sys.stderr)
         return 2
