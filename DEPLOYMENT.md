@@ -80,6 +80,9 @@ It can be recovered from cf15811 for a separately authorized lateral stage.
 6. **Status distinguishes decision and execution:** `execution_mode`, `deployment_profile`,
    `recommended_action` (the policy's decision), `executed_action` (the stop command actually
    dispatched this cycle, else `none`), `action_inhibited_reason`, `action_authority`.
+7. **Hypothetical evaluation is SHADOW-replica only** (`hypothetical_shadow.py`, 2026-12-11). See
+   "SHADOW-only hypothetical decision evaluation" below. It is off by default, set by no vehicle
+   profile, and refused at start in any other configuration.
 
 The native pull-over capability gate (`deployment.py`, `startup_refusal`) is unchanged, and no
 launch combination bypasses it. Simulator dynamic timing and the simulator rear-yield policy remain
@@ -237,6 +240,57 @@ The hardening does not change them.
   never releases a stop because it exits. Remove a remaining own or watchdog stop with
   `reset_stop --confirm-scene-clear` after `change_to_stop`, with the scene clear.
 
+## SHADOW-only hypothetical decision evaluation
+
+Purpose: in the physical-vehicle SHADOW test the vehicle is parked in MANUAL, so the coordinator
+stays `IDLE` (`autonomous control not active`) and its recommendation logic beyond that gate is
+not exercised. With `shadow_evaluation.hypothetical_autonomy: true` the node also runs a second,
+isolated instance of its own decision logic and reports it separately under
+`status.hypothetical_evaluation`:
+
+* **Same logic, no new algorithm.** A pristine deep copy of the node's own in-lane policy object,
+  the same classifier entries and pure `arbitrate`, and a second `SrmHoldPolicy` with the node's
+  configuration.
+* **Read-only towards the real coordinator.** The evaluation runs after the real decision and
+  after every real status field is built. It reaches the node only through `ReadOnlyNode` (any
+  assignment raises), copies the real observation, estimates the real tracker on a private copy,
+  and calls only side-effect-free methods and read-only graph queries. Tests compare a deep
+  snapshot of the real policy, SRM hold, re-trigger suppression, tracker, adapter, action
+  authority, state sessions, classifier stations and timers before and after repeated
+  hypothetical steps, in MANUAL and AUTONOMOUS, and compare every publication of the node with
+  the evaluation off and on (identical apart from the added block and measured wall-clock ages).
+* **Assumptions, labelled `ASSUMED:` in `assumed` in every status:** autonomous control active
+  (decision input only); a hypothetical own stop accepted and held by the command gate; the
+  measured standstill of the parked vehicle counted as standstill under that stop; resume
+  readiness (autonomous trajectory, operator confirmation). Nothing else is substituted.
+* **A hypothetical `release_stop` is never physical release safety.** `release_verified` is
+  always `false` and `release_meaning` says so.
+* **The observed operation mode is never changed.** `actual_operation_mode` and
+  `actual_autonomous_ready` report it; `hypothetical_decision_eligible` and `eligibility_reason`
+  report the separate hypothetical eligibility. Eligibility requires fresh localization, a valid
+  route (state SET), a current operation-mode context (received from the single context
+  publisher of the current session, not invalidated, not in transition) and a fresh
+  emergency-vehicle observation; every unmet item is listed.
+* **Never executed.** The module holds no publisher, client, service or adapter reference; its
+  `executed_action` is always `none`; the real `executed_action` and the action authority are
+  unaffected.
+* **Start refusal** (`hypothetical_shadow.startup_refusal`) unless this is the dedicated test
+  profile in the isolated replica: `deployment_profile: shadow`, `execute_actions: false`,
+  `srm_topic`/`bsm_topic` not the operational `/v2x/srm`/`/v2x/bsm`, `ROS_LOCALHOST_ONLY=1`, no
+  `CYCLONEDDS_URI`, `shadow_evaluation.replica_domain` in 128–232 and equal to `ROS_DOMAIN_ID`
+  (192 on XM1), and `shadow_evaluation.context_source_node` set. The operational vehicle domain,
+  every active profile and the production shadow profile are therefore refused.
+* **Runtime isolation gate** (1 Hz, read-only graph queries): every vehicle-context input of the
+  node must have exactly one publisher, the named context source (the replica mirror); no
+  vehicle-control service may exist in the domain; exactly one coordinator status publisher; the
+  authority must grant nothing and record no violation. Otherwise: `available: false`, the
+  hypothetical state is reset and nothing is recommended.
+* **Limitations:** one emergency vehicle at a time (a hypothetical focus that differs from the
+  coordinator's focus is not evaluated); re-trigger suppression and operator release are not
+  modelled; the evaluation says nothing about actuation timing or physical readiness.
+
+Used only by the fake_srm_ws vehicle-shadow integration (`vehicle_shadow_hypothetical_test_input.yaml`).
+
 ## Status schema
 
 `/v2x/emergency_yield/status` is a JSON object. Execution fields (2026-12-10):
@@ -249,6 +303,7 @@ The hardening does not change them.
 | `executed_action` | The stop command actually dispatched this cycle, else `none` |
 | `action_inhibited_reason` | Why a recommendation is not executed (shadow, inhibited, duplicate coordinator, dry-run), else null |
 | `action_authority` | Granted interfaces and refused attempts (`violation_count` must stay 0) |
+| `hypothetical_evaluation` | Present only with `shadow_evaluation.hypothetical_autonomy` (SHADOW replica only): `available`, `unavailable_reason`, `actual_operation_mode`, `actual_autonomous_ready`, `hypothetical_decision_eligible`, `eligibility_reason`, `assumed`, `state`, `reason`, `recommended_action`, `executed_action` (always `none`), `release_verified` (always `false`), `release_meaning`, focus/classifier fields and `transitions` |
 
 `relative_motion` always contains exactly these keys (a value that was not evaluated is `null`/`false`):
 
