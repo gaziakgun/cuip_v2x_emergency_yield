@@ -63,6 +63,24 @@ SERVICES = dict(arm='/v2x/emergency_yield/arm', disarm='/v2x/emergency_yield/dis
                 ack='/v2x/emergency_yield/acknowledge_alarms', confirm='/v2x/emergency_yield/confirm_resume')
 
 
+def ack_message(coordinator_message, supervisor_status):
+    """Reply text of the station's ``ack`` (H2 session finding F2(d), 2026-12-22). ``ack`` calls only the
+    coordinator's acknowledge_alarms; the supervisor's latch and operator alarms are NOT cleared by it (only the
+    supervisor's reset, which R1 runs), so the reply also reports them from the latest supervisor status."""
+    s = supervisor_status or {}
+    if not s:
+        sup = 'no supervisor status received'
+    else:
+        latch = s.get('latch_reason') if s.get('alarm') else None
+        alarms = list(s.get('operator_alarms') or [])
+        if latch or alarms:
+            sup = ('latch ' + (repr(latch) if latch else 'none') + ', operator alarms ' + str(alarms)
+                   + ' (not cleared by ack; cleared by R1 reset --confirm-scene-clear)')
+        else:
+            sup = 'no latch, no operator alarms'
+    return f'coordinator: {coordinator_message}; supervisor: {sup}'
+
+
 def bsm_json(count, lat, lon, speed_mps, heading_deg, utc):
     """J2735-shaped BSM JSON as the coordinator's HIL input reads it (same shape as the bench harness)."""
     core = dict(msgCnt=count % 128, id=STATION_HEX, secMark=int((utc % 60.) * 1000.) % 60000,
@@ -284,6 +302,8 @@ class Station(StopReset):
             return dict(ok=True, status=self.summary())
         if cmd in SERVICES:
             ok, msg = self.trigger(cmd)
+            if cmd == 'ack':
+                msg = ack_message(msg, self.latest.get('supervisor', ({}, None))[0])
             return dict(ok=ok, message=msg)
         if cmd == 'reset':
             if '--confirm-scene-clear' not in args:

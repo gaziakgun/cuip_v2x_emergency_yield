@@ -1588,3 +1588,41 @@ def test_approval_warnings_are_reported_by_every_vehicle_participant():
     for name in ('emergency_yield_node.py', 'yield_supervisor.py', 'hil_test_station.py'):
         text = open(os.path.join(PACKAGE, 'cuip_v2x_emergency_yield', name)).read()
         assert 'vehicle_hil_approval_warnings(' in text, name
+
+
+# ---- H2 session finding F2(d) (2026-12-22): the station's ack reports the supervisor too
+def _station_ack(coordinator_reply, supervisor_status):
+    from cuip_v2x_emergency_yield.hil_test_station import Station
+    calls = []
+    fake = NS(trigger=lambda name: (calls.append(name), coordinator_reply)[1],
+              latest={'supervisor': (supervisor_status, 1.)} if supervisor_status is not None else {})
+    r = Station.command(fake, 'ack')
+    assert calls == ['ack']                               # still only the coordinator's acknowledge_alarms
+    return r
+
+
+def test_f2d_ack_without_any_alarm():
+    r = _station_ack((True, 'no latched alarm'), dict(node_state='alive', alarm=False, latch_reason=None,
+                                                      operator_alarms=[]))
+    assert r['ok'] is True
+    assert r['message'] == 'coordinator: no latched alarm; supervisor: no latch, no operator alarms'
+
+
+def test_f2d_ack_with_a_coordinator_alarm_only():
+    r = _station_ack((True, 'H2 alarm cleared'), dict(alarm=False, latch_reason=None, operator_alarms=[]))
+    assert r['message'].startswith('coordinator: H2 alarm cleared; supervisor: no latch, no operator alarms')
+    assert 'cleared by R1' not in r['message']
+
+
+def test_f2d_ack_with_a_supervisor_latch_only():
+    latch = 'yield node heartbeat missing for 0.53 s; last mode hold'
+    r = _station_ack((True, 'no latched alarm'), dict(alarm=True, latch_reason=latch,
+                                                      operator_alarms=['h2_speed_lock']))
+    assert r['message'].startswith('coordinator: no latched alarm; supervisor: latch ')
+    assert latch in r['message'] and "['h2_speed_lock']" in r['message']
+    assert 'not cleared by ack; cleared by R1' in r['message']
+
+
+def test_f2d_ack_without_a_supervisor_status():
+    r = _station_ack((False, 'DBW not verified disabled'), None)
+    assert r['ok'] is False and r['message'].endswith('supervisor: no supervisor status received')
