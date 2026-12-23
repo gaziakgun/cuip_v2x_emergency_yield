@@ -129,7 +129,7 @@ refuses to run outside an isolated bench domain. After approval it runs only in 
 | P11 | Decided 2026-12-19: option (a), no automatic release in H2 | This card |
 | P12 | **HIL integration mode visible:** after `arm`, `status` shows the integration note (station and observer) | Station output |
 | P13 | **DBW monitor and interlock live:** the station and the coordinator both show the three Raptor reports (topic namespace confirmed by the vehicle team: profile `dbw_interlock.namespace`, station `--dbw-namespace`, default `/raptor_dbw_interface`), each at most 0.5 s old, and the coordinator's interlock verdict `DBW DISABLED`. `raptor_dbw_msgs` is installed where both run. Without it the coordinator refuses every `arm` ("raptor_dbw_msgs not installed") and the session does not start | Station output (`dbw` block and `coordinator.dbw_interlock`) |
-| P14 | **Approved-mode start check passes** on XM1, in the shell that will start our 3 processes: `ros2 run cuip_v2x_emergency_yield vehicle_hil_approval_values.py --check` prints `all approved-mode rules pass` (read-only; starts no participant). The approval is for stage `H2`, this host, and today is not after `APPROVED_UNTIL` | Tool output |
+| P14 | **Approved-mode start check passes** on XM1, in the shell that will start our 3 processes: `ros2 run cuip_v2x_emergency_yield vehicle_hil_approval_values.py --check --profile vehicle_hil_stop_only` prints `all approved-mode rules pass` (read-only; starts no participant). The approval is for stage `H2`, this host, and today is not after `APPROVED_UNTIL` | Tool output |
 
 ## 2. Start and arming
 
@@ -244,7 +244,8 @@ Both are recorded, not treated as failures.
 
 Every reason starts with `deployment profile 'vehicle_hil_stop_only' refuses to start (approved mode):`.
 Several reasons are separated by ` | `. Nothing has been started or sent when any of them appears.
-`ros2 run cuip_v2x_emergency_yield vehicle_hil_approval_values.py --check` shows the same reasons without
+`ros2 run cuip_v2x_emergency_yield vehicle_hil_approval_values.py --check --profile vehicle_hil_stop_only` shows the
+same reasons without
 starting anything.
 
 | Reason (text) | Meaning | What to do |

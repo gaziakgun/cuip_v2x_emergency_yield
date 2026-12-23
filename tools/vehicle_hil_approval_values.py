@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Print the values for the vehicle_hil_stop_only approval file, computed on THIS host (read-only).
+"""Print the values for the vehicle HIL approval file of one profile, computed on THIS host (read-only).
 
-Run it on the approved host, in the same shell environment the H2 session uses (the one that runs
+--profile vehicle_hil_stop_only (default; stage 'H2') or vehicle_hil_h2b (stage 'H2b'): each profile accepts
+only its own stage, so the suggested APPROVED_STAGE and the --check rules follow the profile.
+Run it on the approved host, in the same shell environment the session uses (the one that runs
 Autoware). It reads the hostname, /etc/machine-id and the environment, and computes the two hashes
 with deployment.py's own functions, so the hashes are exactly the ones the start check compares.
 It starts no ROS node, joins no DDS domain and writes nothing.
 
   python3 -I tools/vehicle_hil_approval_values.py            # values + a suggested approval file
   python3 -I tools/vehicle_hil_approval_values.py --check    # also: would an approved start pass here?
+  python3 -I tools/vehicle_hil_approval_values.py --check --profile vehicle_hil_h2b     # the H2b session
 
 From a checkout or a `git archive` of the reviewed commit, or, after installation, as
 `ros2 run cuip_v2x_emergency_yield vehicle_hil_approval_values.py`.
@@ -28,13 +31,20 @@ def _load_package():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    parser.add_argument('--profile', default='vehicle_hil_stop_only',
+                        choices=('vehicle_hil_stop_only', 'vehicle_hil_h2b'),
+                        help='the approved-mode profile: vehicle_hil_stop_only (stage H2, default) or '
+                             'vehicle_hil_h2b (stage H2b); each accepts only its own stage')
     parser.add_argument('--check', action='store_true',
-                        help='also run the approved-mode rules against the installed approval file')
+                        help="also run the selected profile's approved-mode rules against the installed "
+                             'approval file')
     parser.add_argument('--until', default='YYYY-MM-DD', help='APPROVED_UNTIL to print in the suggestion')
     o = parser.parse_args(argv)
     dep = _load_package()
     env = os.environ
+    stage = dep.VEHICLE_HIL_STAGES[o.profile]
     print(f'deployment.py used:          {dep.__file__}')
+    print(f'profile:                     {o.profile} (accepts only APPROVED_STAGE {stage!r})')
     host = dep._read_hostname()
     try:
         machine = dep.machine_id_sha256(dep._read_machine_id())
@@ -59,10 +69,11 @@ def main(argv=None):
     print(f'CYCLONEDDS_URI sha256:       {cyclone}')
     print(f'UTC date now:                {dep._utc_today()}')
     domain = env.get('ROS_DOMAIN_ID', '')
-    print('\nSuggested vehicle_hil_approval.py for the approval commit (check every value before signing):')
+    print(f'\nSuggested vehicle_hil_approval.py for the {o.profile} approval commit (check every value before '
+          'signing):')
     print('VEHICLE_HIL_APPROVED = True')
     print(f'APPROVED_DOMAIN_ID = {int(domain) if domain.isdigit() else None}')
-    print(f'APPROVED_STAGE = {dep.VEHICLE_HIL_STAGE!r}')
+    print(f'APPROVED_STAGE = {stage!r}')
     print(f'APPROVED_UNTIL = {o.until!r}')
     print(f'APPROVED_HOSTNAME = {host!r}')
     for name, value in (('APPROVED_MACHINE_ID_SHA256', machine), ('APPROVED_CYCLONEDDS_SHA256', cyclone)):
@@ -73,10 +84,10 @@ def main(argv=None):
             print(f'\n--check: the installed approval file is NOT approved ({problem or "VEHICLE_HIL_APPROVED False"});'
                   ' an approved start would be refused.')
             return 1
-        text = dep.vehicle_hil_approved_refusal(env)
+        text = dep.vehicle_hil_approved_refusal(env, profile=o.profile)
         for warning in dep.vehicle_hil_approval_warnings(env):
             print(f'\n--check WARNING: {warning}')
-        print('\n--check: ' + (text if text else 'all approved-mode rules pass in this environment'))
+        print(f'\n--check ({o.profile}): ' + (text if text else 'all approved-mode rules pass in this environment'))
         return 1 if text else 0
     return 0
 
