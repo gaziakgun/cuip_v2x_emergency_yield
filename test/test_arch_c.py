@@ -1577,6 +1577,45 @@ def test_approval_values_helper_prints_the_hashes_and_checks(xm1, capsys):
     assert tool.main(['--check']) == 1 and 'hide the Raptor reports' in capsys.readouterr().out
 
 
+def _approval_values_tool():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('approval_values_tool',
+                                                  os.path.join(PACKAGE, 'tools', 'vehicle_hil_approval_values.py'))
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
+@pytest.mark.parametrize('stage,good,bad', [('H2b', 'vehicle_hil_h2b', 'vehicle_hil_stop_only'),
+                                            ('H2', 'vehicle_hil_stop_only', 'vehicle_hil_h2b')])
+def test_approval_values_helper_checks_the_selected_profile_only(xm1, capsys, stage, good, bad):
+    """--check --profile runs that profile's approved-mode rules: each profile accepts only its own stage."""
+    _approval(xm1, **dict(XM1_APPROVAL, APPROVED_STAGE=stage))
+    xm1.delenv('FASTRTPS_DEFAULT_PROFILES_FILE', raising=False)
+    for k, v in XM1_ENV.items():
+        xm1.setenv(k, v)
+    tool = _approval_values_tool()
+    assert tool.main(['--check', '--profile', good]) == 0
+    out = capsys.readouterr().out
+    assert f'--check ({good}): all approved-mode rules pass' in out
+    assert f"APPROVED_STAGE = {stage!r}" in out and f"accepts only APPROVED_STAGE {stage!r}" in out
+    assert tool.main(['--check', '--profile', bad]) == 1
+    out = capsys.readouterr().out
+    other = dep.VEHICLE_HIL_STAGES[bad]
+    assert f"this profile accepts only APPROVED_STAGE {other!r} (the approval is for {stage!r})" in out
+    assert f"deployment profile {bad!r} refuses to start" in out and f"APPROVED_STAGE = {other!r}" in out
+
+
+def test_approval_values_helper_default_profile_is_stop_only(xm1, capsys):
+    tool = _approval_values_tool()
+    assert tool.main([]) == 0
+    out = capsys.readouterr().out
+    assert "profile:                     vehicle_hil_stop_only (accepts only APPROVED_STAGE 'H2')" in out
+    assert "APPROVED_STAGE = 'H2'" in out
+    with pytest.raises(SystemExit):
+        tool.main(['--profile', 'vehicle_hil_shadow'])
+
+
 def test_several_failures_are_all_reported(xm1):
     _host(xm1, host='ri-eric', today=_dt.date(2027, 2, 1))
     refusal = dep.vehicle_hil_isolation_refusal(dict(XM1_ENV, ROS_LOCALHOST_ONLY='1', RMW_IMPLEMENTATION=''))

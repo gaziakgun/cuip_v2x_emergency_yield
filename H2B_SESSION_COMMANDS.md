@@ -15,12 +15,18 @@ the stop through gate → Raptor speed mode (D1: only `speed_cmd = 0` reaches th
 | T | Process | Command |
 | --- | --- | --- |
 | T1 | Recorder (vehicle team; read-only) | the bag command below, started before the first `arm` |
-| T2 | Coordinator + supervisor | `ros2 launch cuip_v2x_emergency_yield vehicle_hil_h2b.launch.py authorize_hil:=vehicle_hil_h2b vehicle_model:=<model>` |
+| T2 | Coordinator + supervisor | `ros2 launch cuip_v2x_emergency_yield vehicle_hil_h2b.launch.py authorize_hil:=vehicle_hil_h2b vehicle_model:=pacifica_vehicle` |
 | T3 | Station | `script -f station_$(date -u +%Y%m%dT%H%MZ).log -c "ros2 run cuip_v2x_emergency_yield hil_test_station --profile vehicle_hil_h2b --status-socket /tmp/h2b_station.sock"` |
 | T4 | Observer (read-only, no participant) | `vehicle_test_arch_c_observer --status-socket /tmp/h2b_station.sock` |
 | T5 | Autoware (vehicle team) | velocity limit and engage, below |
 
-Before T2: `ros2 run cuip_v2x_emergency_yield vehicle_hil_approval_values.py --check` → `all approved-mode rules pass`.
+Before T2: `ros2 run cuip_v2x_emergency_yield vehicle_hil_approval_values.py --check --profile vehicle_hil_h2b` →
+`all approved-mode rules pass` (the approval must be for stage `H2b`).
+
+- `vehicle_model:=pacifica_vehicle` is the model name confirmed on XM1.
+- Shapely is installed system-wide on XM1 (`python3-shapely` 1.8.0, apt, 2026-12-22); no `PYTHONPATH` export is
+  needed.
+- Set the route goal far enough ahead for all runs: each run takes about 30–50 m of the straight.
 T2 logs `VEHICLE HIL H2b — DBW ENABLED — vehicle moving`; the station prints the same banner on `status`.
 
 ## Bag (T1)
