@@ -48,7 +48,7 @@ from .shoulder_search import (
     motion_status, point_at)
 from .deployment import (native_execution_blockers, native_execution_requested, startup_refusal,
                          deployment_profile_refusal, HIL_PROFILE, hil_domain_refusal,
-                         VEHICLE_HIL_PROFILES, vehicle_hil_domain_refusal)
+                         VEHICLE_HIL_PROFILES, vehicle_hil_domain_refusal, VEHICLE_HIL_PULLOVER_PROFILE)
 from .action_authority import (ActionAuthority, VELOCITY_LIMIT, STOP, ROUTE, LATERAL, LANE_CHANGE, SHADOW_FACTOR_TOPIC, SHADOW_WALL_TOPIC,
                                create_publisher as create_guarded_publisher, is_real,
                                reject_parameter_updates)
@@ -158,7 +158,8 @@ class EmergencyYieldNode(ArchCNodeMixin, EvNodeMixin, PulloverNodeMixin, Node):
                 domain = self.context.get_domain_id()
             except Exception:     # noqa: BLE001 - unknown domain refuses
                 domain = None
-            refusal = vehicle_hil_domain_refusal(domain, profile=self.p['deployment_profile'])
+            refusal = vehicle_hil_domain_refusal(domain, profile=self.p['deployment_profile'],
+                                                 simulation=self.p['simulation.planning_simulator'] is True)
             if not refusal:
                 from .deployment import vehicle_hil_approval_warnings
                 for text in vehicle_hil_approval_warnings():
@@ -381,7 +382,14 @@ class EmergencyYieldNode(ArchCNodeMixin, EvNodeMixin, PulloverNodeMixin, Node):
                              if self.p[hypothetical_shadow.ENABLE] else None)
         self.steady = Clock(clock_type=ClockType.STEADY_TIME)
         self.timer = self.create_timer(1/self.p['control_update_rate_hz'], self.tick, clock=self.steady)
-        if native_execution_requested(self.p):
+        if native_execution_requested(self.p) and self.p['deployment_profile'] == VEHICLE_HIL_PULLOVER_PROFILE:
+            self.get_logger().warn(
+                'PULLOVER: native pull-over execution under the Arch C layers ('
+                + ('planning-simulator mode, not approved' if self.p['simulation.planning_simulator'] is True
+                   else 'vehicle clock') + '); not verified on a vehicle: '
+                + ', '.join(name for name, _ in native_execution_blockers())
+                + '; every unverified step fails into a held stop')
+        elif native_execution_requested(self.p):
             self.get_logger().info(
                 'SIMULATION CLOCK: native pull-over execution enabled for validation only; '
                 'unverified capabilities: ' + ', '.join(name for name, _ in native_execution_blockers()))
@@ -1767,7 +1775,13 @@ class EmergencyYieldNode(ArchCNodeMixin, EvNodeMixin, PulloverNodeMixin, Node):
         if self.native:
             allowed = (self.may(STOP) and not self.p['native_pull_over.dry_run'] and
                        self.count_publishers('/v2x/emergency_yield/status') == 1
-                       and (not self.ev_pullover or self.simulation_attested()))
+                       and (not self.ev_pullover or self.simulation_attested()
+                            # PULLOVER stage: the Arch C gate (arch_c_route_block, every route / engage
+                            # request) replaces the simulator attestation; protective stops are not gated.
+                            # Its not-approved simulation mode still needs the simulator in the graph.
+                            or (self.p['deployment_profile'] == VEHICLE_HIL_PULLOVER_PROFILE
+                                and (self.p['simulation.planning_simulator'] is not True
+                                     or self.simulation_attested()))))
             inlane_action = action
             try:
                 had_mission = self.native.policy.mission is not None

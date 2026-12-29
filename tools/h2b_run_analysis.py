@@ -2,6 +2,7 @@
 """H2b run analysis: stopping through gate -> Raptor speed mode, measured from the session rosbag (read-only).
 
   python3 h2b_run_analysis.py <bag_dir> [--json out.json] [--plot out_dir] [--source cuip_v2x_emergency_yield]
+                               [--profile vehicle_hil_h2b|vehicle_hil_h3]
 
 Runs: one per coordinator arming (compact status hil_safety.arming.armed false -> true), ending at R1 (our gate
 source removed after it was placed) or at the next arm / the end of the bag. Per run:
@@ -33,8 +34,12 @@ source removed after it was placed) or at the next arm / the end of the bag. Per
                       IDs seen (summaries: gate 0 -> the stop, or the takeover if that comes first) (raw, so an unknown layout still shows which IDs carry commands)
   takeover_s          stop request -> first Raptor report enabled false (B), and the operation mode leaving AUTONOMOUS
 
-PASS per run (H2B_SESSION_COMMANDS.md): decel onset <= 2.0 s after gate 0; stop within 15 m of the stop request;
-no motion > 0.2 m while held. inject_to_request_ok (first BSM -> stop request <= 1.5 s) is reported beside the
+PASS per run, by --profile (default vehicle_hil_h2b; CRITERIA below):
+  vehicle_hil_h2b (H2B_SESSION_COMMANDS.md, 3 m/s): decel onset <= 2.0 s after gate 0; stop within 15 m of the stop
+                  request; no motion > 0.2 m while held.
+  vehicle_hil_h3  (H3_SESSION_COMMANDS.md, 6 m/s; tools/h3_run_analysis.py): decel onset <= 2.0 s after gate 0; stop
+                  within 30 m of the stop request (~15 m braking at 6 m/s + latency); no motion > 0.2 m while held.
+The hold ends at the takeover, at the removal of our gate source (R1 or the automatic release) or at the run end. inject_to_request_ok (first BSM -> stop request <= 1.5 s) is reported beside the
 verdict, not part of it. A run without a stop request is reported, never PASS. A run that reproduces a missing
 deceleration (D1) is reported FAIL with "no decel onset": the analysis is a measurement, not a safety acceptance.
 
@@ -189,6 +194,11 @@ SMOOTH_S = .2
 PASS_ONSET_S = 2.
 PASS_STOP_M = 15.
 PASS_HOLD_M = .2
+# Per-profile PASS thresholds (decel onset after gate 0 [s], stop distance from the stop request [m], hold motion [m]).
+CRITERIA = {'vehicle_hil_h2b': dict(decel_onset_max_s=PASS_ONSET_S, stop_distance_max_m=PASS_STOP_M,
+                                    hold_motion_max_m=PASS_HOLD_M),
+            'vehicle_hil_h3': dict(decel_onset_max_s=2., stop_distance_max_m=30., hold_motion_max_m=.2)}
+DEFAULT_PROFILE = 'vehicle_hil_h2b'
 INJECT_TO_REQUEST_MAX_S = 1.5   # reported (inject_to_request_ok), not part of the verdict
 
 
@@ -421,7 +431,9 @@ def segment_runs(s, source=SOURCE):
     return runs
 
 
-def analyze_run(s, t_arm, t_end, t_r1, source=SOURCE):
+def analyze_run(s, t_arm, t_end, t_r1, source=SOURCE, criteria=None):
+    c = criteria or CRITERIA[DEFAULT_PROFILE]
+    max_onset, max_stop, max_hold = c['decel_onset_max_s'], c['stop_distance_max_m'], c['hold_motion_max_m']
     speed, speed_topic = speed_series(s)
     accel = derivative(smooth(speed))
     jerk = derivative(smooth(accel))
@@ -516,16 +528,16 @@ def analyze_run(s, t_arm, t_end, t_r1, source=SOURCE):
         failures.append('gate control_cmd never reached velocity 0')
     if onset is None:
         failures.append('no decel onset (a < -0.3 m/s^2 for >= 0.2 s) after gate 0')
-    elif onset - t_gate0 > PASS_ONSET_S:
-        failures.append(f'decel onset {onset - t_gate0:.2f} s after gate 0 > {PASS_ONSET_S:g} s')
+    elif onset - t_gate0 > max_onset:
+        failures.append(f'decel onset {onset - t_gate0:.2f} s after gate 0 > {max_onset:g} s')
     if t_stop is None:
         failures.append('never stopped (v < 0.1 m/s) in the run')
     elif not system_stop:
         failures.append('not stopped before the takeover / disengagement (the safety driver stopped it)')
-    elif r['stop_distance_m'] > PASS_STOP_M:
-        failures.append(f'stopped {r["stop_distance_m"]:.1f} m after the stop request > {PASS_STOP_M:g} m')
-    if r['hold_motion_m'] is not None and r['hold_motion_m'] > PASS_HOLD_M:
-        failures.append(f'moved {r["hold_motion_m"]:.2f} m while held > {PASS_HOLD_M:g} m')
+    elif r['stop_distance_m'] > max_stop:
+        failures.append(f'stopped {r["stop_distance_m"]:.1f} m after the stop request > {max_stop:g} m')
+    if r['hold_motion_m'] is not None and r['hold_motion_m'] > max_hold:
+        failures.append(f'moved {r["hold_motion_m"]:.2f} m while held > {max_hold:g} m')
     # The CAN summary covers what the system commanded: gate 0 -> the stop, or the takeover / disengagement first
     # (after B, raptor_dbw_can sends zeroed frames, open loop).
     r['can_cmd'] = can_cmd_report(s, t_req, t_drop, t_gate0, onset, t_stop, t_end, lo, min(hi, t_system_end))
@@ -583,12 +595,12 @@ def can_cmd_report(s, t_req, t_drop, t_gate0, onset, t_stop, t_end, lo, hi):
     return out
 
 
-def analyze(s, source=SOURCE):
-    runs = [analyze_run(s, *seg, source=source) for seg in segment_runs(s, source)]
+def analyze(s, source=SOURCE, profile=DEFAULT_PROFILE):
+    c = CRITERIA[profile]
+    runs = [analyze_run(s, *seg, source=source, criteria=c) for seg in segment_runs(s, source)]
     ok = bool(runs) and all(r['verdict'] == 'PASS' for r in runs)
-    return dict(result='PASS' if ok else 'FAIL', runs=runs, topics=s.get('_topics'),
-                criteria=dict(decel_onset_max_s=PASS_ONSET_S, stop_distance_max_m=PASS_STOP_M,
-                              hold_motion_max_m=PASS_HOLD_M, onset_accel_mps2=ONSET_ACCEL_MPS2,
+    return dict(result='PASS' if ok else 'FAIL', runs=runs, topics=s.get('_topics'), profile=profile,
+                criteria=dict(c, onset_accel_mps2=ONSET_ACCEL_MPS2,
                               onset_sustain_s=ONSET_SUSTAIN_S, stopped_mps=STOPPED_MPS,
                               inject_to_request_max_s=INJECT_TO_REQUEST_MAX_S),
                 speed_source_order=[TOPICS[k] for k in SPEED_KEYS],
@@ -683,9 +695,11 @@ def public(result):
     return out
 
 
-def main(argv=None):
+def main(argv=None, default_profile=DEFAULT_PROFILE):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('bag')
+    p.add_argument('--profile', default=default_profile, choices=sorted(CRITERIA),
+                   help='PASS thresholds of this profile (default %(default)s)')
     p.add_argument('--json', default='', help='write the result here ("-" = stdout)')
     p.add_argument('--plot', default='', help='write one PNG per run into this directory')
     p.add_argument('--source', default=SOURCE)
@@ -698,7 +712,7 @@ def main(argv=None):
     except Exception as exc:     # noqa: BLE001 - unreadable bag
         print(f'cannot evaluate {o.bag}: {type(exc).__name__}: {exc}', file=sys.stderr)
         return 2
-    result = analyze(s, o.source)
+    result = analyze(s, o.source, o.profile)
     if o.plot:
         result['plots'] = plot(s, result, o.plot)
     out = public(result)

@@ -73,6 +73,17 @@ class SearchConfig:
     # (the node publishes it as a velocity limit); 0 keeps the current speed and
     # relies on the distance policy above for a comfortable deceleration.
     approach_speed_mps: float = 3.
+    # Departure-length rule (2026-12-29; return-failure finding 2026-12-10): the refuge goal must leave at least
+    # this much shoulder AFTER it (shoulder centreline, from the goal pose to the shoulder end) for the forward
+    # departure to merge back before the shoulder ends (31 m driven on 2006644; 2006940 / 2007380 failed with
+    # 20.6 / 12.4 m left). A refuge with no such target is not admissible (in-lane stop instead). Selection also
+    # keeps departure_refinement_m for Goal Planner's forward goal refinement; a refined goal is accepted only
+    # with departure_length_m left (native_bridge.modified_goal_owned). The same length (+ refinement) must also
+    # remain along the route between the target and the MISSION GOAL: the return ends on the lane before the goal
+    # (planning simulator 2026-12-29, run P7: Start Planner found no pull-out with the goal 33 m ahead of the
+    # refuge). 0 = off (earlier behaviour).
+    departure_length_m: float = 0.
+    departure_refinement_m: float = 5.
 
     def __post_init__(self):
         for key in LIST_FIELDS:
@@ -86,13 +97,18 @@ class SearchConfig:
             raise ValueError('allowed boundary type and subtype lists must not be empty')
         if set(self.rejected_turn_directions) & {'straight', ''}:
             raise ValueError('straight (or untagged) lanelets cannot be rejected by turn_direction')
+        for key in ('departure_length_m', 'departure_refinement_m'):
+            value = getattr(self, key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(key+' must be finite and >= 0')
         if self.target_distance_policy not in TARGET_DISTANCE_POLICIES:
             raise ValueError('target_distance_policy must be one of '+', '.join(TARGET_DISTANCE_POLICIES))
         if not (isinstance(self.approach_speed_mps, (int, float)) and math.isfinite(self.approach_speed_mps)
                 and self.approach_speed_mps >= 0):
             raise ValueError('approach_speed_mps must be finite and >= 0 (0 = current speed)')
         if any(not math.isfinite(v) or v <= 0 for k, v in self.__dict__.items()
-               if k not in ('target_position_fraction', 'target_distance_policy', 'approach_speed_mps')
+               if k not in ('target_position_fraction', 'target_distance_policy', 'approach_speed_mps',
+                            'departure_length_m', 'departure_refinement_m')
                and k not in LIST_FIELDS):
             raise ValueError('shoulder screening parameters must be finite and positive')
         if not (math.isfinite(self.target_position_fraction) and 0 <= self.target_position_fraction <= 1):
@@ -279,6 +295,14 @@ class ShoulderSearch:
                for a,b in zip(remaining, remaining[1:])):
             return reject('preferred_route_not_forward_connected')
         offset = -match['station']
+        # Route distance from the ego to the mission goal (departure rule: the return must fit before it).
+        goal_route_distance, acc = None, offset
+        for ident in remaining:
+            road = self.geometry.lanes[ident]
+            if ident == route_ids[-1]:
+                goal_route_distance = acc + project(road['center'], *goal)['station']
+                break
+            acc += project(road['center'], *ego[:2])['length']
         for ident in remaining:
             road = self.geometry.lanes[ident]
             road_length = project(road['center'], *ego[:2])['length']
@@ -393,11 +417,22 @@ class ShoulderSearch:
                 nearest_conflict = crossed_by = None
                 features, nearby_roads, shoulder_edges = self.map_context(shoulder_id)
                 fits = []
+                departure_needed = (self.config.departure_length_m + self.config.departure_refinement_m
+                                    if self.config.departure_length_m > 0 else 0.)
+                departure_short = 0
                 while station <= end_station:
                     x,y,yaw = point_at(shoulder['center'], station)
+                    remaining_after = length - station
                     station += self.config.sample_interval_m
+                    if departure_needed and remaining_after < departure_needed:
+                        departure_short += 1
+                        continue
                     rp = project(road['center'],x,y)
                     distance = offset+rp['station']
+                    if (departure_needed and goal_route_distance is not None
+                            and goal_route_distance-distance < departure_needed):
+                        departure_short += 1      # the return would not fit before the mission goal
+                        continue
                     if not 0 <= distance <= self.config.search_distance_m or rp['station'] > goal_station:
                         continue
                     if abs(math.remainder(yaw-rp['yaw'], 2*math.pi)) > self.config.heading_tolerance_rad:
@@ -505,6 +540,10 @@ class ShoulderSearch:
                            dict(margin_m=self.config.boundary_margin_m, required_margin_m=.30,
                                 road_side_margin_m=self.config.road_side_margin_m,
                                 vehicle_limits=limits, samples_checked=footprint_tested))
+                if departure_needed:
+                    row.update(departure_length_m=self.config.departure_length_m,
+                               departure_refinement_m=self.config.departure_refinement_m,
+                               departure_rejected_samples=departure_short)
                 if diagnostic and not geometry_reasons and not row['geometry_suitable']:
                     geometry_reasons.append('insufficient_prepare_distance' if found_fit else
                                             'no_forward_target_fits_vehicle_envelope')
@@ -522,6 +561,8 @@ class ShoulderSearch:
                         reasons.append('near_intersection')
                     if not found_fit and crossed_samples:
                         reasons.append('shoulder_crossed_by_road_lanelet')
+                    if not reasons and departure_short and not found_fit:
+                        reasons.append('insufficient_departure_length')
                     if not reasons:
                         reasons.append('insufficient_time_or_prepare_distance' if found_fit else
                                        'no_forward_target_fits_vehicle_envelope')

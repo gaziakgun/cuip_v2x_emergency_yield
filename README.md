@@ -13,6 +13,12 @@ colcon build --packages-select cuip_v2x_emergency_yield
 ros2 launch cuip_v2x_emergency_yield emergency_yield.launch.py vehicle_model:=<vehicle_model>
 ```
 
+Vehicle HIL stages (each REQUIRES VEHICLE TEAM REVIEW and an approval commit): H2 (`H2_TEST_CARD.md`),
+H2b (`H2B_SESSION_COMMANDS.md`), H3 in-lane yield at 6 m/s (`H3_SESSION_COMMANDS.md`) and PULLOVER, the native
+pull-over under the Arch C layers (`PULLOVER_SESSION_COMMANDS.md`; the one profile in which native pull-over
+execution may run on a vehicle clock, see ARCH_C.md §8.4). Operator scripts: `tools/vehicle/` (installed).
+Speed-limited map copies: `tools/make_speed_limited_map.py`.
+
 [DEPLOYMENT.md](DEPLOYMENT.md) is the vehicle deployment guide: the vehicle modes
 (`vehicle.launch.py`: passive shadow by default; active in-lane stop only with
 `mode:=in_lane_stop authorize_active:=in_lane_stop`), how passive and longitudinal-only

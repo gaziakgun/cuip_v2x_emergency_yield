@@ -112,6 +112,9 @@ def release_blockers(full):
         why.append('no forward plan')
     if hs.get('supervisor_heartbeat_fresh') is False:
         why.append('Y2 supervisor stale')
+    if hs.get('supervisor_release_block'):
+        # V3: the supervisor's latch, operator alarms or stale status block every release.
+        why.append('supervisor: ' + str(hs.get('supervisor_release_block'))[:80])
     if hs.get('alarms'):
         why.append('alarms')
     if fault_names(full.get('faults')):
@@ -141,6 +144,8 @@ def compact_status(full, detail_enabled=False, detail_topic=DETAIL_TOPIC):
                       context=dict(stale=sorted(k for k, v in ((hs.get('context') or {}).get('fresh') or {}).items()
                                                 if not v)),
                       supervisor_heartbeat_fresh=hs.get('supervisor_heartbeat_fresh'),
+                      supervisor_release_block=_text(hs.get('supervisor_release_block'), 96),
+                      native_route_block=_text(hs.get('native_route_block'), 96),
                       integration=integration_code((hs.get('integration') or {}).get('note')),
                       dbw=dict(verdict=(hs.get('dbw') or {}).get('verdict'),
                                blocking=_text((hs.get('dbw') or {}).get('blocking'), 96)) if hs.get('dbw') else None)

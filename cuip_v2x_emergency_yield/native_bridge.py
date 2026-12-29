@@ -373,9 +373,35 @@ class NativeBridge:
                                         y=event['pose']['position']['y'],yaw=0.)),shoulder)['position']['z'],)) and
                 covered(event['pose'],shoulder['polygon'],n.shoulder_limits,
                         max(.30,n.search_config.boundary_margin_m),
-                        n.search_config.road_side_margin_m))
+                        n.search_config.road_side_margin_m) and
+                self.departure_ok(event['pose'],shoulder))
         except (ValueError,KeyError,TypeError,ShapelyError):
             return False
+
+    def departure_ok(self, pose, shoulder):
+        """Departure-length rule (shoulder_search.SearchConfig.departure_length_m): a refined goal must still
+        leave that much shoulder after it. Off (True) when the length is 0."""
+        need = self.node.search_config.departure_length_m
+        if not need:
+            return True
+        from .road_geometry import project
+        x, y = pose['position']['x'], pose['position']['y']
+        p = project(shoulder['center'], x, y)
+        check = dict(remaining_m=round(p['length']-p['station'], 2), required_m=need)
+        # The return must also fit before the mission goal; the straight-line distance is a lower bound of the
+        # route distance (conservative).
+        mission = getattr(self.policy, 'mission', None) if hasattr(self, 'policy') else None
+        goal = None
+        try:
+            goal = mission.data()['goal_pose']['position'] if mission is not None else None
+        except (AttributeError, KeyError, TypeError):
+            goal = None
+        ok = p['length'] - p['station'] >= need
+        if goal is not None:
+            check['to_mission_goal_m'] = round(math.hypot(goal['x']-x, goal['y']-y), 2)
+            ok = ok and check['to_mission_goal_m'] >= need
+        self.last_departure_check = check
+        return ok
 
     def _checked_path(self, points, polygons, limits, margin, occupancy, gap, safety, input_name):
         detail = checks(next(iter(safety.values()))['candidate_lanelet_id']) if safety is not None else None
@@ -453,6 +479,9 @@ class NativeBridge:
                 from .ev_pullover import select
                 mode = select(cycle_config, n.pullover_entry(), screened)
                 if not screened or not mode.ready:
+                    # Diagnostic: the classifier's own reason for this row.
+                    check['classifier_mode'] = dict(screened=bool(screened), reason=mode.reason,
+                                                    required_s=mode.required_s, available_s=mode.available_s)
                     reasons.append('not_a_classifier_eligible_shoulder_with_sufficient_time')
                     continue
             if not row.get('accepted') or not row.get('target'):
@@ -1048,6 +1077,14 @@ class NativeBridge:
             o.movement_confirmed=math.hypot(x-self.release_origin[0],y-self.release_origin[1])>limits['length'] and base.ego_speed>f.c.stopped_speed_mps
         return o
 
+    def arch_c_ok(self, kind):
+        """Arch C gate (vehicle_hil_pullover; arch_c_node.arch_c_route_block): only where the node has an
+        arming window. Every other profile is unchanged."""
+        node = self.node
+        if getattr(node, 'arming', None) is None:
+            return True
+        return not node.arch_c_route_block(kind)
+
     def tick(self,ros_now,base,authorized):
         if self.policy.state not in ('RETURNING','ENGAGING'):self.release_origin=None
         self.observation=self.make_input(ros_now,base)
@@ -1090,7 +1127,7 @@ class NativeBridge:
                 route_authorized &= bool(cleared and self.observation.stop_observed
                                          and self.observation.stop_accepted)
             self.router.submit(intent.key,intent.kind,data,time.monotonic(),
-                authorized=route_authorized,
+                authorized=bool(route_authorized and self.arch_c_ok(intent.kind)),
                 stop_pending=self.node.adapter.future is not None)
         elif intent.kind in ('clear','set_return','engage') and self.policy.state=='RECOVERING':
             # Operator recovery: the policy checked standstill, hold, ambulance
@@ -1098,7 +1135,7 @@ class NativeBridge:
             f=self.policy
             data=(f.mission.remaining(f.recover_anchor) if intent.kind=='set_return' else {})
             self.router.submit(intent.key,intent.kind,data,time.monotonic(),
-                authorized=bool(authorized),
+                authorized=bool(authorized and self.arch_c_ok(intent.kind)),
                 stop_pending=self.node.adapter.future is not None)
         elif intent.kind in ('clear','set_return') and self.policy.state=='FALLBACK_STOP':
             # In-lane fallback after a pull-over request: the policy checked
@@ -1108,7 +1145,7 @@ class NativeBridge:
                                     and self.observation.stop_observed and self.observation.stop_accepted)
             data=(f.mission.remaining(f.return_anchor) if intent.kind=='set_return' else {})
             self.router.submit(intent.key,intent.kind,data,time.monotonic(),
-                authorized=restore_authorized,
+                authorized=bool(restore_authorized and self.arch_c_ok(intent.kind)),
                 stop_pending=self.node.adapter.future is not None)
         elif intent.kind in ('clear','set_return','engage'):
             # Automatic resume after an arrival: only for this encounter's own
@@ -1119,7 +1156,7 @@ class NativeBridge:
                                    and self.observation.context_valid)
             data=(f.mission.remaining(f.candidate['road_lanelet_id']) if intent.kind=='set_return' else {})
             self.router.submit(intent.key,intent.kind,data,time.monotonic(),
-                authorized=resume_authorized,
+                authorized=bool(resume_authorized and self.arch_c_ok(intent.kind)),
                 stop_pending=self.node.adapter.future is not None)
         return intent
 
