@@ -7,6 +7,7 @@ import pytest
 
 from cuip_v2x_emergency_yield.native_mission import Mission, route_id
 from cuip_v2x_emergency_yield.native_pull_over import NativeConfig, NativeInput, NativePullOver, STATES
+from cuip_v2x_emergency_yield.safety_diagnostics import checks
 from cuip_v2x_emergency_yield.native_safety import (covered, safe_path, target_pose,
                                                  path_from_ego, prearrival_stop_ready)
 
@@ -1009,3 +1010,36 @@ def test_original_goal_orientation_survives_autoware_float32_round_trip():
     returned=copy.deepcopy(original)
     returned['orientation'].update(z=math.sin(1.35),w=math.cos(1.35))
     assert not same_goal(returned, original)
+
+
+def test_path_clearance_is_measured_and_gated_only_when_asked():
+    # Vehicle team decision 2026-12-30 (vehicle_hil_pullover): the planned pull-in path's corridor clearance is
+    # measured for information (corridor_gate=False); occupancy, velocity and gaps still gate.
+    polygon=[[-10,-2],[100,-2],[100,2],[-10,2]]   # width 4 m, body 2.02 m -> 0.99 m each side
+    points=[dict(pose=pose(float(x)),longitudinal_velocity_mps=2.) for x in range(20)]
+    measured={}
+    assert safe_path(points,[polygon],limits(),.3,[],clearance=measured)
+    assert abs(measured['min_m']-.99)<.01
+    near=copy.deepcopy(points)
+    for pt in near:pt['pose']['position']['y']=.85   # left side 0.14 m: inside, under 0.30 m
+    assert not safe_path(near,[polygon],limits(),.3,[])
+    diag=checks(9)
+    info={}
+    assert safe_path(near,[polygon],limits(),.3,[],diagnostics=diag,corridor_gate=False,clearance=info)
+    assert abs(info['min_m']-.14)<.02
+    assert diag['swept_body']['status']=='OK' and diag['swept_body']['evidence']['corridor_gate'] is False
+    assert 'corridor_exceeded' in diag['swept_body']['evidence']
+    out=copy.deepcopy(points)
+    for pt in out:pt['pose']['position']['y']=1.2   # 0.21 m outside
+    info={}
+    assert safe_path(out,[polygon],limits(),.3,[],corridor_gate=False,clearance=info)
+    assert info['min_m']<-.15
+    # Everything else still gates.
+    assert not safe_path(near,[polygon],limits(),.3,[(15.,0.,1.)],corridor_gate=False)
+    assert not safe_path(near,[polygon],limits(),.3,None,corridor_gate=False)
+    assert not safe_path(near[::2],[polygon],limits(),.3,[],corridor_gate=False)
+
+
+def test_pull_in_path_clearance_gate_defaults_on():
+    from cuip_v2x_emergency_yield.native_bridge import DEFAULTS
+    assert DEFAULTS['native_pull_over.pull_in_path_clearance_gate'] is True

@@ -91,6 +91,11 @@
       modified_goal_topic: /planning/scenario_planning/modified_goal
       maximum_path_gap_m: 1.0
       maximum_source_path_gap_m: 2.5
+      # Turn-in clearance (0.30 m = sweep 0.2 + localization 0.1) is gated on the smoothed trajectory only; the
+      # planned behavior path's clearance is measured and published (status plan_checks.path_clearance_m) but not
+      # gated (vehicle team decision 2026-12-30: Goal Planner's planned turn-in kept 0.247 m on map v3, the
+      # trajectory and the executed path >= 0.49 m). deployment.py requires false in PULLOVER, true elsewhere.
+      pull_in_path_clearance_gate: false
       confirmation_s: 0.5
       decision_window_s: 0.5
       planner_feedback_grace_s: 0.5
@@ -134,10 +139,11 @@
     # Shoulder screening (shoulder_search.py). pull_over.enabled stays false (legacy policy off; the native
     # lifecycle does the pull-over). departure_length_m: the refuge goal must leave at least this much shoulder
     # after it for Start Planner's forward return; selection keeps departure_refinement_m more for Goal Planner's
-    # goal refinement. No target that fits -> the shoulder is not admissible -> in-lane stop. 12 m (vehicle team
-    # decision 2026-12-29, was 32 m): on pullover map v3 Start Planner returned forward with >= 9.7 m of shoulder
-    # ahead of base_link and reversed first with 6.7 m (planning simulator); 12 m keeps a small margin.
-    # deployment.py refuses < 12 m (PULLOVER_MIN_DEPARTURE_M).
+    # goal refinement. No target that fits -> the shoulder is not admissible -> in-lane stop. 10 m + 1.5 m
+    # (vehicle team decision 2026-12-30; 12 m + 5 m on 2026-12-29, 32 m + 5 m before): on pullover map v3 the
+    # farthest target is then s ~ 40 of the shoulder ending at s 52, >= 35 m (reroute safety) ahead of a car that
+    # starts moving at the lane start. Start Planner returned forward with >= 9.7 m of shoulder ahead of base_link
+    # and reversed first with 6.7 m (planning simulator). deployment.py refuses < 10 m (PULLOVER_MIN_DEPARTURE_M).
     pull_over:
       enabled: false
       preferred_shoulder_side: right
@@ -153,9 +159,8 @@
       ambulance_object_match_m: 10.0
       maneuver_sweep_margin_m: 0.2
       # Localization budget added to every live-footprint and swept-path margin (0.2 + 0.1 = 0.30 m to the
-      # corridor edge). deployment.py refuses < 0.1 outside the not-approved simulation mode. Planning simulator
-      # 2026-12-29 (P5/P6): Goal Planner's turn-in into the 3.2 m parking-lot shoulder leaves ~0.25 m to the
-      # outer edge -> the refuge path is refused and the encounter falls back to the in-lane stop.
+      # corridor edge). deployment.py refuses < 0.1 outside the not-approved simulation mode. Goal Planner's
+      # planned turn-in into the 3.3 m shoulder leaves ~0.25 m (map v3): see pull_in_path_clearance_gate.
       localization_uncertainty_m: 0.1
       safety_margin_s: 5.0
       boundary_margin_m: 0.3
@@ -174,8 +179,8 @@
       target_distance_policy: goal_planner_request
       approach_speed_mps: 3.0
       heading_tolerance_rad: 0.6
-      departure_length_m: 12.0
-      departure_refinement_m: 5.0
+      departure_length_m: 10.0
+      departure_refinement_m: 1.5
       vehicle_info_file: ''
       planner_parameters_file: ''
     # ---------------- emergency-vehicle classifier (ev_node.py) ----------------

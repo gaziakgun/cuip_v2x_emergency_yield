@@ -47,6 +47,11 @@ DEFAULTS = {
     'native_pull_over.reroute_time_threshold_s': 10.,
     'native_pull_over.minimum_reroute_length_m': 30.,
     'native_pull_over.reroute_safety_margin_m': 5.,
+    # The planned pull-in path (behavior path) must keep the 0.30 m corridor clearance (true), or that
+    # clearance is measured and published only (false: vehicle_hil_pullover, vehicle team decision 2026-12-30;
+    # the smoothed trajectory keeps the gate). The path's other checks (labels, lanelets, occupancy, end at the
+    # goal) gate either way, and the return path is always gated.
+    'native_pull_over.pull_in_path_clearance_gate': True,
 }
 DEFAULTS.update({'native_pull_over.'+k:v for k,v in NativeConfig().__dict__.items()})
 # States in which the ego drives a validated refuge entry/exit plan.
@@ -403,10 +408,12 @@ class NativeBridge:
         self.last_departure_check = check
         return ok
 
-    def _checked_path(self, points, polygons, limits, margin, occupancy, gap, safety, input_name):
+    def _checked_path(self, points, polygons, limits, margin, occupancy, gap, safety, input_name,
+                      corridor_gate=True, clearance=None):
         detail = checks(next(iter(safety.values()))['candidate_lanelet_id']) if safety is not None else None
         passed = safe_path(points,polygons,limits,margin,occupancy,gap,diagnostics=detail,
-                           source_gap_limit=self.node.p['native_pull_over.maximum_source_path_gap_m'])
+                           source_gap_limit=self.node.p['native_pull_over.maximum_source_path_gap_m'],
+                           corridor_gate=corridor_gate,clearance=clearance)
         if safety is not None:
             for key in ('swept_body','obstacle_clearance'):
                 detail[key]['evidence']['native_input'] = input_name
@@ -1001,8 +1008,15 @@ class NativeBridge:
             labelled=all(pt['lane_ids'] for pt in points)
             unexpected=sorted(lane_ids-(road_ids|{candidate['lanelet_id']}))
             prerequisites=bool(near and labelled and not unexpected)
+            path_gate=bool(kind!='pull_over' or p.get('native_pull_over.pull_in_path_clearance_gate',True) is not False)
+            path_clearance={} if not path_gate else None
             o.path_verified=bool(prerequisites and
-                self._checked_path(body,polygons,limits,sweep_margin,occupancy,p['native_pull_over.maximum_path_gap_m'],safety,'owned_candidate_path'))
+                self._checked_path(body,polygons,limits,sweep_margin,occupancy,p['native_pull_over.maximum_path_gap_m'],safety,'owned_candidate_path',
+                                   corridor_gate=path_gate,clearance=path_clearance))
+            pc.update(path_clearance_gate=path_gate)
+            if path_clearance:
+                pc.update(path_clearance_m=path_clearance.get('min_m'),path_clearance_at=path_clearance.get('pose'),
+                          path_clearance_required_m=round(sweep_margin,3))
             pc.update(path_point_count=len(points),path_near_ego=near,path_all_points_labelled=labelled,
                       approach_goal_tail_trimmed_points=trimmed,
                       path_lane_ids=sorted(lane_ids),path_unexpected_lane_ids=unexpected,
@@ -1045,7 +1059,13 @@ class NativeBridge:
                 period=1./float(p['control_update_rate_hz'])
                 points,beyond_stop=truncate_at_stop(points,f.c.stopped_speed_mps,
                     min_stop_arc=abs(base.ego_speed if math.isfinite(base.ego_speed) else 0.)*(period+f.c.stop_cut_latency_s))
-            o.trajectory_verified=bool(near and self._checked_path(points,polygons,limits,sweep_margin,occupancy,p['native_pull_over.maximum_path_gap_m'],safety,'owned_candidate_trajectory'))
+            trajectory_clearance=({} if kind=='pull_over' and p.get('native_pull_over.pull_in_path_clearance_gate',True) is False
+                                  else None)
+            o.trajectory_verified=bool(near and self._checked_path(points,polygons,limits,sweep_margin,occupancy,p['native_pull_over.maximum_path_gap_m'],safety,'owned_candidate_trajectory',
+                                                                   clearance=trajectory_clearance))
+            if trajectory_clearance:
+                pc.update(trajectory_clearance_m=trajectory_clearance.get('min_m'),
+                          trajectory_clearance_at=trajectory_clearance.get('pose'))
             pc.update(trajectory_near_ego=near,trajectory_swept_ok=o.trajectory_verified if near else None,
                       approach_trajectory_points_beyond_stop=beyond_stop)
             if kind=='pull_over':

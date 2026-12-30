@@ -98,9 +98,12 @@ def test_pullover_keeps_the_h2b_safety_layers_and_sets_the_pullover_keys():
     for key, value in dep.PULLOVER_NATIVE_SETTINGS.items():
         assert flat[key] is value, key
     assert flat['arming.disarm_after_release'] is True and flat['context_alarm.only_while_armed'] is True
-    # 12 m departure rule (vehicle team decision 2026-12-29): the setting is the floor, refinement unchanged.
-    assert flat['pull_over.departure_length_m'] == dep.PULLOVER_MIN_DEPARTURE_M == 12.0
-    assert flat['pull_over.departure_refinement_m'] == 5.0
+    # 10 m departure rule + 1.5 m target allowance (vehicle team decision 2026-12-30): the setting is the floor.
+    assert flat['pull_over.departure_length_m'] == dep.PULLOVER_MIN_DEPARTURE_M == 10.0
+    assert flat['pull_over.departure_refinement_m'] == 1.5
+    # Turn-in clearance gated on the smoothed trajectory only (same decision); 0.30 m kept.
+    assert flat['native_pull_over.pull_in_path_clearance_gate'] is False
+    assert flat['pull_over.maneuver_sweep_margin_m'] + flat['pull_over.localization_uncertainty_m'] >= .30 - 1e-9
     assert flat['pull_over.target_position_fraction'] == 1.0
     assert flat['pull_over.localization_uncertainty_m'] == dep.PULLOVER_MIN_LOCALIZATION_M == .1
 
@@ -136,7 +139,9 @@ def test_new_profiles_pass_their_invariants_on_an_isolated_bench_and_in_simulati
     (pullover, 'native_pull_over.auto_resume_after_pass', False, 'native_pull_over.auto_resume_after_pass'),
     (pullover, 'pullover.enabled', False, 'pullover.enabled'),
     (pullover, 'pull_over.enabled', True, 'pull_over.enabled'),
-    (pullover, 'pull_over.departure_length_m', 11.9, 'pull_over.departure_length_m'),
+    (pullover, 'pull_over.departure_length_m', 9.9, 'pull_over.departure_length_m'),
+    (pullover, 'native_pull_over.pull_in_path_clearance_gate', True, 'native_pull_over.pull_in_path_clearance_gate'),
+    (h3, 'native_pull_over.pull_in_path_clearance_gate', False, 'native_pull_over.pull_in_path_clearance_gate'),
     (pullover, 'pull_over.departure_length_m', 0.0, 'pull_over.departure_length_m'),
     (pullover, 'watchdog.enabled', False, 'watchdog.enabled'),
     (pullover, 'pull_over.localization_uncertainty_m', 0.0, 'pull_over.localization_uncertainty_m'),

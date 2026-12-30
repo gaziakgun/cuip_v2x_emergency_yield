@@ -379,18 +379,35 @@ def _protrusion(index, x, y, yaw, body, sweep, corridor, hull):
     return result
 
 
+def _swept_clearance(sweep, corridor, margin):
+    """Signed clearance of the unexpanded body (sweep minus margin) to the corridor edge: positive inside,
+    negative = depth outside."""
+    if corridor.covers(sweep):
+        return corridor.boundary.distance(sweep)+margin
+    parts = [g for g in getattr(sweep.difference(corridor), 'geoms', [sweep.difference(corridor)]) if not g.is_empty
+             and hasattr(g, 'exterior')]
+    depth = max((corridor.distance(Point(c)) for g in parts for c in g.exterior.coords), default=0.)
+    return margin-depth
+
+
 def safe_path(points, polygons, limits, margin, obstacles, max_gap=1., *, diagnostics=None,
-              source_gap_limit=None, road_side_margin=None):
+              source_gap_limit=None, road_side_margin=None, corridor_gate=True, clearance=None):
     """Check footprints and conservative linear-position/yaw-interpolated sweeps.
 
     source_gap_limit=None keeps the strict max_gap rule for the supplied samples.
     A larger limit validates a sparser native path through resample_for_validation;
     nothing is relaxed for a path that already satisfies max_gap.
+    clearance: a dict filled with the minimum signed clearance of the body to the corridor edge (min_m, at
+    point index/pose; information only). corridor_gate=False (vehicle_hil_pullover, planned pull-in path only:
+    vehicle team decision 2026-12-30) measures the corridor clearance without failing on it; every other
+    check (velocity, gap, yaw step, occupancy) still gates.
     This check cannot authorize a region or replace Autoware safety.
     """
     evidence = dict(point_count=_observed_count(points), polygon_count=_observed_count(polygons), margin_m=margin,
                     max_gap_m=max_gap, max_yaw_step_rad=MAX_YAW_STEP_RAD,
-                    obstacle_region_count=_observed_count(obstacles))
+                    obstacle_region_count=_observed_count(obstacles), corridor_gate=bool(corridor_gate))
+    if not corridor_gate and clearance is None:
+        clearance = {}
     def fail(reason):
         record(diagnostics, 'swept_body', 'REJECT', reason, evidence,
                source='native_safety.safe_path', scope='runtime')
@@ -455,9 +472,17 @@ def safe_path(points, polygons, limits, margin, obstacles, max_gap=1., *, diagno
                     magnitude=max(1.,*(abs(v) for v in sweep.bounds))
                     sweep=sweep.buffer(max(extra,1e-8,16*math.ulp(magnitude)))
                 if sweep.is_empty or not sweep.is_valid:return fail('Swept hull is empty or invalid')
+            if clearance is not None:
+                c = _swept_clearance(sweep, covering, margin)
+                if 'min_m' not in clearance or c < clearance['min_m']:
+                    clearance.update(min_m=round(c, 3), point_index=index,
+                                     pose=dict(x=round(x, 3), y=round(y, 3), yaw=round(yaw, 4)))
             if not covering.covers(sweep):
-                evidence.update(_protrusion(index,x,y,yaw,body,sweep,corridor,previous is not None))
-                return fail('Swept vehicle body leaves the native map corridor')
+                if corridor_gate:
+                    evidence.update(_protrusion(index,x,y,yaw,body,sweep,corridor,previous is not None))
+                    return fail('Swept vehicle body leaves the native map corridor')
+                if 'corridor_exceeded' not in evidence:
+                    evidence['corridor_exceeded'] = _protrusion(index,x,y,yaw,body,sweep,corridor,previous is not None)
             hits=[i for i,o in enumerate(obstacles) if sweep.intersects(o)]
             if hits:
                 # Diagnostics: which occupancy regions (node status occupancy_objects).
@@ -470,7 +495,10 @@ def safe_path(points, polygons, limits, margin, obstacles, max_gap=1., *, diagno
                        source='native_safety.safe_path', scope='runtime')
                 return False
             previous=(x,y,yaw,body)
-        record(diagnostics, 'swept_body', 'OK', 'All evaluated swept hulls remain inside the native corridor',
+        if clearance is not None:
+            evidence['clearance'] = dict(clearance)
+        record(diagnostics, 'swept_body', 'OK', 'All evaluated swept hulls remain inside the native corridor'
+               if corridor_gate else 'Corridor clearance measured, not gated (information only); occupancy checked',
                evidence, source='native_safety.safe_path', scope='runtime')
         record(diagnostics, 'obstacle_clearance', 'OK', 'All evaluated swept hulls clear supplied predicted occupancy',
                evidence, source='native_safety.safe_path', scope='runtime')

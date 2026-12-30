@@ -408,14 +408,20 @@ alarms (`SupervisorMonitor.release_block`). The station's `release_blockers` nam
 
 A refused request leaves our stop in place.
 
-**Departure rule** (`pull_over.departure_length_m` 12 m + `departure_refinement_m` 5 m; ≥ 12 m enforced; 32 m until the
-vehicle team's decision of 2026-12-29). The
+**Departure rule** (`pull_over.departure_length_m` 10 m + `departure_refinement_m` 1.5 m; ≥ 10 m enforced; vehicle
+team decision of 2026-12-30, after 12 m + 5 m on 2026-12-29 and 32 m + 5 m before). The
 refuge target must leave that length:
 - on the shoulder after the target, for Start Planner's forward return;
 - along the route before the mission goal (run P7: no pull-out path with the goal 33 m ahead).
 
 A refined goal (Goal Planner) is accepted only with the length left. Otherwise the encounter is an in-lane
 stop.
+
+**Turn-in clearance** (`native_pull_over.pull_in_path_clearance_gate: false`, PULLOVER only; vehicle team decision of
+2026-12-30). The 0.30 m corridor clearance of the pull-in is gated on the smoothed trajectory only. The planned
+behavior path's clearance is measured and published (`plan_checks.path_clearance_m`) but does not gate. The path's
+other checks (labels, lanelets, occupancy, end at the goal) still gate. The return path and trajectory are always
+gated. Every other profile must keep the gate (deployment check).
 
 **Not changed by these profiles:**
 - **§8.2 still stands.** D3 and D12 are open. H3 at 6 m/s relies on the safety driver for a gate failure or an
