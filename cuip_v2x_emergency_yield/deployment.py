@@ -181,6 +181,10 @@ PULLOVER_MIN_DEPARTURE_M = 10.0
 # with 2.0 m the farthest target sat ~1.3 m short of the farthest one and Autoware's stop (0.4-0.6 m short of the
 # goal) left the car where Start Planner reverses first (map v3, s 38.7).
 PULLOVER_MAX_SAMPLE_INTERVAL_M = 0.5
+# Required clearance of the return's smoothed trajectory in PULLOVER (vehicle team decision 2026-12-30, fourth: the
+# forward return passes the shoulder-end corner of map v3 at 0.28-0.30 m). Every other profile keeps 0 (= the sweep
+# margin, 0.30 m); the turn-in keeps the sweep margin everywhere.
+PULLOVER_RETURN_TRAJECTORY_CLEARANCE_M = 0.28
 # The approval file's fields, in order, and the type each must have when set (vehicle_hil_approval.py).
 APPROVAL_FIELDS = ('VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID', 'APPROVED_STAGE', 'APPROVED_UNTIL',
                    'APPROVED_HOSTNAME', 'APPROVED_MACHINE_ID_SHA256', 'APPROVED_CYCLONEDDS_SHA256')
@@ -559,6 +563,10 @@ def _stage_mode_problems(profile, get):
     for gate in ('native_pull_over.pull_in_path_clearance_gate', 'native_pull_over.return_path_clearance_gate'):
         if profile != VEHICLE_HIL_PULLOVER_PROFILE and get(gate, True) is not True:
             wrong.append(f'{gate} (must be true in {stage})')
+    rtc = get('native_pull_over.return_trajectory_clearance_m', 0.)
+    want = PULLOVER_RETURN_TRAJECTORY_CLEARANCE_M if profile == VEHICLE_HIL_PULLOVER_PROFILE else 0.
+    if isinstance(rtc, bool) or not isinstance(rtc, (int, float)) or rtc != want:
+        wrong.append(f'native_pull_over.return_trajectory_clearance_m (must be {want:g} in {stage})')
     if profile == VEHICLE_HIL_PULLOVER_PROFILE:
         for key, value in PULLOVER_NATIVE_SETTINGS.items():
             if get(key) is not value:

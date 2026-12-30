@@ -1048,3 +1048,18 @@ def test_pull_in_path_clearance_gate_defaults_on():
     from cuip_v2x_emergency_yield.native_bridge import DEFAULTS
     assert DEFAULTS['native_pull_over.pull_in_path_clearance_gate'] is True
     assert DEFAULTS['native_pull_over.return_path_clearance_gate'] is True
+    assert DEFAULTS['native_pull_over.return_trajectory_clearance_m'] == 0.
+
+
+def test_clearance_counts_a_corridor_corner_poking_into_the_sweep():
+    # Map v3 (2026-12-30): where the shoulder ends, a concave corridor corner reaches into the side of the swept
+    # body; every vertex of the outside sliver lies on the corridor edge, which used to report the full margin.
+    # Corridor: lane y 0..4 for x >= 10, plus a shoulder y -4..4 for x < 10 -> corner (10, 0).
+    polygon=[[-10,-4],[10,-4],[10,0],[100,0],[100,4],[-10,4]]
+    pts=[dict(pose=pose(float(x)),longitudinal_velocity_mps=2.) for x in range(30)]
+    for pt in pts:pt['pose']['position']['y']=1.29   # body right side at 1.29-1.01 = 0.28 m above y 0
+    info={}
+    assert safe_path(pts,[polygon],limits(),.3,[],corridor_gate=False,clearance=info)
+    assert abs(info['min_m']-.28)<.005, info
+    assert not safe_path(pts,[polygon],limits(),.3,[])
+    assert safe_path(pts,[polygon],limits(),.27,[])

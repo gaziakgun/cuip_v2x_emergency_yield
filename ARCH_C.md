@@ -428,6 +428,9 @@ other checks (labels, lanelets, occupancy, end at the goal) still gate. Every ot
 planned return path's clearance is published but does not gate. A reverse path or trajectory (negative velocity) is
 always refused, gate or not; the car then stays held on the shoulder. The return path's other checks (lanes, rejoin of
 the remaining route, occupancy) still gate. Every other profile must keep the gate (deployment check).
+The return trajectory's required clearance is 0.28 m in PULLOVER (`native_pull_over.return_trajectory_clearance_m`,
+decision of 2026-12-30, fourth): on map v3 the forward return passes the shoulder-end corner at 0.28–0.30 m. The
+turn-in and every other profile keep 0.30 m (deployment check).
 
 **Shoulder sampling** (`pull_over.sample_interval_m` 0.5 m; > 0.5 m refused in PULLOVER; same decision). With 2.0 m
 the target was 1.3 m short of the farthest admissible one, and Autoware stops 0.4–0.6 m short of the goal; on map v3

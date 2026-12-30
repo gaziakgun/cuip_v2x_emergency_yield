@@ -387,6 +387,12 @@ def _swept_clearance(sweep, corridor, margin):
     parts = [g for g in getattr(sweep.difference(corridor), 'geoms', [sweep.difference(corridor)]) if not g.is_empty
              and hasattr(g, 'exterior')]
     depth = max((corridor.distance(Point(c)) for g in parts for c in g.exterior.coords), default=0.)
+    # A corridor corner that pokes into the sweep (a concave corridor corner, e.g. where a shoulder ends): every
+    # vertex of the outside sliver lies on the corridor edge, so the depth is how far that corner reaches into the
+    # sweep (map v3 2026-12-30: 0.30 was reported for a true 0.28 m).
+    rings = getattr(corridor.boundary, 'geoms', [corridor.boundary])
+    depth = max([depth]+[sweep.exterior.distance(Point(c)) for ring in rings for c in ring.coords
+                         if sweep.contains(Point(c))])
     return margin-depth
 
 
