@@ -1038,8 +1038,13 @@ def test_path_clearance_is_measured_and_gated_only_when_asked():
     assert not safe_path(near,[polygon],limits(),.3,[(15.,0.,1.)],corridor_gate=False)
     assert not safe_path(near,[polygon],limits(),.3,None,corridor_gate=False)
     assert not safe_path(near[::2],[polygon],limits(),.3,[],corridor_gate=False)
+    # A reverse manoeuvre is never accepted, gate or not (decision 2026-12-30, second).
+    reverse=copy.deepcopy(near)
+    reverse[5]['longitudinal_velocity_mps']=-.5
+    assert not safe_path(reverse,[polygon],limits(),.3,[],corridor_gate=False)
 
 
 def test_pull_in_path_clearance_gate_defaults_on():
     from cuip_v2x_emergency_yield.native_bridge import DEFAULTS
     assert DEFAULTS['native_pull_over.pull_in_path_clearance_gate'] is True
+    assert DEFAULTS['native_pull_over.return_path_clearance_gate'] is True

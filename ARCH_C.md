@@ -420,8 +420,18 @@ stop.
 **Turn-in clearance** (`native_pull_over.pull_in_path_clearance_gate: false`, PULLOVER only; vehicle team decision of
 2026-12-30). The 0.30 m corridor clearance of the pull-in is gated on the smoothed trajectory only. The planned
 behavior path's clearance is measured and published (`plan_checks.path_clearance_m`) but does not gate. The path's
-other checks (labels, lanelets, occupancy, end at the goal) still gate. The return path and trajectory are always
-gated. Every other profile must keep the gate (deployment check).
+other checks (labels, lanelets, occupancy, end at the goal) still gate. Every other profile must keep the gate
+(deployment check).
+
+**Return clearance** (`native_pull_over.return_path_clearance_gate: false`, PULLOVER only; vehicle team decision of
+2026-12-30, second). The forward return uses the same rule: the smoothed trajectory's 0.30 m clearance gates, the
+planned return path's clearance is published but does not gate. A reverse path or trajectory (negative velocity) is
+always refused, gate or not; the car then stays held on the shoulder. The return path's other checks (lanes, rejoin of
+the remaining route, occupancy) still gate. Every other profile must keep the gate (deployment check).
+
+**Shoulder sampling** (`pull_over.sample_interval_m` 0.5 m; > 0.5 m refused in PULLOVER; same decision). With 2.0 m
+the target was 1.3 m short of the farthest admissible one, and Autoware stops 0.4–0.6 m short of the goal; on map v3
+the car stopped at s 38.7, where Start Planner reverses first.
 
 **Not changed by these profiles:**
 - **§8.2 still stands.** D3 and D12 are open. H3 at 6 m/s relies on the safety driver for a gate failure or an

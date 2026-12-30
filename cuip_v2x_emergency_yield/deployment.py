@@ -169,12 +169,18 @@ PULLOVER_NATIVE_SETTINGS = {'native_pull_over.enabled': True, 'native_pull_over.
                             # Turn-in clearance gated on the smoothed trajectory only; the planned path's clearance
                             # is published for information (vehicle team decision 2026-12-30).
                             'native_pull_over.pull_in_path_clearance_gate': False,
+                            # Return clearance: the same rule (decision 2026-12-30, second); reverse never accepted.
+                            'native_pull_over.return_path_clearance_gate': False,
                             'pull_over.enabled': False}
 PULLOVER_MIN_LOCALIZATION_M = 0.1   # pull_over.localization_uncertainty_m floor in PULLOVER (vehicle localization)
 # pull_over.departure_length_m may not be set below this in PULLOVER. 10 m: vehicle team decision 2026-12-30 (12 m
 # on 2026-12-29; 20 m with the former 32 m setting); Start Planner returned forward with >= 9.7 m of shoulder ahead
 # of base_link in the planning simulator (pullover map v3) and reversed first with 6.7 m.
 PULLOVER_MIN_DEPARTURE_M = 10.0
+# pull_over.sample_interval_m may not be coarser than this in PULLOVER (vehicle team decision 2026-12-30, second):
+# with 2.0 m the farthest target sat ~1.3 m short of the farthest one and Autoware's stop (0.4-0.6 m short of the
+# goal) left the car where Start Planner reverses first (map v3, s 38.7).
+PULLOVER_MAX_SAMPLE_INTERVAL_M = 0.5
 # The approval file's fields, in order, and the type each must have when set (vehicle_hil_approval.py).
 APPROVAL_FIELDS = ('VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID', 'APPROVED_STAGE', 'APPROVED_UNTIL',
                    'APPROVED_HOSTNAME', 'APPROVED_MACHINE_ID_SHA256', 'APPROVED_CYCLONEDDS_SHA256')
@@ -550,8 +556,9 @@ def _stage_mode_problems(profile, get):
     for key in (DISARM_AFTER_RELEASE, CONTEXT_ONLY_WHILE_ARMED):
         if (get(key, False) is True) != auto or type(get(key, False)) is not bool:
             wrong.append(f'{key} (must be {str(auto).lower()} in {stage})')
-    if profile != VEHICLE_HIL_PULLOVER_PROFILE and get('native_pull_over.pull_in_path_clearance_gate', True) is not True:
-        wrong.append(f'native_pull_over.pull_in_path_clearance_gate (must be true in {stage})')
+    for gate in ('native_pull_over.pull_in_path_clearance_gate', 'native_pull_over.return_path_clearance_gate'):
+        if profile != VEHICLE_HIL_PULLOVER_PROFILE and get(gate, True) is not True:
+            wrong.append(f'{gate} (must be true in {stage})')
     if profile == VEHICLE_HIL_PULLOVER_PROFILE:
         for key, value in PULLOVER_NATIVE_SETTINGS.items():
             if get(key) is not value:
@@ -566,6 +573,11 @@ def _stage_mode_problems(profile, get):
         depart = get('pull_over.departure_length_m')
         if isinstance(depart, bool) or not isinstance(depart, (int, float)) or not depart >= PULLOVER_MIN_DEPARTURE_M:
             wrong.append(f'pull_over.departure_length_m (must be >= {PULLOVER_MIN_DEPARTURE_M:g} m in {stage})')
+        interval = get('pull_over.sample_interval_m')
+        if isinstance(interval, bool) or not isinstance(interval, (int, float)) \
+                or not 0 < interval <= PULLOVER_MAX_SAMPLE_INTERVAL_M:
+            wrong.append(f'pull_over.sample_interval_m (must be > 0 and <= {PULLOVER_MAX_SAMPLE_INTERVAL_M:g} m in '
+                         f'{stage})')
     return wrong
 
 

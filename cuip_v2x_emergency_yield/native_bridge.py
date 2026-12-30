@@ -52,6 +52,7 @@ DEFAULTS = {
     # the smoothed trajectory keeps the gate). The path's other checks (labels, lanelets, occupancy, end at the
     # goal) gate either way, and the return path is always gated.
     'native_pull_over.pull_in_path_clearance_gate': True,
+    'native_pull_over.return_path_clearance_gate': True,
 }
 DEFAULTS.update({'native_pull_over.'+k:v for k,v in NativeConfig().__dict__.items()})
 # States in which the ego drives a validated refuge entry/exit plan.
@@ -1008,7 +1009,11 @@ class NativeBridge:
             labelled=all(pt['lane_ids'] for pt in points)
             unexpected=sorted(lane_ids-(road_ids|{candidate['lanelet_id']}))
             prerequisites=bool(near and labelled and not unexpected)
-            path_gate=bool(kind!='pull_over' or p.get('native_pull_over.pull_in_path_clearance_gate',True) is not False)
+            # Corridor clearance of the planned path: gated unless this kind's gate parameter is false
+            # (vehicle_hil_pullover: the smoothed trajectory alone gates, decision 2026-12-30).
+            gate_key=('native_pull_over.pull_in_path_clearance_gate' if kind=='pull_over'
+                      else 'native_pull_over.return_path_clearance_gate')
+            path_gate=bool(p.get(gate_key,True) is not False)
             path_clearance={} if not path_gate else None
             o.path_verified=bool(prerequisites and
                 self._checked_path(body,polygons,limits,sweep_margin,occupancy,p['native_pull_over.maximum_path_gap_m'],safety,'owned_candidate_path',
@@ -1059,7 +1064,9 @@ class NativeBridge:
                 period=1./float(p['control_update_rate_hz'])
                 points,beyond_stop=truncate_at_stop(points,f.c.stopped_speed_mps,
                     min_stop_arc=abs(base.ego_speed if math.isfinite(base.ego_speed) else 0.)*(period+f.c.stop_cut_latency_s))
-            trajectory_clearance=({} if kind=='pull_over' and p.get('native_pull_over.pull_in_path_clearance_gate',True) is False
+            # Measured (and still gated) whenever the planned path's clearance is not gated for this kind.
+            trajectory_clearance=({} if p.get('native_pull_over.pull_in_path_clearance_gate' if kind=='pull_over'
+                                              else 'native_pull_over.return_path_clearance_gate',True) is False
                                   else None)
             o.trajectory_verified=bool(near and self._checked_path(points,polygons,limits,sweep_margin,occupancy,p['native_pull_over.maximum_path_gap_m'],safety,'owned_candidate_trajectory',
                                                                    clearance=trajectory_clearance))
