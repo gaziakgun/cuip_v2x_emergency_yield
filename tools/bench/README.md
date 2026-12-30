@@ -9,6 +9,7 @@ Development-machine fault campaign for the Arch C profiles. Everything runs in o
 | `h2_bench.py` | H2 checks H2-0 … H2-14 (stationary, DBW disabled) |
 | `h2_bench_4l.py` | H2-4L (14 s supervisor SIGSTOP, past the 10 s Cyclone lease) and H2-4R (forced lost set_stop response, the XM1 2026-12-22 R1 refusal); runs every H2 check plus these two |
 | `h2b_bench.py` | H2b checks B1 … B8 (moving at 3 m/s, DBW enabled, `inject behind`); writes bags and runs `tools/h2b_run_analysis.py` on B2/B3 |
+| `h3_bench.py` | H3 checks H1, V1, V4, V3 at 6 m/s (`vehicle_hil_h3`; automatic release + auto-disarm, vanish → hold, coordinator SIGKILL → watchdog, supervisor alarm → release blocked); not-approved scratch builds only |
 | `h2b_plant.py` | H2b plant: the panel's bench plant with a speed-mode response to the gate's 0 target (decel / onset / D1 fault / forced speed) |
 | `fake_raptor.py` | the three Raptor reports (enabled, faults, silence); `--emulate-cmd` also publishes the D1 `accelerator_pedal_cmd` / `brake_cmd` |
 

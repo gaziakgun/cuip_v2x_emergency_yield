@@ -694,8 +694,9 @@ def main(args=None):
                     raise ValueError(refusal)
             arch_c = p['deployment_profile'] in VEHICLE_HIL_PROFILES
             if arch_c:
+                sim = p.get('simulation.planning_simulator', False) is True
                 refusal = supervisor_vehicle_hil_refusal(p) or vehicle_hil_domain_refusal(
-                    self.context.get_domain_id(), profile=p['deployment_profile'])
+                    self.context.get_domain_id(), profile=p['deployment_profile'], simulation=sim)
                 if refusal:
                     raise ValueError(refusal)
                 from .deployment import vehicle_hil_approval_warnings

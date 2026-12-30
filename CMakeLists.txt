@@ -18,11 +18,18 @@ install(PROGRAMS
   tools/vehicle_hil_approval_values.py
   tools/h2_session_bag_check.py
   tools/h2b_run_analysis.py
+  tools/h3_run_analysis.py
+  tools/make_speed_limited_map.py
+  tools/vehicle/s
+  tools/vehicle/start_session.sh
+  tools/vehicle/v_auto.sh
+  tools/vehicle/end_run.sh
+  tools/vehicle/cleanup.sh
   DESTINATION lib/${PROJECT_NAME}
 )
 
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME} PATTERN "__pycache__" EXCLUDE)
-install(FILES PHASE1_READINESS.md README.md SHOULDER_PULL_OVER.md NATIVE_PULL_OVER.md DEPLOYMENT.md EV_CLASSIFIER.md ARCH_C.md PARTICIPANTS_DOMAIN5.md H2_TEST_CARD.md GATE_MANUAL_MODE.md H2_REVIEW_PACKAGE.md A2_DEPLOYMENT_PLAN.md H2B_SESSION_COMMANDS.md docs/XM1_DBW_FINDINGS.md DESTINATION share/${PROJECT_NAME})
+install(FILES PHASE1_READINESS.md README.md SHOULDER_PULL_OVER.md NATIVE_PULL_OVER.md DEPLOYMENT.md EV_CLASSIFIER.md ARCH_C.md PARTICIPANTS_DOMAIN5.md H2_TEST_CARD.md GATE_MANUAL_MODE.md H2_REVIEW_PACKAGE.md A2_DEPLOYMENT_PLAN.md H2B_SESSION_COMMANDS.md H3_SESSION_COMMANDS.md PULLOVER_SESSION_COMMANDS.md docs/XM1_DBW_FINDINGS.md DESTINATION share/${PROJECT_NAME})
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(policy_and_geometry test/test_core.py)
@@ -60,6 +67,7 @@ if(BUILD_TESTING)
   ament_add_pytest_test(vehicle_hil_approval test/test_vehicle_hil_approval.py)
   ament_add_pytest_test(h2_session_bag_check test/test_h2_session_bag_check.py)
   ament_add_pytest_test(h2b test/test_h2b.py)
+  ament_add_pytest_test(h3_pullover test/test_h3_pullover.py)
   ament_add_pytest_test(h2b_run_analysis test/test_h2b_run_analysis.py)
   # ~60 s of real-gate scenarios: the CTest default (60 s) is too tight.
   ament_add_pytest_test(real_gate_integration test/test_real_gate_integration.py TIMEOUT 180)

@@ -5,6 +5,7 @@ source change after the named evidence exists. While any entry is False, a node
 that is asked to execute native pull-over on a vehicle clock refuses to start.
 The controlled in-lane stop does not depend on any of these.
 """
+import math
 import os
 
 # (name, satisfied, evidence or the reason it is not satisfied)
@@ -44,8 +45,18 @@ def startup_refusal(parameters, simulation_clock):
 
     A simulation clock is allowed to execute so that the missing capabilities
     can be validated in simulation; a vehicle clock is not.
+
+    Exception (2026-12-29, user decision for the PULLOVER vehicle stage): the vehicle_hil_pullover profile may
+    execute on a vehicle clock. It does NOT mark the requirements above satisfied; it runs under the Arch C
+    layers instead (approval stage 'PULLOVER', DBW interlock, supervisor watchdog, 3.5 m/s speed lock, arming
+    window for every route / engage request, departure-length target rule), and every unverified capability
+    fails into a held stop: a refuge path that fails verification -> in-lane fallback stop; a return path
+    that fails verification -> the stop stays (ERROR, operator recovery). vehicle_hil_refusal enforces the
+    profile's invariants before this point.
     """
     blockers = native_execution_blockers()
+    if parameters.get('deployment_profile') == VEHICLE_HIL_PULLOVER_PROFILE:
+        return ''
     if not native_execution_requested(parameters) or not blockers or simulation_clock:
         return ''
     return ('native pull-over execution is not available on a vehicle: ' +
@@ -128,8 +139,36 @@ VEHICLE_HIL_STAGE = 'H2'
 # vehicle_hil_h2b and an H2b approval never starts vehicle_hil_stop_only.
 VEHICLE_HIL_H2B_PROFILE = 'vehicle_hil_h2b'
 VEHICLE_HIL_H2B_STAGE = 'H2b'
-VEHICLE_HIL_STAGES = {VEHICLE_HIL_PROFILE: VEHICLE_HIL_STAGE, VEHICLE_HIL_H2B_PROFILE: VEHICLE_HIL_H2B_STAGE}
+# H3 (in-lane yield at 6 m/s, DBW enabled, automatic release, automatic disarm; H3_SESSION_COMMANDS.md) and
+# PULLOVER (native pull-over to a mapped road_shoulder and automatic return; PULLOVER_SESSION_COMMANDS.md).
+VEHICLE_HIL_H3_PROFILE = 'vehicle_hil_h3'
+VEHICLE_HIL_H3_STAGE = 'H3'
+VEHICLE_HIL_PULLOVER_PROFILE = 'vehicle_hil_pullover'
+VEHICLE_HIL_PULLOVER_STAGE = 'PULLOVER'
+VEHICLE_HIL_STAGES = {VEHICLE_HIL_PROFILE: VEHICLE_HIL_STAGE, VEHICLE_HIL_H2B_PROFILE: VEHICLE_HIL_H2B_STAGE,
+                      VEHICLE_HIL_H3_PROFILE: VEHICLE_HIL_H3_STAGE,
+                      VEHICLE_HIL_PULLOVER_PROFILE: VEHICLE_HIL_PULLOVER_STAGE}
 VEHICLE_HIL_PROFILES = tuple(VEHICLE_HIL_STAGES)
+# Autoware drives (DBW ENABLED to arm, AUTONOMOUS to arm, no integration trigger).
+VEHICLE_HIL_DRIVING_PROFILES = (VEHICLE_HIL_H2B_PROFILE, VEHICLE_HIL_H3_PROFILE, VEHICLE_HIL_PULLOVER_PROFILE)
+# arming.disarm_after_release and context_alarm.only_while_armed: true here, false everywhere else.
+VEHICLE_HIL_AUTO_COMPLETE_PROFILES = (VEHICLE_HIL_H3_PROFILE, VEHICLE_HIL_PULLOVER_PROFILE)
+# Not approved only: may also run in a simulation domain (use_sim_time, any domain but 5, not localhost-only;
+# the planning simulator with full Autoware exhausts CycloneDDS participant indices on localhost-only).
+VEHICLE_HIL_SIM_PROFILES = (VEHICLE_HIL_H3_PROFILE, VEHICLE_HIL_PULLOVER_PROFILE)
+# PULLOVER: the native pull-over settings the profile must carry (key -> required value).
+PULLOVER_NATIVE_SETTINGS = {'native_pull_over.enabled': True, 'native_pull_over.dry_run': False,
+                            'native_pull_over.route_actions_enabled': True,
+                            'native_pull_over.auto_resume_after_pass': True,
+                            # Classifier pull-over mode (the simulation-validated path, F1 2026-12-10; ev_node
+                            # requires it with the classifier): the Arch C gate replaces the simulator attestation.
+                            'pullover.enabled': True, 'pullover.oncoming_enabled': False,
+                            'ev_classifier.enabled': True,
+                            # No VELOCITY_LIMIT grant: the session map's speed_limit caps the approach instead.
+                            'native_pull_over.approach_velocity_limit_enabled': False,
+                            'pull_over.enabled': False}
+PULLOVER_MIN_LOCALIZATION_M = 0.1   # pull_over.localization_uncertainty_m floor in PULLOVER (vehicle localization)
+PULLOVER_MIN_DEPARTURE_M = 20.0      # pull_over.departure_length_m may not be set below this in PULLOVER
 # The approval file's fields, in order, and the type each must have when set (vehicle_hil_approval.py).
 APPROVAL_FIELDS = ('VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID', 'APPROVED_STAGE', 'APPROVED_UNTIL',
                    'APPROVED_HOSTNAME', 'APPROVED_MACHINE_ID_SHA256', 'APPROVED_CYCLONEDDS_SHA256')
@@ -209,11 +248,27 @@ def _field_problem(name, value):
         want = f'an int in [0, {ROS_DOMAIN_ID_MAX}]'
     elif name == 'APPROVED_UNTIL':
         ok, want = _iso_date(value) is not None, 'an ISO date string YYYY-MM-DD (UTC)'
-    elif name in ('APPROVED_STAGE', 'APPROVED_HOSTNAME'):
+    elif name == 'APPROVED_STAGE':
+        ok, want = approved_stages(value) is not None, ('a non-empty string or a non-empty tuple of distinct '
+                                                         'non-empty strings')
+    elif name == 'APPROVED_HOSTNAME':
         ok, want = isinstance(value, str) and value.strip() == value and value != '', 'a non-empty string'
     else:
         ok, want = _sha256_hex(value), '64 lowercase hex digits (a SHA-256)'
     return '' if ok else f'{name} must be None or {want} (got {value!r})'
+
+
+def approved_stages(value):
+    """APPROVED_STAGE as a tuple of stage names: a string (one stage, the original form) or a tuple of distinct
+    non-empty strings (a SET of stages, 2026-12-29). None if malformed. Each profile still accepts only its own
+    stage: the set only lets one approval commit cover several profiles."""
+    def one(v):
+        return isinstance(v, str) and v.strip() == v and v != ''
+    if one(value):
+        return (value,)
+    if type(value) is tuple and value and all(one(v) for v in value) and len(set(value)) == len(value):
+        return value
+    return None
 
 
 def vehicle_hil_approval():
@@ -287,7 +342,7 @@ def vehicle_hil_approved_refusal(environ=None, domain_id=_DOMAIN_FROM_ENVIRONMEN
     env = os.environ if environ is None else environ
     bad = []
     # Stage.
-    if values['APPROVED_STAGE'] != stage:
+    if stage not in approved_stages(values['APPROVED_STAGE']):
         bad.append(f'this profile accepts only APPROVED_STAGE {stage!r} '
                    f'(the approval is for {values["APPROVED_STAGE"]!r})')
     # Clock, then expiry.
@@ -379,21 +434,78 @@ def _not_approved(text, problem, profile=VEHICLE_HIL_PROFILE):
     return text + (f' ({problem})' if problem else '')
 
 
-def vehicle_hil_isolation_refusal(environ=None, profile=VEHICLE_HIL_PROFILE):
-    """Not approved: the same isolation as hil_stop_only. Approved: every approved-mode rule
-    (vehicle_hil_approved_refusal), with ROS_DOMAIN_ID as the domain. Text, else ''."""
+def simulation_isolation_refusal(environ=None, domain_id=_DOMAIN_FROM_ENVIRONMENT, profile=VEHICLE_HIL_PROFILE):
+    """Not-approved simulation of H3 / PULLOVER (VEHICLE_HIL_SIM_PROFILES) with the planning simulator (parameter
+    simulation.planning_simulator true; the planning simulator runs on wall time): any DDS domain except the
+    operational domain 5, with CYCLONEDDS_URI and FASTRTPS_DEFAULT_PROFILES_FILE unset (the vehicle configuration
+    joins the vehicle network). ROS_LOCALHOST_ONLY is not required. Text, else ''."""
+    env = os.environ if environ is None else environ
+    bad = []
+    if profile not in VEHICLE_HIL_SIM_PROFILES:
+        bad.append(f'simulation is allowed only for {", ".join(VEHICLE_HIL_SIM_PROFILES)}')
+    if env.get('CYCLONEDDS_URI', '').strip():
+        bad.append('CYCLONEDDS_URI must be unset (the vehicle configuration joins the vehicle network)')
+    if env.get('FASTRTPS_DEFAULT_PROFILES_FILE', '').strip():
+        bad.append('FASTRTPS_DEFAULT_PROFILES_FILE must be unset')
+    if domain_id is _DOMAIN_FROM_ENVIRONMENT:
+        raw = env.get('ROS_DOMAIN_ID', '')
+        try:
+            domain_id = int(raw)
+        except ValueError:
+            domain_id = raw
+    if isinstance(domain_id, bool) or not isinstance(domain_id, int) or domain_id == OPERATIONAL_DOMAIN \
+            or not 0 <= domain_id <= ROS_DOMAIN_ID_MAX:
+        bad.append(f'the DDS domain must be set in [0, {ROS_DOMAIN_ID_MAX}] and not the operational domain '
+                   f'{OPERATIONAL_DOMAIN} (got {domain_id!r})')
+    if not bad:
+        return ''
+    return (f'deployment profile {profile!r} refuses to start in simulation mode: ' + '; '.join(bad)
+            + f'. {VEHICLE_HIL_REVIEW_NOTE}.')
+
+
+def _approved_simulation_refusal(profile):
+    return (f'deployment profile {profile!r} refuses to start (approved mode): the approved build never runs in '
+            'the planning-simulator mode (simulation.planning_simulator true)')
+
+
+def vehicle_hil_isolation_refusal(environ=None, profile=VEHICLE_HIL_PROFILE, simulation=False):
+    """Not approved: the same isolation as hil_stop_only, or with ``simulation`` (simulation.planning_simulator) for H3 / PULLOVER
+    the simulation rules (simulation_isolation_refusal). Approved: every approved-mode rule
+    (vehicle_hil_approved_refusal), with ROS_DOMAIN_ID as the domain, and never a simulation clock. Text, else ''."""
     approved, _, problem = vehicle_hil_approval()
     if approved:
+        if simulation:
+            return _approved_simulation_refusal(_vehicle_profile(profile))
         return vehicle_hil_approved_refusal(environ, profile=profile)
+    if simulation:
+        return _not_approved(simulation_isolation_refusal(environ, profile=_vehicle_profile(profile)), problem,
+                             profile)
     return _not_approved(hil_isolation_refusal(environ), problem, _vehicle_profile(profile))
 
 
-def vehicle_hil_domain_refusal(domain_id, environ=None, profile=VEHICLE_HIL_PROFILE):
+def vehicle_hil_domain_refusal(domain_id, environ=None, profile=VEHICLE_HIL_PROFILE, simulation=False):
     """The DDS domain the process actually joined, by the same rules as vehicle_hil_isolation_refusal."""
     approved, _, problem = vehicle_hil_approval()
     if approved:
+        if simulation:
+            return _approved_simulation_refusal(_vehicle_profile(profile))
         return vehicle_hil_approved_refusal(environ, domain_id=domain_id, profile=profile)
+    if simulation:
+        return _not_approved(simulation_isolation_refusal(environ, domain_id, _vehicle_profile(profile)), problem,
+                             profile)
     return _not_approved(hil_domain_refusal(domain_id), problem, _vehicle_profile(profile))
+
+
+def _simulation(parameters):
+    return parameters.get('simulation.planning_simulator', False) is True
+
+
+def _isolated_bench_or_simulation(parameters, environ, profile):
+    """Bench-only options (status.detail_enabled): an isolated bench domain, or the not-approved simulation."""
+    if not hil_isolation_refusal(environ):
+        return True
+    return bool(_simulation(parameters) and not vehicle_hil_approval()[0]
+                and not simulation_isolation_refusal(environ, profile=profile))
 
 
 def _parameters_profile(parameters):
@@ -404,27 +516,48 @@ def _parameters_profile(parameters):
 
 def vehicle_speed_limit(profile):
     """The highest h2.max_speed_mps a vehicle HIL profile may set outside a bench override."""
-    from .hil_safety import H2_MAX_SPEED_LIMIT_MPS, H2B_MAX_SPEED_LIMIT_MPS
-    return H2B_MAX_SPEED_LIMIT_MPS if profile == VEHICLE_HIL_H2B_PROFILE else H2_MAX_SPEED_LIMIT_MPS
+    from .hil_safety import H2_MAX_SPEED_LIMIT_MPS, H2B_MAX_SPEED_LIMIT_MPS, H3_MAX_SPEED_LIMIT_MPS
+    return {VEHICLE_HIL_H2B_PROFILE: H2B_MAX_SPEED_LIMIT_MPS, VEHICLE_HIL_H3_PROFILE: H3_MAX_SPEED_LIMIT_MPS,
+            VEHICLE_HIL_PULLOVER_PROFILE: H2B_MAX_SPEED_LIMIT_MPS}.get(profile, H2_MAX_SPEED_LIMIT_MPS)
 
 
 def _stage_mode_problems(profile, get):
-    """The H2 / H2b mode keys each vehicle HIL profile must carry (no cross-use)."""
-    from .hil_safety import DBW_REQUIRE, DBW_REQUIRE_DISABLED, DBW_REQUIRE_ENABLED, ARMING_REQUIRE_AUTONOMOUS
+    """The H2 / H2b / H3 / PULLOVER mode keys each vehicle HIL profile must carry (no cross-use)."""
+    from .hil_safety import (DBW_REQUIRE, DBW_REQUIRE_DISABLED, DBW_REQUIRE_ENABLED, ARMING_REQUIRE_AUTONOMOUS,
+                             DISARM_AFTER_RELEASE, CONTEXT_ONLY_WHILE_ARMED)
     wrong = []
+    stage = VEHICLE_HIL_STAGES[profile]
     require = get(DBW_REQUIRE, DBW_REQUIRE_DISABLED)
-    if profile == VEHICLE_HIL_H2B_PROFILE:
+    if profile in VEHICLE_HIL_DRIVING_PROFILES:
         if require != DBW_REQUIRE_ENABLED:
-            wrong.append(f'{DBW_REQUIRE} (must be {DBW_REQUIRE_ENABLED!r} in H2b)')
+            wrong.append(f'{DBW_REQUIRE} (must be {DBW_REQUIRE_ENABLED!r} in {stage})')
         if get(ARMING_REQUIRE_AUTONOMOUS) is not True:
-            wrong.append(f'{ARMING_REQUIRE_AUTONOMOUS} (must be true in H2b)')
+            wrong.append(f'{ARMING_REQUIRE_AUTONOMOUS} (must be true in {stage})')
         if get('hil_trigger_without_autonomous', False) is not False:
-            wrong.append('hil_trigger_without_autonomous (must be false in H2b)')
+            wrong.append(f'hil_trigger_without_autonomous (must be false in {stage})')
     else:
         if require != DBW_REQUIRE_DISABLED:
             wrong.append(f'{DBW_REQUIRE} (must be {DBW_REQUIRE_DISABLED!r} in H2)')
         if get(ARMING_REQUIRE_AUTONOMOUS, False) is not False:
             wrong.append(f'{ARMING_REQUIRE_AUTONOMOUS} (must be false in H2)')
+    auto = profile in VEHICLE_HIL_AUTO_COMPLETE_PROFILES
+    for key in (DISARM_AFTER_RELEASE, CONTEXT_ONLY_WHILE_ARMED):
+        if (get(key, False) is True) != auto or type(get(key, False)) is not bool:
+            wrong.append(f'{key} (must be {str(auto).lower()} in {stage})')
+    if profile == VEHICLE_HIL_PULLOVER_PROFILE:
+        for key, value in PULLOVER_NATIVE_SETTINGS.items():
+            if get(key) is not value:
+                wrong.append(f'{key} (must be {str(value).lower()} in {stage})')
+        loc = get('pull_over.localization_uncertainty_m')
+        if (isinstance(loc, bool) or not isinstance(loc, (int, float)) or not loc >= PULLOVER_MIN_LOCALIZATION_M) \
+                and not (get('simulation.planning_simulator', False) is True and isinstance(loc, (int, float))
+                         and not isinstance(loc, bool) and math.isfinite(loc)
+                         and loc >= 0):
+            wrong.append(f'pull_over.localization_uncertainty_m (must be >= {PULLOVER_MIN_LOCALIZATION_M:g} m in '
+                         f'{stage}; any value >= 0 only in the not-approved simulation mode)')
+        depart = get('pull_over.departure_length_m')
+        if isinstance(depart, bool) or not isinstance(depart, (int, float)) or not depart >= PULLOVER_MIN_DEPARTURE_M:
+            wrong.append(f'pull_over.departure_length_m (must be >= {PULLOVER_MIN_DEPARTURE_M:g} m in {stage})')
     return wrong
 
 
@@ -434,7 +567,7 @@ def vehicle_hil_refusal(parameters, environ=None):
     from .hil_safety import ARMING_MAX_WINDOW_S, DBW_REPORT_MAX_AGE_S, DBW_REPORT_MAX_AGE_LIMIT_S
     profile = _parameters_profile(parameters)
     limit = vehicle_speed_limit(profile)
-    isolation = vehicle_hil_isolation_refusal(environ, profile=profile)
+    isolation = vehicle_hil_isolation_refusal(environ, profile=profile, simulation=_simulation(parameters))
     if isolation:
         return isolation
     get = parameters.get
@@ -484,8 +617,8 @@ def vehicle_hil_refusal(parameters, environ=None):
     ns = get('dbw_interlock.namespace')
     if not isinstance(ns, str) or not ns.startswith('/') or len(ns) < 2:
         wrong.append('dbw_interlock.namespace (an absolute ROS namespace)')
-    if get('status.detail_enabled') is True and hil_isolation_refusal(environ):
-        wrong.append('status.detail_enabled (isolated bench domains only)')
+    if get('status.detail_enabled') is True and not _isolated_bench_or_simulation(parameters, environ, profile):
+        wrong.append('status.detail_enabled (isolated bench domains or the not-approved simulation only)')
     wrong += _stage_mode_problems(profile, get)
     if wrong:
         return (f'deployment profile {profile!r} refuses to start: ' + ', '.join(wrong)
@@ -499,7 +632,7 @@ def supervisor_vehicle_hil_refusal(parameters, environ=None):
     from .hil_safety import ARMING_MAX_WINDOW_S
     profile = _parameters_profile(parameters)
     limit = vehicle_speed_limit(profile)
-    isolation = vehicle_hil_isolation_refusal(environ, profile=profile)
+    isolation = vehicle_hil_isolation_refusal(environ, profile=profile, simulation=_simulation(parameters))
     if isolation:
         return isolation
     get = parameters.get
@@ -532,18 +665,31 @@ def deployment_profile_refusal(parameters, environ=None):
     if parameters.get('hil_trigger_without_autonomous', False) is not False and profile != VEHICLE_HIL_PROFILE:
         return (f'hil_trigger_without_autonomous is allowed only in the {VEHICLE_HIL_PROFILE!r} profile '
                 f'(deployment_profile {profile!r}); refusing to start')
-    from .hil_safety import DBW_REQUIRE, DBW_REQUIRE_DISABLED, ARMING_REQUIRE_AUTONOMOUS
+    from .hil_safety import (DBW_REQUIRE, DBW_REQUIRE_DISABLED, ARMING_REQUIRE_AUTONOMOUS, DISARM_AFTER_RELEASE,
+                             CONTEXT_ONLY_WHILE_ARMED)
+    if profile not in VEHICLE_HIL_SIM_PROFILES and parameters.get('simulation.planning_simulator', False) is not False:
+        return (f'simulation.planning_simulator may be true only in {", ".join(VEHICLE_HIL_SIM_PROFILES)} '
+                f'(deployment_profile {profile!r}); refusing to start')
+    if profile not in VEHICLE_HIL_AUTO_COMPLETE_PROFILES and any(
+            parameters.get(k, False) is not False for k in (DISARM_AFTER_RELEASE, CONTEXT_ONLY_WHILE_ARMED)):
+        return (f'{DISARM_AFTER_RELEASE} / {CONTEXT_ONLY_WHILE_ARMED} may be true only in the '
+                f'{VEHICLE_HIL_H3_PROFILE!r} and {VEHICLE_HIL_PULLOVER_PROFILE!r} profiles (deployment_profile '
+                f'{profile!r}); refusing to start')
     if profile not in VEHICLE_HIL_PROFILES and (
             parameters.get(DBW_REQUIRE, DBW_REQUIRE_DISABLED) != DBW_REQUIRE_DISABLED
             or parameters.get(ARMING_REQUIRE_AUTONOMOUS, False) is not False):
         return (f'{DBW_REQUIRE} / {ARMING_REQUIRE_AUTONOMOUS} may differ from their defaults only in the '
-                f'{VEHICLE_HIL_H2B_PROFILE!r} profile (deployment_profile {profile!r}); refusing to start')
+                f'{VEHICLE_HIL_H2B_PROFILE!r} profile and the other driving profiles '
+                f'{", ".join(VEHICLE_HIL_DRIVING_PROFILES[1:])} (deployment_profile {profile!r}); refusing to start')
     if profile == '':
         return ''
     on = lambda key: parameters.get(key, False) is not False
-    bad = [k for k in NO_VEHICLE_PROFILE_FLAGS if on(k)]
+    bad = [k for k in NO_VEHICLE_PROFILE_FLAGS if on(k)
+           and not (profile == VEHICLE_HIL_PULLOVER_PROFILE and k == 'pullover.enabled')]
     if profile in ('in_lane_stop', HIL_PROFILE) + VEHICLE_HIL_PROFILES:
-        bad += [k for k in LONGITUDINAL_ONLY_OFF if on(k)]
+        # PULLOVER: native pull-over is the stage's purpose (_stage_mode_problems requires it on).
+        bad += [k for k in LONGITUDINAL_ONLY_OFF if on(k)
+                and not (profile == VEHICLE_HIL_PULLOVER_PROFILE and k == 'native_pull_over.enabled')]
     if profile in VEHICLE_HIL_PROFILES:
         text = vehicle_hil_refusal(parameters, environ)
         if text:

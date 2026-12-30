@@ -133,7 +133,7 @@ def test_h2b_approved_mode_keeps_every_other_rule(monkeypatch):
 
 def test_unknown_vehicle_profile_is_refused():
     with pytest.raises(ValueError):
-        dep.vehicle_hil_approved_refusal({}, profile='vehicle_hil_h3')
+        dep.vehicle_hil_approved_refusal({}, profile='vehicle_hil_h4')
 
 
 def test_h2b_authority_is_set_stop_only():

@@ -141,9 +141,9 @@ All new behaviour is parameter-gated and off by default. It is enabled only by `
 
 ## 4. Pull-over
 
-Pull-over is **out of scope** for C's first physical stages, which are in-lane only. C does not preclude it.
-A future pull-over profile would be another reviewed file with its own grant in `action_authority.py` (route
-authority), its own arming and speed rules, and its own validation. Nothing in C's arming, Y1/Y2/Y6 or the
+Pull-over was **out of scope** for C's first physical stages, which are in-lane only. Since 2026-12-29 the
+profile `vehicle_hil_pullover` exists (§8.4). It has its own grant in `action_authority.py` (STOP, ROUTE,
+ENGAGE), its own arming and speed rules (3.5 m/s) and its own validation (planning simulator only). Nothing in C's arming, Y1/Y2/Y6 or the
 station is specific to the in-lane stop, except the H2 lock, which is stage-specific by design.
 
 ## 5. Open items (unchanged by C)
@@ -382,3 +382,57 @@ planned fallback, which the vehicle team accepts or not in the H2b disposition (
   planner jerk on XM1 (−0.5), not the upstream value**, for example where our stop and a planner stop interact
   (the stop at a stop line). Source: docs/XM1_DBW_FINDINGS.md §7.3.
 - New Eagle question (b), the ECU command timeout, is needed before H3 (§5, §8.2).
+
+### 8.4 H3 and PULLOVER profiles (2026-12-29; REQUIRES VEHICLE TEAM REVIEW)
+
+**Profiles.**
+- `vehicle_hil_h3` (stage `H3`): the H2b profile with the speed lock at 7.0 m/s for an in-lane yield at 6 m/s.
+- `vehicle_hil_pullover` (stage `PULLOVER`): the native pull-over (PR #7 lifecycle) under the H2b layers, with
+  the speed lock at 3.5 m/s.
+- Both require the DBW enabled and AUTONOMOUS to arm, release automatically, and disarm after the automatic
+  release (`arming.disarm_after_release`).
+- Y6 latches only while armed (`context_alarm.only_while_armed`), so the end of the route no longer latches
+  `context_lost_route`.
+- An approval may list several stages (`APPROVED_STAGE = ('H3', 'PULLOVER')`). Each profile still accepts only
+  its own stage.
+
+**V3 (all profiles).** The release, arming and the PULLOVER route gate need the supervisor's status fresh, with
+no latch reason and an empty `operator_alarms`. They also need the Y2 heartbeat fresh and without operator
+alarms (`SupervisorMonitor.release_block`). The station's `release_blockers` names the reason (`supervisor: …`).
+
+**PULLOVER route gate.** Every ROUTE / ENGAGE request of the native lifecycle needs all of:
+- the arming window open;
+- no H2 lock block and no DBW interlock block;
+- the V3 supervisor rule;
+- no latched alarm.
+
+A refused request leaves our stop in place.
+
+**Departure rule** (`pull_over.departure_length_m` 32 m + `departure_refinement_m` 5 m; ≥ 20 m enforced). The
+refuge target must leave that length:
+- on the shoulder after the target, for Start Planner's forward return;
+- along the route before the mission goal (run P7: no pull-out path with the goal 33 m ahead).
+
+A refined goal (Goal Planner) is accepted only with the length left. Otherwise the encounter is an in-lane
+stop.
+
+**Not changed by these profiles:**
+- **§8.2 still stands.** D3 and D12 are open. H3 at 6 m/s relies on the safety driver for a gate failure or an
+  Autoware crash during motion. Running it is a vehicle-team decision.
+- D1 is open: only `speed_cmd = 0` reaches the DBW.
+- Publisher identity validation is not fully resolved (F6).
+
+**Simulation results (planning simulator, `validation/h3_pullover_20261229/REPORT.md`).** On the drawn
+parking-lot map with the vehicle settings, the PULLOVER profile falls back to the in-lane stop:
+- Goal Planner's turn-in leaves about 0.25 m to the outer shoulder edge, less than the 0.30 m required.
+- The lane continues only 33 m past the refuge, too short for the return.
+
+With sim-only changes (localization budget 0; a successor lane added to the map so the goal is 100 m+ ahead):
+- the pull-in, the hold on the shoulder and the passage worked (P7–P10);
+- ambulance vanishes → stays on the shoulder, no release (P9);
+- coordinator SIGKILL while PULLING_OVER → supervisor watchdog stop 0.48 s after the kill, no release (P10);
+- **the return to the lane FAILED in every run (P7, P8).** The route was restored, but Start Planner found no
+  forward pull-out from this shoulder (a probe without the coordinator found only backward paths near the
+  shoulder start). The coordinator kept its stop and went to ERROR; the operator drives the vehicle back.
+  This needs Start Planner / map work outside this package (Autoware is not changed here).
+

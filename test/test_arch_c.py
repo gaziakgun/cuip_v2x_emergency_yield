@@ -24,6 +24,9 @@ from cuip_v2x_emergency_yield.yield_supervisor import Watchdog, WatchdogConfig
 from test_f5_retry_deadline import Client
 from test_vehicle_deployment_hardening import PACKAGE
 
+# The Arch C vehicle profiles (DBW interlock, compact status): H2, H2b, H3, PULLOVER.
+ARCH_C_YAMLS = ('vehicle_hil_stop_only.yaml', 'vehicle_hil_h2b.yaml', 'vehicle_hil_h3.yaml', 'vehicle_hil_pullover.yaml')
+
 ISOLATED = {'ROS_LOCALHOST_ONLY': '1', 'ROS_DOMAIN_ID': '150'}
 GATE = (1,)*16
 
@@ -583,7 +586,7 @@ def test_dbw_interlock_default_off_and_only_the_vehicle_profile_enables_it():
     assert params['dbw_interlock'] == dict(enabled=True, namespace='/raptor_dbw_interface')
     assert params['dbw_report_max_age_s'] == .5
     for name in os.listdir(os.path.join(PACKAGE, 'config')):
-        if name not in ('vehicle_hil_stop_only.yaml', 'vehicle_hil_h2b.yaml') and name.endswith('.yaml'):
+        if name not in ARCH_C_YAMLS and name.endswith('.yaml'):
             assert 'dbw_interlock' not in open(os.path.join(PACKAGE, 'config', name)).read(), name
 
 
@@ -1137,7 +1140,7 @@ def test_status_split_is_pure_and_used_only_for_publishing():
 def test_status_split_defaults_leave_every_other_profile_unchanged():
     assert split.DEFAULTS['status.compact'] is False
     for name in os.listdir(os.path.join(PACKAGE, 'config')):
-        if name.endswith('.yaml') and name not in ('vehicle_hil_stop_only.yaml', 'vehicle_hil_h2b.yaml'):
+        if name.endswith('.yaml') and name not in ARCH_C_YAMLS:
             with open(os.path.join(PACKAGE, 'config', name)) as f:
                 assert 'status:' not in f.read().replace('_status:', ''), name
 
@@ -1350,8 +1353,15 @@ def test_approval_file_holds_exactly_the_allowed_literal_assignments():
     values = {}
     for node in tree.body:
         assert len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+        name = node.targets[0].id
+        if name == 'APPROVED_STAGE' and isinstance(node.value, ast.Tuple):
+            # A SET of stages (2026-12-29): a tuple of string literals only, no names or expressions.
+            assert node.value.elts and all(isinstance(e, ast.Constant) and type(e.value) is str
+                                           for e in node.value.elts), 'literal values only'
+            values[name] = tuple(e.value for e in node.value.elts)
+            continue
         assert isinstance(node.value, ast.Constant), 'literal values only'
-        values[node.targets[0].id] = node.value.value
+        values[name] = node.value.value
     assert tuple(values) == dep.APPROVAL_FIELDS == (
         'VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID', 'APPROVED_STAGE', 'APPROVED_UNTIL', 'APPROVED_HOSTNAME',
         'APPROVED_MACHINE_ID_SHA256', 'APPROVED_CYCLONEDDS_SHA256')

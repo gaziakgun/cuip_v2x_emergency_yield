@@ -38,6 +38,15 @@ PROFILE_INTERFACES = {
     'vehicle_hil_stop_only': frozenset((STOP,)),
     # H2b (creep-speed braking test, DBW enabled): the same single grant; nothing more.
     'vehicle_hil_h2b': frozenset((STOP,)),
+    # H3 (in-lane yield at 6 m/s, automatic release): still the single stop grant.
+    'vehicle_hil_h3': frozenset((STOP,)),
+    # PULLOVER (native pull-over to a mapped shoulder and automatic return, PULLOVER_SESSION_COMMANDS.md):
+    # STOP (own moderate stop: in-lane fallback, hold in the refuge, protective stops), ROUTE (change_route_points
+    # to the refuge goal, change_route / clear_route / set_route to restore the original mission) and ENGAGE
+    # (change_to_autonomous after the route is restored in the refuge). No VELOCITY_LIMIT (the session map's
+    # speed_limit caps the approach), no LATERAL, no LANE_CHANGE. Every ROUTE / ENGAGE request also passes the
+    # Arch C gate (arch_c_node.arch_c_route_block).
+    'vehicle_hil_pullover': frozenset((STOP, ROUTE, ENGAGE)),
     'native_pull_over': INTERFACES,
 }
 PROFILES = tuple(PROFILE_INTERFACES)

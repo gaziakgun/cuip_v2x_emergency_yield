@@ -60,6 +60,11 @@ H2B_ENABLED, H2B_TAKEOVER = 'H2b DBW ENABLED: vehicle moving', 'H2b DBW DISABLED
 H2B_FAULT, H2B_UNKNOWN = 'H2b DBW FAULT: ABORT (B)', 'H2b DBW UNKNOWN: do not arm / ABORT (B)'
 H2B_RESET_REFUSAL = 'take over (B) and disengage first'
 
+DISARM_AFTER_RELEASE = 'arming.disarm_after_release'
+SIMULATION_MODE = 'simulation.planning_simulator'
+CONTEXT_ONLY_WHILE_ARMED = 'context_alarm.only_while_armed'
+H3_MAX_SPEED_LIMIT_MPS = 7.0         # the H3 (in-lane yield at 6 m/s) lock may not be set above this on a vehicle
+
 HIL_TRIGGER_WITHOUT_AUTONOMOUS = 'hil_trigger_without_autonomous'
 HIL_INTEGRATION_NOTE = 'HIL integration mode: AUTONOMOUS not required; no physical effect only while the DBW is not enabled'
 
@@ -82,7 +87,18 @@ DEFAULTS = {'arming.enabled': False, 'arming.window_s': 300.,
             'dbw_interlock.enabled': False, 'dbw_interlock.namespace': DBW_NAMESPACE, DBW_REPORT_MAX_AGE_S: .5,
             # H2b (vehicle_hil_h2b only; deployment.py refuses them anywhere else): DBW must be ENABLED to arm, and
             # Autoware AUTONOMOUS.
-            DBW_REQUIRE: DBW_REQUIRE_DISABLED, ARMING_REQUIRE_AUTONOMOUS: False}
+            DBW_REQUIRE: DBW_REQUIRE_DISABLED, ARMING_REQUIRE_AUTONOMOUS: False,
+            # H3 / PULLOVER (vehicle_hil_h3, vehicle_hil_pullover only; deployment.py requires them true there and
+            # false everywhere else): after OUR automatic release is observed in the gate, close the arming window
+            # (the encounter is complete), and latch Y6 context alarms only while armed. Together they keep the end
+            # of the route (context_lost_route at ARRIVED, seen on XM1 2026-12-29) from latching an alarm after a
+            # completed run.
+            DISARM_AFTER_RELEASE: False, CONTEXT_ONLY_WHILE_ARMED: False,
+            # Not-approved planning-simulator mode of H3 / PULLOVER (deployment.simulation_isolation_refusal): the
+            # launch sets it with simulation:=true; refused in approved mode and in every other profile. The node
+            # then also requires the planning simulator in the graph (pullover_node.simulation_attested) for every
+            # route / engage request.
+            SIMULATION_MODE: False}
 
 
 def _positive(value, name):
@@ -341,14 +357,15 @@ class ContextAlarm:
         self.fresh = {kind: False for kind in CONTEXT_KINDS}
         self.latched = {}            # alarm name -> dict(since, detail)
 
-    def update(self, now, fresh):
-        """``fresh``: kind -> bool for this tick. Returns the alarm names newly latched."""
+    def update(self, now, fresh, latch=True):
+        """``fresh``: kind -> bool for this tick. Returns the alarm names newly latched. ``latch`` False
+        (context_alarm.only_while_armed, unarmed): freshness is still tracked, nothing latches."""
         new = []
         for kind in CONTEXT_KINDS:
             ok = bool(fresh.get(kind))
             if ok:
                 self.seen[kind] = True
-            elif self.seen[kind] and self.fresh[kind] and CONTEXT_LOST[kind] not in self.latched:
+            elif latch and self.seen[kind] and self.fresh[kind] and CONTEXT_LOST[kind] not in self.latched:
                 self.latched[CONTEXT_LOST[kind]] = dict(since=round(now, 3), detail=f'{kind} was fresh and is now stale')
                 new.append(CONTEXT_LOST[kind])
             self.fresh[kind] = ok

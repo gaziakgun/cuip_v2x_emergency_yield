@@ -16,6 +16,22 @@ verified ENABLED on all three reports, Autoware AUTONOMOUS and the ego speed kno
 a fault or an unknown DBW state latches dbw_fault_or_unknown (protective stops still go out). The operator reset
 (prepare_reset, R1) needs the DBW verified DISABLED on all three reports AND Autoware NOT in AUTONOMOUS.
 
+H3 / PULLOVER (vehicle_hil_h3, vehicle_hil_pullover; deployment.py requires these flags there and nowhere else):
+  arming.disarm_after_release  after OUR automatic release of an armed encounter is observed in the gate, the
+                               arming window closes ('automatic release: encounter complete'); with native
+                               pull-over only once the native lifecycle is no longer active (its return needs
+                               the window for the ENGAGE request). A new stop of the same encounter cancels it.
+  context_alarm.only_while_armed  Y6 latches only while armed (window or armed encounter); unarmed, freshness is
+                               still tracked (arming is refused while a context input is stale).
+  Together they keep the end of the route (ARRIVED: context_lost_route, XM1 2026-12-29) from latching after a
+  completed run.
+PULLOVER only: every native ROUTE / ENGAGE request (pull-over route, return route, clear / set route, engage) is
+also gated here (``arch_c_route_block``): it needs an open arming window, no H2 lock block, no DBW interlock block,
+a supervisor that allows a release (V3 rule) and no latched alarm. A refused request is recorded as suppressed:
+the native lifecycle then falls back (in-lane stop) or holds; protective stops are never gated by it. While the
+native lifecycle owns a manoeuvre, the Y6 route input is judged by the lifecycle's own route verification (the
+pull-over and the return change the route on purpose; ARRIVED in the refuge is expected).
+
 Operator services (std_srvs/Trigger), created only with arming enabled:
   /v2x/emergency_yield/arm                 open the arming window (preconditions below)
   /v2x/emergency_yield/disarm              close it (an armed encounter keeps its stop)
@@ -41,6 +57,11 @@ class ArchCNodeMixin:
             self.setup_dbw_interlock(p.get('dbw_interlock.namespace', hs.DBW_NAMESPACE), p[hs.DBW_REPORT_MAX_AGE_S],
                                      p.get(hs.DBW_REQUIRE, hs.DBW_REQUIRE_DISABLED))
         self.encounter_armed = False
+        self.disarm_after_release = p.get(hs.DISARM_AFTER_RELEASE, False) is True
+        self.context_only_while_armed = p.get(hs.CONTEXT_ONLY_WHILE_ARMED, False) is True
+        self.disarm_pending = False
+        self.last_auto_disarm = None
+        self.route_block_last = ''
         self.arch_c_events = []
         self.hil_integration_logged = False
         if p.get(hs.HIL_TRIGGER_WITHOUT_AUTONOMOUS, False) is True:
@@ -89,7 +110,19 @@ class ArchCNodeMixin:
         from autoware_adapi_v1_msgs.msg import RouteState
         route = bool(self.route is not None and self.route.header.frame_id == 'map' and self.route.segments
                      and self.route_state is not None and self.route_state.state == RouteState.SET)
+        if not route and self.native_owns_route():
+            # PULLOVER: the lifecycle changes the route on purpose and verifies it itself every tick.
+            route = bool(self.route_state is not None and self.route_state.state in
+                         (RouteState.SET, RouteState.ARRIVED, RouteState.CHANGING, RouteState.UNSET))
         return dict(localization=localization, trajectory=trajectory, route=route)
+
+    def native_owns_route(self):
+        native = getattr(self, 'native', None)
+        return bool(native is not None and self.arming is not None and native.policy.owns_maneuver)
+
+    def native_active(self):
+        native = getattr(self, 'native', None)
+        return bool(native is not None and native.policy.active)
 
     def arch_c_tick(self, now):
         """Called every tick before the policy step: speed for the H2 lock, Y6 latching."""
@@ -107,11 +140,47 @@ class ArchCNodeMixin:
                 self.get_logger().error(f'ALARM {self.dbw.alarm_name}: {why}. A11: abort, safety driver presses B; '
                                         'no new stop or release is sent, protective stops still are; still armed')
         if self.context_alarm is not None:
-            for name in self.context_alarm.update(mono, fresh):
+            latch = self.arming_active(mono) if getattr(self, 'context_only_while_armed', False) else True
+            for name in self.context_alarm.update(mono, fresh, latch=latch):
                 self.get_logger().error(f'ALARM {name}: the coordinator can no longer decide a yield; '
                                         'operator: abort per the test card, then acknowledge_alarms')
         if self.adapter.released:
+            if self.encounter_armed and getattr(self, 'disarm_after_release', False) and self.arming is not None:
+                self.disarm_pending = True
             self.encounter_armed = False
+        if getattr(self, 'disarm_pending', False) and not self.native_active():
+            self.disarm_pending = False
+            was = self.arming.disarm('automatic release: encounter complete')
+            self.last_auto_disarm = dict(t=round(mono, 3), was_armed=bool(was))
+            self.get_logger().warn('automatic release observed: encounter complete; arming window closed'
+                                   + ('' if was else ' (was already closed)'))
+
+    def arch_c_route_block(self, kind):
+        """PULLOVER: why the native ROUTE / ENGAGE request ``kind`` must not be sent ('' = it may)."""
+        mono = time.monotonic()
+        why = []
+        armed = self.arming.armed(mono) if self.arming is not None else True
+        if not armed:
+            why.append('not armed (operator arming window closed)')
+        if self.h2 is not None:
+            h2 = self.h2.block(mono, latch=armed)
+            if h2:
+                why.append('H2 lock: ' + h2)
+        if getattr(self, 'dbw', None) is not None:
+            dbw = self.dbw.block(mono, latch=armed)
+            if dbw:
+                why.append('DBW interlock: ' + dbw)
+        if self.p['watchdog.enabled']:
+            sup = self.supervisor.release_block(mono)
+            if sup:
+                why.append(sup)
+        if self.arch_c_alarms():
+            why.append('latched alarms: ' + ', '.join(self.arch_c_alarms()))
+        text = '; '.join(why)
+        if text and text != getattr(self, 'route_block_last', ''):
+            self.get_logger().error(f'native {kind} request refused by the Arch C gate: {text}')
+        self.route_block_last = text
+        return text
 
     def hil_integration_active(self, autonomous):
         """H2 integration mode (hil_safety.hil_integration_trigger): may an encounter start without AUTONOMOUS now?"""
@@ -164,6 +233,7 @@ class ArchCNodeMixin:
                                 dbw_block=dbw)
         if not why and stop and self.arming is not None:
             self.encounter_armed = True
+            self.disarm_pending = False         # a new stop: the encounter is not complete
         return why
 
     # ------------------------------------------------------------ decisions
@@ -214,6 +284,12 @@ class ArchCNodeMixin:
                     context=self.context_alarm.status() if self.context_alarm else None,
                     alarms=self.arch_c_alarms(), dispatch_blocked=self.adapter.dispatch_blocked or None,
                     supervisor_heartbeat_fresh=self.supervisor.heartbeat_fresh(mono),
+                    supervisor_release_block=(self.supervisor.release_block(mono) or None)
+                    if self.p['watchdog.enabled'] else None,
+                    auto_disarm=dict(enabled=True, pending=self.disarm_pending, last=self.last_auto_disarm)
+                    if getattr(self, 'disarm_after_release', False) else None,
+                    native_route_block=(getattr(self, 'route_block_last', '') or None)
+                    if getattr(self, 'native', None) else None,
                     dbw=self.dbw.status(mono) if getattr(self, 'dbw', None) is not None else None,
                     integration=self.hil_integration_status())
 
@@ -251,7 +327,7 @@ class ArchCNodeMixin:
         if self.p.get(hs.ARMING_REQUIRE_AUTONOMOUS, False) is True and not self.autonomous():
             why.append('Autoware not AUTONOMOUS (H2b arms only while Autoware drives)')
         if self.p['watchdog.enabled'] and not self.supervisor.usable_for_release(mono):
-            why.append('supervisor not usable (alive, no alarm, fresh heartbeat)')
+            why.append('supervisor not usable: ' + self.supervisor.release_block(mono))
         if self.adapter.outcome_unknown:
             why.append('a stop outcome is unknown')
         return '; '.join(why)

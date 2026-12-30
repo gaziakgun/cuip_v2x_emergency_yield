@@ -110,6 +110,16 @@ def retry_block(policy, *, now, stop, pending, last_attempt, awaiting_ownership,
     return ''
 
 
+def _alarm_list(data, key):
+    """The alarm names under ``key``: [] when absent or None, None when malformed (fail closed)."""
+    value = data.get(key) if isinstance(data, dict) else None
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        return None
+    return sorted(value)
+
+
 class SupervisorMonitor:
     """Liveness of the watchdog supervisor from its status topic (published >= 1 Hz)."""
 
@@ -178,10 +188,42 @@ class SupervisorMonitor:
             return SUPERVISOR_ALARM
         return ''
 
+    def release_block(self, now):
+        """Why the supervisor does not allow a release now ('' = it does). V3 (XM1 2026-12-29, all profiles):
+        the coordinator released while the supervisor had the operator alarm h2_speed_lock latched, because only
+        the watchdog latch (``alarm``) was checked. A release now also needs, from the supervisor's status, no
+        latch reason and an EMPTY ``operator_alarms`` list (its own latched alarms, its H2 lock, the node alarms
+        it echoes), and the same from its fast heartbeat when that carries ``operator_alarms``. A malformed
+        ``operator_alarms`` (not a list) blocks too. Stale or missing status blocks (``alive``)."""
+        if self.last_rx is None:
+            return 'supervisor status not seen'
+        if not self.alive(now):
+            return f'supervisor status stale ({now-self.last_rx:.1f} s > {self.timeout_s:g} s)'
+        if self.last.get('alarm') is True:
+            return 'supervisor watchdog latched' + (f': {self.last.get("latch_reason")}'
+                                                     if self.last.get('latch_reason') else '')
+        if self.last.get('latch_reason'):
+            return f'supervisor latch reason set: {self.last.get("latch_reason")}'
+        names = _alarm_list(self.last, 'operator_alarms')
+        if names is None:
+            return 'supervisor operator_alarms malformed'
+        if names:
+            return 'supervisor operator alarms: ' + ', '.join(names)
+        if self.heartbeat_window_s > 0:
+            if not self.heartbeat_fresh(now):
+                return 'supervisor heartbeat stale, alarmed or stop path not ready (Y2)'
+            names = _alarm_list(self.hb, 'operator_alarms')
+            if names is None:
+                return 'supervisor heartbeat operator_alarms malformed'
+            if names:
+                return 'supervisor heartbeat operator alarms: ' + ', '.join(names)
+        return ''
+
     def usable_for_release(self, now):
         """A stop is released only while a live supervisor without alarm watches; with Y2 also only
-        while its fast heartbeat is fresh (window ~ one heartbeat period)."""
-        return self.alive(now) and self.last.get('alarm') is not True and self.heartbeat_fresh(now)
+        while its fast heartbeat is fresh (window ~ one heartbeat period). V3: and with no latch reason
+        and no operator alarm on the supervisor (``release_block``)."""
+        return not self.release_block(now)
 
     def heartbeat_fault(self, now):
         """Y2 condition fault name, or ''."""

@@ -39,6 +39,18 @@ sends is ignored. The GUI therefore needs no DDS participant of its own.
 The temporary set_stop client used by "reset" exists only during that explicit operator command
 (reset_stop.py), as before.
 
+--profile vehicle_hil_h3 / vehicle_hil_pullover (H3 / PULLOVER, DBW ENABLED, vehicle moving): the same rules as H2b
+(R1 refused unless DBW DISABLED on all three AND Autoware not AUTONOMOUS) with the stage's own banner.
+
+Operator scripts (tools/vehicle, H3_SESSION_COMMANDS.md / PULLOVER_SESSION_COMMANDS.md):
+  --command-fifo PATH  also read commands, one per line, from this FIFO (created 0600 if missing; reopened after
+                       each writer closes). The scripts send through it (tools/vehicle/s).
+  --log PATH           append every result line (and the ready line), prefixed with the UTC time, to this file;
+                       the scripts read the results there.
+  --simulation         not-approved simulation only (H3 / PULLOVER in the planning simulator): the DDS isolation
+                       rule is deployment.simulation_isolation_refusal (any domain but 5, not localhost-only).
+                       Refused in approved mode.
+
 --profile vehicle_hil_h2b (H2b, DBW ENABLED, vehicle moving; H2B_SESSION_COMMANDS.md): the station checks the
 H2b approval stage, shows the banner "H2b — DBW ENABLED — vehicle moving", and refuses R1 unless it sees the
 DBW DISABLED on all three reports AND Autoware not in AUTONOMOUS (/api/operation_mode/state; second layer,
@@ -61,7 +73,8 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 from .deployment import (HIL_STATION_ID, HIL_TOPIC_PREFIX, VEHICLE_HIL_REVIEW_NOTE, VEHICLE_HIL_PROFILE,
-                         VEHICLE_HIL_H2B_PROFILE, VEHICLE_HIL_PROFILES)
+                         VEHICLE_HIL_H2B_PROFILE, VEHICLE_HIL_PROFILES, VEHICLE_HIL_DRIVING_PROFILES,
+                         VEHICLE_HIL_STAGES)
 from .reset_stop import SOURCE, WATCHDOG_SOURCE, StopReset
 from . import status_split
 from .hil_safety import DBW_DISABLED, DBW_ENABLED, DBW_NAMESPACE, DBW_REPORTS, DBW_UNKNOWN  # noqa: F401
@@ -316,12 +329,14 @@ def h2b_reset_refusal(dbw_summary, operation_mode):
     return ('reset refused: ' + H2B_RESET_REFUSAL + ': ' + '; '.join(why)) if why else ''
 
 
-def mode_banner(h2b, dbw_summary):
-    """The station's profile banner (shown by the observer)."""
+def mode_banner(h2b, dbw_summary, stage='H2b'):
+    """The station's profile banner (shown by the observer). ``h2b``: a driving profile (H2b, H3, PULLOVER)."""
     if not h2b:
         return H2_BANNER
     verdict = dbw_summary.get('verdict')
-    return H2B_BANNER if verdict == H2B_ENABLED else 'H2b — ' + str(verdict)
+    if verdict == H2B_ENABLED:
+        return H2B_BANNER if stage == 'H2b' else f'{stage} — DBW ENABLED — vehicle moving'
+    return f'{stage} — ' + str(verdict)
 
 
 OPERATION_MODES = {1: 'STOP', 2: 'AUTONOMOUS', 3: 'LOCAL', 4: 'REMOTE'}
@@ -332,7 +347,8 @@ class Station(StopReset):
         super().__init__(NODE_NAME)
         if profile not in VEHICLE_HIL_PROFILES:
             raise ValueError(f'--profile must be one of {VEHICLE_HIL_PROFILES}')
-        self.profile, self.h2b = profile, profile == VEHICLE_HIL_H2B_PROFILE
+        self.profile, self.h2b = profile, profile in VEHICLE_HIL_DRIVING_PROFILES
+        self.stage = VEHICLE_HIL_STAGES[profile]
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.latest = {}
         # Coordinator: the compact status (10 Hz) and, when the bench enables it, the detailed one (status_split.py).
@@ -453,7 +469,7 @@ class Station(StopReset):
         dbw = self.dbw.summary(now)
         pose = getattr(self, 'pose', None)
         return dict(label='HIL TEST STATION — '+VEHICLE_HIL_REVIEW_NOTE,
-                    profile=getattr(self, 'profile', VEHICLE_HIL_PROFILE), mode_banner=mode_banner(h2b, dbw),
+                    profile=getattr(self, 'profile', VEHICLE_HIL_PROFILE), mode_banner=mode_banner(h2b, dbw, getattr(self, 'stage', 'H2b')),
                     operation_mode=getattr(self, 'operation_mode', None),
                     ego=None if pose is None else dict(speed_mps=round(pose['speed'], 2), age_s=round(now-pose['t'], 2)),
                     coordinator=dict(age_s=None if ct is None else round(now-ct, 2), state=c.get('state'),
@@ -604,16 +620,56 @@ class StatusStream:
             os.unlink(self.path)
 
 
+class ResultLog:
+    """--log: every result line, prefixed with the UTC time, appended and flushed at once."""
+
+    def __init__(self, path):
+        self.handle = open(path, 'a', buffering=1) if path else None
+
+    def write(self, text):
+        print(text, flush=True)
+        if self.handle is not None:
+            import datetime
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+            self.handle.write(f'{stamp} {text}\n')
+
+    def close(self):
+        if self.handle is not None:
+            self.handle.close()
+
+
+def fifo_reader(path, commands):
+    """--command-fifo: commands, one per line; reopened after each writer closes. Daemon thread."""
+    import stat
+    if not os.path.exists(path):
+        os.mkfifo(path, 0o600)
+    if not stat.S_ISFIFO(os.stat(path).st_mode):
+        raise SystemExit(f'--command-fifo {path} exists and is not a FIFO')
+
+    def run():
+        while True:
+            with open(path) as fifo:
+                for line in fifo:
+                    if line.strip():
+                        commands.put(line.strip())
+    threading.Thread(target=run, daemon=True).start()
+
+
 def main(args=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--status-socket', default='')
     parser.add_argument('--dbw-namespace', default=DBW_NAMESPACE,
                         help='namespace of the Raptor {brake,accelerator_pedal,steering}_report topics (subscribe only)')
     parser.add_argument('--profile', default=VEHICLE_HIL_PROFILE, choices=VEHICLE_HIL_PROFILES,
-                        help='the coordinator profile this session runs (vehicle_hil_h2b: H2b rules and banner)')
+                        help='the coordinator profile this session runs (vehicle_hil_h2b / _h3 / _pullover: '
+                             'DBW-enabled rules and banner)')
+    parser.add_argument('--command-fifo', default='', help='also read commands from this FIFO (tools/vehicle/s)')
+    parser.add_argument('--log', default='', help='append every result line, UTC-stamped, to this file')
+    parser.add_argument('--simulation', action='store_true',
+                        help='not-approved simulation of H3 / PULLOVER (any domain but 5, not localhost-only)')
     o = parser.parse_args(args)
     from .deployment import vehicle_hil_approval_warnings, vehicle_hil_isolation_refusal
-    refusal = vehicle_hil_isolation_refusal(os.environ, profile=o.profile)
+    refusal = vehicle_hil_isolation_refusal(os.environ, profile=o.profile, simulation=o.simulation)
     if refusal:
         raise SystemExit(refusal)
     for text in vehicle_hil_approval_warnings(os.environ):
@@ -625,11 +681,15 @@ def main(args=None):
     def reader():
         for line in sys.stdin:
             commands.put(line.strip())
-        commands.put('quit')
+        if not o.command_fifo:          # with a FIFO, stdin may be closed (background start): 'quit' ends it
+            commands.put('quit')
     threading.Thread(target=reader, daemon=True).start()
+    if o.command_fifo:
+        fifo_reader(o.command_fifo, commands)
+    log = ResultLog(o.log)
     stream = StatusStream(o.status_socket) if o.status_socket else None
-    print(json.dumps(dict(ok=True, message=f'station ready ({mode_banner(node.h2b, node.dbw.summary(time.monotonic()))}'
-                          f' / {o.profile}); '+VEHICLE_HIL_REVIEW_NOTE)), flush=True)
+    log.write(json.dumps(dict(ok=True, message=f'station ready ({mode_banner(node.h2b, node.dbw.summary(time.monotonic()), node.stage)}'
+                              f' / {o.profile}); '+VEHICLE_HIL_REVIEW_NOTE)))
     next_status = 0.
     try:
         while True:
@@ -649,9 +709,10 @@ def main(args=None):
                 result = dict(ok=False, message=str(exc))
             if result is not None:
                 result['command'] = line
-                print(json.dumps(result, default=str), flush=True)
+                log.write(json.dumps(result, default=str))
     finally:
         node.inject_stop('station exit')
+        log.close()
         if stream is not None:
             stream.close()
         node.destroy_node()
