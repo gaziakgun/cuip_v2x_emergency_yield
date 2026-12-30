@@ -20,6 +20,7 @@ install(PROGRAMS
   tools/h2b_run_analysis.py
   tools/h3_run_analysis.py
   tools/make_speed_limited_map.py
+  tools/make_split_map.py
   tools/vehicle/s
   tools/vehicle/start_session.sh
   tools/vehicle/v_auto.sh
@@ -83,6 +84,7 @@ if(BUILD_TESTING)
   ament_add_pytest_test(rejection_recovery test/test_rejection_recovery.py)
   ament_add_pytest_test(vehicle_deployment_hardening test/test_vehicle_deployment_hardening.py)
   ament_add_pytest_test(vehicle_inspection_tool test/test_vehicle_inspection_tool.py)
+  ament_add_pytest_test(make_split_map test/test_make_split_map.py)
   ament_add_pytest_test(hypothetical_shadow test/test_hypothetical_shadow.py)
   ament_add_pytest_test(ros_integration test/test_ros_integration.py TIMEOUT 90)
 endif()

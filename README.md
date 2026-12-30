@@ -17,7 +17,8 @@ Vehicle HIL stages (each REQUIRES VEHICLE TEAM REVIEW and an approval commit): H
 H2b (`H2B_SESSION_COMMANDS.md`), H3 in-lane yield at 6 m/s (`H3_SESSION_COMMANDS.md`) and PULLOVER, the native
 pull-over under the Arch C layers (`PULLOVER_SESSION_COMMANDS.md`; the one profile in which native pull-over
 execution may run on a vehicle clock, see ARCH_C.md §8.4). Operator scripts: `tools/vehicle/` (installed).
-Speed-limited map copies: `tools/make_speed_limited_map.py`.
+Speed-limited map copies: `tools/make_speed_limited_map.py`. Lane split that links a drawn road shoulder by
+bound id (Autoware's rule): `tools/make_split_map.py`.
 
 [DEPLOYMENT.md](DEPLOYMENT.md) is the vehicle deployment guide: the vehicle modes
 (`vehicle.launch.py`: passive shadow by default; active in-lane stop only with

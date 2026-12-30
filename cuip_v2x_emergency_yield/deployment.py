@@ -168,7 +168,10 @@ PULLOVER_NATIVE_SETTINGS = {'native_pull_over.enabled': True, 'native_pull_over.
                             'native_pull_over.approach_velocity_limit_enabled': False,
                             'pull_over.enabled': False}
 PULLOVER_MIN_LOCALIZATION_M = 0.1   # pull_over.localization_uncertainty_m floor in PULLOVER (vehicle localization)
-PULLOVER_MIN_DEPARTURE_M = 20.0      # pull_over.departure_length_m may not be set below this in PULLOVER
+# pull_over.departure_length_m may not be set below this in PULLOVER. 12 m: vehicle team decision 2026-12-29 (was
+# 20 m with a 32 m setting); Start Planner returned forward with >= 9.7 m of shoulder ahead of base_link in the
+# planning simulator (pullover map v3) and reversed first with 6.7 m.
+PULLOVER_MIN_DEPARTURE_M = 12.0
 # The approval file's fields, in order, and the type each must have when set (vehicle_hil_approval.py).
 APPROVAL_FIELDS = ('VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID', 'APPROVED_STAGE', 'APPROVED_UNTIL',
                    'APPROVED_HOSTNAME', 'APPROVED_MACHINE_ID_SHA256', 'APPROVED_CYCLONEDDS_SHA256')

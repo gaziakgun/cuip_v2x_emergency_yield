@@ -408,7 +408,8 @@ alarms (`SupervisorMonitor.release_block`). The station's `release_blockers` nam
 
 A refused request leaves our stop in place.
 
-**Departure rule** (`pull_over.departure_length_m` 32 m + `departure_refinement_m` 5 m; ≥ 20 m enforced). The
+**Departure rule** (`pull_over.departure_length_m` 12 m + `departure_refinement_m` 5 m; ≥ 12 m enforced; 32 m until the
+vehicle team's decision of 2026-12-29). The
 refuge target must leave that length:
 - on the shoulder after the target, for Start Planner's forward return;
 - along the route before the mission goal (run P7: no pull-out path with the goal 33 m ahead).

@@ -132,10 +132,12 @@
       oncoming_enabled: false
       scene_clearance_m: 30.0
     # Shoulder screening (shoulder_search.py). pull_over.enabled stays false (legacy policy off; the native
-    # lifecycle does the pull-over). departure_length_m (2026-12-29): the refuge goal must leave at least this
-    # much shoulder after it for the forward return (31 m driven on 2006644; the return failed with 20.6 /
-    # 12.4 m left); selection keeps departure_refinement_m more for Goal Planner's goal refinement. No target
-    # that fits -> the shoulder is not admissible -> in-lane stop.
+    # lifecycle does the pull-over). departure_length_m: the refuge goal must leave at least this much shoulder
+    # after it for Start Planner's forward return; selection keeps departure_refinement_m more for Goal Planner's
+    # goal refinement. No target that fits -> the shoulder is not admissible -> in-lane stop. 12 m (vehicle team
+    # decision 2026-12-29, was 32 m): on pullover map v3 Start Planner returned forward with >= 9.7 m of shoulder
+    # ahead of base_link and reversed first with 6.7 m (planning simulator); 12 m keeps a small margin.
+    # deployment.py refuses < 12 m (PULLOVER_MIN_DEPARTURE_M).
     pull_over:
       enabled: false
       preferred_shoulder_side: right
@@ -158,8 +160,8 @@
       safety_margin_s: 5.0
       boundary_margin_m: 0.3
       sample_interval_m: 2.0
-      # 1.0 = the farthest admissible target: on the 83 m parking-lot shoulder that is the only station that
-      # leaves departure_length_m + departure_refinement_m after the goal AND is beyond the reroute-safety length
+      # 1.0 = the farthest admissible target: the station that leaves departure_length_m +
+      # departure_refinement_m after the goal and is farthest beyond the reroute-safety length
       # (max(v x 10 s, 30 m) + 5 m) ahead; sim 2026-12-29 runs P2/P3 rejected the 0.5 target (31 m < 35 m).
       target_position_fraction: 1.0
       road_side_margin_m: 0.1
@@ -172,7 +174,7 @@
       target_distance_policy: goal_planner_request
       approach_speed_mps: 3.0
       heading_tolerance_rad: 0.6
-      departure_length_m: 32.0
+      departure_length_m: 12.0
       departure_refinement_m: 5.0
       vehicle_info_file: ''
       planner_parameters_file: ''

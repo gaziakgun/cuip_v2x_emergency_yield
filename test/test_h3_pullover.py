@@ -98,7 +98,9 @@ def test_pullover_keeps_the_h2b_safety_layers_and_sets_the_pullover_keys():
     for key, value in dep.PULLOVER_NATIVE_SETTINGS.items():
         assert flat[key] is value, key
     assert flat['arming.disarm_after_release'] is True and flat['context_alarm.only_while_armed'] is True
-    assert flat['pull_over.departure_length_m'] >= dep.PULLOVER_MIN_DEPARTURE_M
+    # 12 m departure rule (vehicle team decision 2026-12-29): the setting is the floor, refinement unchanged.
+    assert flat['pull_over.departure_length_m'] == dep.PULLOVER_MIN_DEPARTURE_M == 12.0
+    assert flat['pull_over.departure_refinement_m'] == 5.0
     assert flat['pull_over.target_position_fraction'] == 1.0
     assert flat['pull_over.localization_uncertainty_m'] == dep.PULLOVER_MIN_LOCALIZATION_M == .1
 
@@ -134,7 +136,7 @@ def test_new_profiles_pass_their_invariants_on_an_isolated_bench_and_in_simulati
     (pullover, 'native_pull_over.auto_resume_after_pass', False, 'native_pull_over.auto_resume_after_pass'),
     (pullover, 'pullover.enabled', False, 'pullover.enabled'),
     (pullover, 'pull_over.enabled', True, 'pull_over.enabled'),
-    (pullover, 'pull_over.departure_length_m', 19.9, 'pull_over.departure_length_m'),
+    (pullover, 'pull_over.departure_length_m', 11.9, 'pull_over.departure_length_m'),
     (pullover, 'pull_over.departure_length_m', 0.0, 'pull_over.departure_length_m'),
     (pullover, 'watchdog.enabled', False, 'watchdog.enabled'),
     (pullover, 'pull_over.localization_uncertainty_m', 0.0, 'pull_over.localization_uncertainty_m'),
@@ -620,8 +622,9 @@ def test_operator_scripts_are_installed_and_executable():
         assert os.access(path, os.X_OK), name
         assert f'tools/vehicle/{name}' in cmake, name
         assert subprocess.run(['bash', '-n', path]).returncode == 0, name
-    for name in ('make_speed_limited_map.py', 'h3_run_analysis.py'):
+    for name in ('make_speed_limited_map.py', 'make_split_map.py', 'h3_run_analysis.py'):
         assert f'tools/{name}' in cmake, name
+        assert os.access(os.path.join(PACKAGE, 'tools', name), os.X_OK), name
     for name in ('H3_SESSION_COMMANDS.md', 'PULLOVER_SESSION_COMMANDS.md'):
         assert name in cmake and os.path.isfile(os.path.join(PACKAGE, name)), name
 
