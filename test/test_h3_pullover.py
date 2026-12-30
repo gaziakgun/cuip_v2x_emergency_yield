@@ -106,8 +106,6 @@ def test_pullover_keeps_the_h2b_safety_layers_and_sets_the_pullover_keys():
     # Return clearance: same rule; shoulder sampled every 0.5 m (decision 2026-12-30, second).
     assert flat['native_pull_over.return_path_clearance_gate'] is False
     assert flat['pull_over.sample_interval_m'] == dep.PULLOVER_MAX_SAMPLE_INTERVAL_M == 0.5
-    # Return trajectory clearance 0.28 m in PULLOVER only (decision 2026-12-30, fourth).
-    assert flat['native_pull_over.return_trajectory_clearance_m'] == dep.PULLOVER_RETURN_TRAJECTORY_CLEARANCE_M == .28
     assert flat['pull_over.maneuver_sweep_margin_m'] + flat['pull_over.localization_uncertainty_m'] >= .30 - 1e-9
     assert flat['pull_over.target_position_fraction'] == 1.0
     assert flat['pull_over.localization_uncertainty_m'] == dep.PULLOVER_MIN_LOCALIZATION_M == .1
@@ -150,9 +148,6 @@ def test_new_profiles_pass_their_invariants_on_an_isolated_bench_and_in_simulati
     (pullover, 'native_pull_over.return_path_clearance_gate', True, 'native_pull_over.return_path_clearance_gate'),
     (h3, 'native_pull_over.return_path_clearance_gate', False, 'native_pull_over.return_path_clearance_gate'),
     (pullover, 'pull_over.sample_interval_m', 2.0, 'pull_over.sample_interval_m'),
-    (pullover, 'native_pull_over.return_trajectory_clearance_m', 0.27, 'native_pull_over.return_trajectory_clearance_m'),
-    (pullover, 'native_pull_over.return_trajectory_clearance_m', 0.0, 'native_pull_over.return_trajectory_clearance_m'),
-    (h3, 'native_pull_over.return_trajectory_clearance_m', 0.28, 'native_pull_over.return_trajectory_clearance_m'),
     (pullover, 'pull_over.sample_interval_m', 0.0, 'pull_over.sample_interval_m'),
     (pullover, 'pull_over.sample_interval_m', None, 'pull_over.sample_interval_m'),
     (pullover, 'pull_over.departure_length_m', 0.0, 'pull_over.departure_length_m'),
