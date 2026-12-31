@@ -1177,3 +1177,38 @@ def test_return_path_drops_only_a_mission_goal_tail_within_reach(boundary,reach,
     if dropped and not fault:
         assert [round(d['to_mission_goal_m'],1) for d in pc['return_goal_tail_dropped']]==[.6,1.,.5,0.]
     assert not any(c.requests for c in boundary.clients.values())
+
+
+# Return trajectory clearance 0.29 m in vehicle_hil_pullover only (decision 2026-12-30, seventh): the value reaches
+# the RETURN trajectory check only; 0 keeps the sweep margin (0.30 m here: 0.2 + 0.1).
+@pytest.mark.parametrize('required,expected',[(0.29,0.29),(0.,0.3)])
+def test_return_trajectory_uses_its_own_required_clearance(boundary,required,expected):
+    import copy
+    from autoware_internal_planning_msgs.msg import PathWithLaneId,PathPointWithLaneId
+    from autoware_planning_msgs.msg import Trajectory,TrajectoryPoint
+    from cuip_v2x_emergency_yield.native_mission import route_id
+    from rosidl_runtime_py.convert import message_to_ordereddict
+    boundary.overrides['native_pull_over.enabled']=True
+    boundary.overrides['native_pull_over.return_path_clearance_gate']=False
+    boundary.overrides['native_pull_over.return_trajectory_clearance_m']=required
+    node=EmergencyYieldNode()
+    original,base=prepare_route_observer(node,boundary)
+    f=node.native.policy
+    f.state='AWAITING_RESUME_CONFIRMATION'
+    returned=copy.deepcopy(original);returned.uuid.uuid[0]=3
+    node.on_route(returned)
+    f.owned_route_id=route_id(message_to_ordereddict(returned))
+    node.obstacle_regions=lambda now:[]
+    path=PathWithLaneId(header=copy.deepcopy(node.ego.header))
+    trajectory=Trajectory(header=copy.deepcopy(node.ego.header))
+    for i in range(41):
+        pt=PathPointWithLaneId();pt.point.pose.position.x=100.+i*.5;pt.point.pose.orientation.w=1.
+        pt.point.longitudinal_velocity_mps=2.;pt.lane_ids=[1];path.points.append(pt)
+        trajectory.points.append(TrajectoryPoint(pose=copy.deepcopy(pt.point.pose),longitudinal_velocity_mps=2.))
+    node.native.on_path(path)
+    node.on_trajectory(trajectory)
+    observed=node.native.make_input(1.,base)
+    pc=node.native.plan_checks
+    assert pc['kind']=='return' and observed.trajectory_verified
+    assert pc['trajectory_clearance_required_m']==pytest.approx(expected)
+    assert pc['path_clearance_required_m']==pytest.approx(.3)   # the planned path keeps the sweep margin

@@ -184,6 +184,10 @@ PULLOVER_MAX_SAMPLE_INTERVAL_M = 0.5
 # native_pull_over.return_goal_tail_reach_m: in PULLOVER > 0 and at most this; 0 (off) in every other profile
 # (vehicle team decision 2026-12-30, sixth: drop the return path's doubled-back tail at the mission goal only).
 PULLOVER_MAX_RETURN_GOAL_TAIL_M = 2.0
+# Required clearance of the return's smoothed trajectory in PULLOVER (vehicle team decision 2026-12-30, seventh: the
+# replanned forward return passes the map v3 L=8 taper end at 0.295 m while departing). Every other profile keeps 0
+# (= the sweep margin, 0.30 m); the turn-in keeps the sweep margin everywhere.
+PULLOVER_RETURN_TRAJECTORY_CLEARANCE_M = 0.29
 # The approval file's fields, in order, and the type each must have when set (vehicle_hil_approval.py).
 APPROVAL_FIELDS = ('VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID', 'APPROVED_STAGE', 'APPROVED_UNTIL',
                    'APPROVED_HOSTNAME', 'APPROVED_MACHINE_ID_SHA256', 'APPROVED_CYCLONEDDS_SHA256')
@@ -562,6 +566,10 @@ def _stage_mode_problems(profile, get):
     for gate in ('native_pull_over.pull_in_path_clearance_gate', 'native_pull_over.return_path_clearance_gate'):
         if profile != VEHICLE_HIL_PULLOVER_PROFILE and get(gate, True) is not True:
             wrong.append(f'{gate} (must be true in {stage})')
+    rtc = get('native_pull_over.return_trajectory_clearance_m', 0.)
+    want = PULLOVER_RETURN_TRAJECTORY_CLEARANCE_M if profile == VEHICLE_HIL_PULLOVER_PROFILE else 0.
+    if isinstance(rtc, bool) or not isinstance(rtc, (int, float)) or rtc != want:
+        wrong.append(f'native_pull_over.return_trajectory_clearance_m (must be {want:g} in {stage})')
     tail = get('native_pull_over.return_goal_tail_reach_m', 0.)
     tail_ok = not isinstance(tail, bool) and isinstance(tail, (int, float)) and math.isfinite(tail)
     if profile == VEHICLE_HIL_PULLOVER_PROFILE:

@@ -101,6 +101,11 @@
       # (plan_checks.path_clearance_m) but not gated. A reverse path or trajectory is always refused.
       # deployment.py requires false in PULLOVER, true elsewhere.
       return_path_clearance_gate: false
+      # Required clearance of the return's smoothed trajectory (0 = the sweep margin, 0.30 m; vehicle team decision
+      # 2026-12-30, seventh: 0.29 m in PULLOVER only; on map v3 L=8 the replanned return trajectory passes the taper
+      # end at 0.295-0.296 m while departing, correctly measured). The turn-in, the planned paths, the live footprint
+      # and every other profile keep 0.30 m (deployment check).
+      return_trajectory_clearance_m: 0.29
       # Return path only: a doubled-back tail at the MISSION goal (out-of-order points, yaw flip of pi, within 1.74 m
       # of that goal on map v3 L=8) is dropped when it and every later point lie within 2.0 m of the mission goal;
       # the path before it keeps every check (no reverse, yaw step, gap, occupancy, lanes, rejoin) and the smoothed

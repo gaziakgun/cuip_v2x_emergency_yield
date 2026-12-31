@@ -1049,7 +1049,7 @@ def test_pull_in_path_clearance_gate_defaults_on():
     assert DEFAULTS['native_pull_over.pull_in_path_clearance_gate'] is True
     assert DEFAULTS['native_pull_over.return_path_clearance_gate'] is True
     assert DEFAULTS['native_pull_over.return_goal_tail_reach_m'] == 0.
-    assert 'native_pull_over.return_trajectory_clearance_m' not in DEFAULTS   # 0.28 m reverted (2026-12-30)
+    assert DEFAULTS['native_pull_over.return_trajectory_clearance_m'] == 0.   # 0.29 m only in vehicle_hil_pullover
 
 
 def test_clearance_counts_a_corridor_corner_poking_into_the_sweep():

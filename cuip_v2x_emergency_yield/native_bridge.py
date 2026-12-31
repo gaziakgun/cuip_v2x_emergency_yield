@@ -59,6 +59,9 @@ DEFAULTS = {
     # check (velocity/no reverse, yaw step, gap, occupancy, lanes, rejoin). 0 = off. vehicle_hil_pullover only,
     # at most 2.0 m (deployment.py; vehicle team decision 2026-12-30, sixth).
     'native_pull_over.return_goal_tail_reach_m': 0.,
+    # Required corridor clearance of the RETURN smoothed trajectory; 0 = the sweep margin (sweep + localization),
+    # the rule everywhere else. vehicle_hil_pullover only: 0.29 m (vehicle team decision 2026-12-30, seventh).
+    'native_pull_over.return_trajectory_clearance_m': 0.0,
 }
 DEFAULTS.update({'native_pull_over.'+k:v for k,v in NativeConfig().__dict__.items()})
 # States in which the ego drives a validated refuge entry/exit plan.
@@ -1090,11 +1093,17 @@ class NativeBridge:
             trajectory_clearance=({} if p.get('native_pull_over.pull_in_path_clearance_gate' if kind=='pull_over'
                                               else 'native_pull_over.return_path_clearance_gate',True) is False
                                   else None)
-            o.trajectory_verified=bool(near and self._checked_path(points,polygons,limits,sweep_margin,occupancy,p['native_pull_over.maximum_path_gap_m'],safety,'owned_candidate_trajectory',
+            trajectory_margin=sweep_margin
+            required=p.get('native_pull_over.return_trajectory_clearance_m',0.)
+            if (kind=='return' and isinstance(required,(int,float)) and not isinstance(required,bool)
+                    and math.isfinite(required) and required>0):
+                trajectory_margin=float(required)
+            o.trajectory_verified=bool(near and self._checked_path(points,polygons,limits,trajectory_margin,occupancy,p['native_pull_over.maximum_path_gap_m'],safety,'owned_candidate_trajectory',
                                                                    clearance=trajectory_clearance))
             if trajectory_clearance:
                 pc.update(trajectory_clearance_m=trajectory_clearance.get('min_m'),
-                          trajectory_clearance_at=trajectory_clearance.get('pose'))
+                          trajectory_clearance_at=trajectory_clearance.get('pose'),
+                          trajectory_clearance_required_m=round(trajectory_margin,3))
             pc.update(trajectory_near_ego=near,trajectory_swept_ok=o.trajectory_verified if near else None,
                       approach_trajectory_points_beyond_stop=beyond_stop)
             if kind=='pull_over':

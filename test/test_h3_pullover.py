@@ -108,6 +108,8 @@ def test_pullover_keeps_the_h2b_safety_layers_and_sets_the_pullover_keys():
     assert flat['pull_over.sample_interval_m'] == dep.PULLOVER_MAX_SAMPLE_INTERVAL_M == 0.5
     # Return path: doubled-back tail at the mission goal dropped within 2.0 m (decision 2026-12-30, sixth).
     assert flat['native_pull_over.return_goal_tail_reach_m'] == dep.PULLOVER_MAX_RETURN_GOAL_TAIL_M == 2.0
+    # Return trajectory clearance 0.29 m in PULLOVER only (decision 2026-12-30, seventh).
+    assert flat['native_pull_over.return_trajectory_clearance_m'] == dep.PULLOVER_RETURN_TRAJECTORY_CLEARANCE_M == .29
     assert flat['pull_over.maneuver_sweep_margin_m'] + flat['pull_over.localization_uncertainty_m'] >= .30 - 1e-9
     assert flat['pull_over.target_position_fraction'] == 1.0
     assert flat['pull_over.localization_uncertainty_m'] == dep.PULLOVER_MIN_LOCALIZATION_M == .1
@@ -157,6 +159,10 @@ def test_new_profiles_pass_their_invariants_on_an_isolated_bench_and_in_simulati
     (h3, 'native_pull_over.return_goal_tail_reach_m', 2.0, 'native_pull_over.return_goal_tail_reach_m'),
     (h3, 'native_pull_over.return_goal_tail_reach_m', 0.5, 'native_pull_over.return_goal_tail_reach_m'),
     (pullover, 'pull_over.sample_interval_m', 2.0, 'pull_over.sample_interval_m'),
+    (pullover, 'native_pull_over.return_trajectory_clearance_m', 0.28, 'native_pull_over.return_trajectory_clearance_m'),
+    (pullover, 'native_pull_over.return_trajectory_clearance_m', 0.0, 'native_pull_over.return_trajectory_clearance_m'),
+    (pullover, 'native_pull_over.return_trajectory_clearance_m', True, 'native_pull_over.return_trajectory_clearance_m'),
+    (h3, 'native_pull_over.return_trajectory_clearance_m', 0.29, 'native_pull_over.return_trajectory_clearance_m'),
     (pullover, 'pull_over.sample_interval_m', 0.0, 'pull_over.sample_interval_m'),
     (pullover, 'pull_over.sample_interval_m', None, 'pull_over.sample_interval_m'),
     (pullover, 'pull_over.departure_length_m', 0.0, 'pull_over.departure_length_m'),
