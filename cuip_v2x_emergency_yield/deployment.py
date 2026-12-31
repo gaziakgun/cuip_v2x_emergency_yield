@@ -181,6 +181,9 @@ PULLOVER_MIN_DEPARTURE_M = 10.0
 # with 2.0 m the farthest target sat ~1.3 m short of the farthest one and Autoware's stop (0.4-0.6 m short of the
 # goal) left the car where Start Planner reverses first (map v3, s 38.7).
 PULLOVER_MAX_SAMPLE_INTERVAL_M = 0.5
+# native_pull_over.return_goal_tail_reach_m: in PULLOVER > 0 and at most this; 0 (off) in every other profile
+# (vehicle team decision 2026-12-30, sixth: drop the return path's doubled-back tail at the mission goal only).
+PULLOVER_MAX_RETURN_GOAL_TAIL_M = 2.0
 # The approval file's fields, in order, and the type each must have when set (vehicle_hil_approval.py).
 APPROVAL_FIELDS = ('VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID', 'APPROVED_STAGE', 'APPROVED_UNTIL',
                    'APPROVED_HOSTNAME', 'APPROVED_MACHINE_ID_SHA256', 'APPROVED_CYCLONEDDS_SHA256')
@@ -559,6 +562,14 @@ def _stage_mode_problems(profile, get):
     for gate in ('native_pull_over.pull_in_path_clearance_gate', 'native_pull_over.return_path_clearance_gate'):
         if profile != VEHICLE_HIL_PULLOVER_PROFILE and get(gate, True) is not True:
             wrong.append(f'{gate} (must be true in {stage})')
+    tail = get('native_pull_over.return_goal_tail_reach_m', 0.)
+    tail_ok = not isinstance(tail, bool) and isinstance(tail, (int, float)) and math.isfinite(tail)
+    if profile == VEHICLE_HIL_PULLOVER_PROFILE:
+        if not (tail_ok and 0 < tail <= PULLOVER_MAX_RETURN_GOAL_TAIL_M):
+            wrong.append(f'native_pull_over.return_goal_tail_reach_m (must be > 0 and <= '
+                         f'{PULLOVER_MAX_RETURN_GOAL_TAIL_M:g} m in {stage})')
+    elif not (tail_ok and tail == 0):
+        wrong.append(f'native_pull_over.return_goal_tail_reach_m (must be 0 in {stage})')
     if profile == VEHICLE_HIL_PULLOVER_PROFILE:
         for key, value in PULLOVER_NATIVE_SETTINGS.items():
             if get(key) is not value:

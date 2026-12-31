@@ -1123,3 +1123,57 @@ def test_return_horizon_invariant_is_enforced_at_startup(boundary,monkeypatch,ho
     else:
         with pytest.raises(ValueError,match='return_check_horizon_m'):
             EmergencyYieldNode()
+
+
+# Return path, doubled-back tail at the mission goal (vehicle team decision 2026-12-30, sixth; map v3 L=8:
+# yaw flip of pi over the last points, all within 1.74 m of the mission goal). Mission goal here: (150, 0).
+@pytest.mark.parametrize('reach,tail,fault,verified,dropped',[
+    (2.0,[(149.4,3.1416),(149.0,3.1416),(149.5,3.1416),(150.,3.1416)],None,True,4),
+    (0.,[(149.4,3.1416),(149.0,3.1416),(149.5,3.1416),(150.,3.1416)],None,False,0),   # off: refused as before
+    (2.0,[(149.4,3.1416),(147.9,3.1416),(150.,3.1416)],None,False,0),                  # 2.1 m from the goal: kept
+    (2.0,[(149.4,3.1416),(150.,3.1416)],'reverse',False,0),   # reverse anywhere: path_from_ego refuses it first
+    (2.0,[(149.4,3.1416),(150.,3.1416)],'yaw_step',False,2),                           # yaw step before it: refused
+    (2.0,[],None,True,0),                                                              # no tail: unchanged
+])
+def test_return_path_drops_only_a_mission_goal_tail_within_reach(boundary,reach,tail,fault,verified,dropped):
+    import copy
+    import math
+    from autoware_internal_planning_msgs.msg import PathWithLaneId,PathPointWithLaneId
+    from autoware_planning_msgs.msg import Trajectory,TrajectoryPoint
+    from cuip_v2x_emergency_yield.native_mission import route_id
+    from rosidl_runtime_py.convert import message_to_ordereddict
+    boundary.overrides['native_pull_over.enabled']=True
+    boundary.overrides['native_pull_over.return_goal_tail_reach_m']=reach
+    node=EmergencyYieldNode()
+    original,base=prepare_route_observer(node,boundary)
+    f=node.native.policy
+    f.state='AWAITING_RESUME_CONFIRMATION'
+    returned=copy.deepcopy(original);returned.uuid.uuid[0]=3
+    node.on_route(returned)
+    f.owned_route_id=route_id(message_to_ordereddict(returned))
+    node.obstacle_regions=lambda now:[]
+    path=PathWithLaneId(header=copy.deepcopy(node.ego.header))
+    trajectory=Trajectory(header=copy.deepcopy(node.ego.header))
+    def point(x,yaw):
+        pt=PathPointWithLaneId()
+        pt.point.pose.position.x=x
+        pt.point.pose.orientation.z=math.sin(yaw/2);pt.point.pose.orientation.w=math.cos(yaw/2)
+        pt.point.longitudinal_velocity_mps=2.;pt.lane_ids=[1]
+        return pt
+    forward=[point(100.+i*.5,0.) for i in range(97)]   # up to x=148.0, 2.0 m before the mission goal
+    if fault=='reverse':forward[60].point.longitudinal_velocity_mps=-.5
+    if fault=='yaw_step':forward[60].point.pose.orientation.z=math.sin(.2);forward[60].point.pose.orientation.w=math.cos(.2)
+    path.points=forward+[point(x,yaw) for x,yaw in tail]
+    for pt in forward:
+        trajectory.points.append(TrajectoryPoint(pose=copy.deepcopy(pt.point.pose),longitudinal_velocity_mps=2.))
+    node.native.on_path(path)
+    node.on_trajectory(trajectory)
+    observed=node.native.make_input(1.,base)
+    pc=node.native.plan_checks
+    assert pc['kind']=='return'
+    assert observed.path_verified is verified
+    assert pc['return_goal_tail_dropped_points']==dropped
+    assert all(d['to_mission_goal_m']<=2.0 for d in pc['return_goal_tail_dropped'])
+    if dropped and not fault:
+        assert [round(d['to_mission_goal_m'],1) for d in pc['return_goal_tail_dropped']]==[.6,1.,.5,0.]
+    assert not any(c.requests for c in boundary.clients.values())

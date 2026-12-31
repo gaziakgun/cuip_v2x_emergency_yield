@@ -429,6 +429,16 @@ planned return path's clearance is published but does not gate. A reverse path o
 always refused, gate or not; the car then stays held on the shoulder. The return path's other checks (lanes, rejoin of
 the remaining route, occupancy) still gate. Every other profile must keep the gate (deployment check).
 
+**Return path, mission-goal tail** (`native_pull_over.return_goal_tail_reach_m: 2.0`, PULLOVER only; vehicle team
+decision of 2026-12-30, sixth). Autoware's planned return path can end with a few out-of-order points at the mission
+goal (a yaw flip of π over the last 4–5 points, all within 1.74 m of that goal; map v3 with the L = 8 m taper). The
+approach's rule now also applies to the return path: the tail from the first reversed point on is dropped only if it
+and every later point lie within 2.0 m of the mission goal. The path before it keeps every check (no reverse, yaw step,
+gap, occupancy, lanes, rejoin of the remaining route), and the smoothed trajectory keeps the 0.30 m clearance. The
+dropped points are published (`plan_checks.return_goal_tail_dropped`, with each point's distance to the mission
+goal). A reversal anywhere else, or a tail reaching further than 2.0 m from the goal, is refused as before. The
+deployment check requires a value > 0 and ≤ 2.0 m in PULLOVER and 0 in every other profile.
+
 **Shoulder sampling** (`pull_over.sample_interval_m` 0.5 m; > 0.5 m refused in PULLOVER; same decision). With 2.0 m
 the target was 1.3 m short of the farthest admissible one, and Autoware stops 0.4–0.6 m short of the goal; on map v3
 the car stopped at s 38.7, where Start Planner reverses first.

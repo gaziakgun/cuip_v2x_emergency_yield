@@ -53,6 +53,12 @@ DEFAULTS = {
     # goal) gate either way, and the return path is always gated.
     'native_pull_over.pull_in_path_clearance_gate': True,
     'native_pull_over.return_path_clearance_gate': True,
+    # Return path only: a doubled-back tail at the MISSION goal (Autoware's lane path to the mission goal can end
+    # with a few out-of-order points, a yaw flip of pi within ~1.7 m of that goal, map v3 2026-12-30) is dropped
+    # when it and every later point lie within this distance of the mission goal; the path before it keeps every
+    # check (velocity/no reverse, yaw step, gap, occupancy, lanes, rejoin). 0 = off. vehicle_hil_pullover only,
+    # at most 2.0 m (deployment.py; vehicle team decision 2026-12-30, sixth).
+    'native_pull_over.return_goal_tail_reach_m': 0.,
 }
 DEFAULTS.update({'native_pull_over.'+k:v for k,v in NativeConfig().__dict__.items()})
 # States in which the ego drives a validated refuge entry/exit plan.
@@ -1000,8 +1006,22 @@ class NativeBridge:
             body=path_from_ego([pt['point'] for pt in points],pose,
                                heading_tolerance=f.c.heading_tolerance_rad)
             near=bool(body)
+            return_tail=[]
             if kind=='return':
                 body=truncate_by_arc(body,f.c.return_check_horizon_m)
+                tail_reach=p.get('native_pull_over.return_goal_tail_reach_m',0.)
+                if (isinstance(tail_reach,(int,float)) and not isinstance(tail_reach,bool) and 0<tail_reach
+                        and f.mission is not None):
+                    try:mission_goal=f.mission.data()['goal_pose']
+                    except (ValueError,KeyError,TypeError):mission_goal={}
+                    kept,dropped=trim_goal_connection_tail(body,mission_goal,float(tail_reach))
+                    if dropped:
+                        gx,gy,_,_=pose_tuple(mission_goal)
+                        for q in body[len(kept):]:
+                            x,y,_,yaw=pose_tuple(q['pose'])
+                            return_tail.append(dict(x=round(x,3),y=round(y,3),yaw=round(yaw,3),
+                                                    to_mission_goal_m=round(math.hypot(x-gx,y-gy),3)))
+                        body=kept
             trimmed=0
             if kind=='pull_over' and candidate['lanelet_id'] not in lane_ids:
                 body,trimmed=trim_goal_connection_tail(body,data.get('goal_pose',{}),f.c.approach_goal_reach_m,
@@ -1024,6 +1044,8 @@ class NativeBridge:
                           path_clearance_required_m=round(sweep_margin,3))
             pc.update(path_point_count=len(points),path_near_ego=near,path_all_points_labelled=labelled,
                       approach_goal_tail_trimmed_points=trimmed,
+                      return_goal_tail_dropped_points=len(return_tail),
+                      return_goal_tail_dropped=return_tail,
                       path_lane_ids=sorted(lane_ids),path_unexpected_lane_ids=unexpected,
                       path_swept_ok=o.path_verified if prerequisites else None)
             if kind=='pull_over':
