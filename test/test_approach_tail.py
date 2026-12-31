@@ -153,3 +153,24 @@ def test_return_horizon_invariant_value():
     # 20 m shift + 11.1 m/s x 1 s + 11.1^2 / (2 x 1.0) = 92.7 m <= the 100 m default.
     assert c.return_horizon_required(20.) == pytest.approx(20.+11.1+11.1**2/2)
     assert c.return_check_horizon_m >= c.return_horizon_required(20.)
+
+
+# --- Return path: doubled-back tail at the MISSION goal (decision 2026-12-30, sixth) ---------------------------
+# Recorded on pullover map v3 L=8 (run P5_tL8b, path_with_lane_id after the mission route was restored): a yaw flip
+# of pi over the last points, all within 1.74 m of the mission goal; only these points may be dropped (reach 2.0 m).
+MISSION_GOAL = goal(0., 0.)
+L8_TAIL_DISTANCES = [1.74, .74, 1., .5, 0.]
+
+
+def test_recorded_mission_goal_tail_is_dropped_within_two_metres():
+    path = [pt(-10.+i*.5, 0., 0.) for i in range(17)]+[pt(-.74, 0., math.pi), pt(-1., 0., math.pi),
+                                                       pt(-.5, 0., math.pi), pt(0., 0., math.pi)]
+    assert math.isclose(math.hypot(path[16]['pose']['position']['x'], 0.), 2.)
+    prefix, dropped = trim_goal_connection_tail(path, MISSION_GOAL, 2.)
+    assert dropped == 4 and prefix == path[:17]
+
+
+def test_mission_goal_tail_reaching_past_two_metres_is_kept():
+    path = [pt(-10.+i*.5, 0., 0.) for i in range(17)]+[pt(-.74, 0., math.pi), pt(-2.01, 0., math.pi),
+                                                       pt(0., 0., math.pi)]
+    assert trim_goal_connection_tail(path, MISSION_GOAL, 2.) == (path, 0)

@@ -1,13 +1,21 @@
-# PULLOVER session commands: native pull-over in the parking lot (DBW ENABLED, automatic return)
+# PULLOVER session commands: native pull-over in the parking lot (DBW ENABLED; pull-in validated, return best-effort)
 
 **REQUIRES VEHICLE TEAM REVIEW — not deployable until approved.** Profile `vehicle_hil_pullover` starts in approved
 mode only with an approval that lists stage **`PULLOVER`**. Every other approved-mode rule applies unchanged.
 
-**What is tested.** Autoware drives XM1 in AUTONOMOUS at about 3 m/s along the drawn lane (lanelet 2013350,
-83 m). A synthetic ambulance is injected far behind. The coordinator requests a temporary route to a target on
-the drawn road shoulder (2013349). Goal Planner pulls in and the vehicle stops on the shoulder under our gate
-stop. After the ambulance has passed, the coordinator restores the original route, releases its stop and
-re-engages: the return to the lane. Then it disarms itself.
+**What is tested.** Autoware drives XM1 in AUTONOMOUS at about 3 m/s along the drawn lane on map v3 (lanelets
+2013350 → 2013380 → 2013381, 83 m; 10 km/h map limit). A synthetic ambulance is injected far behind. The coordinator
+requests a temporary route to a target on the drawn road shoulder 2013364. Goal Planner pulls in and the vehicle
+stops fully on the shoulder under our gate stop. After the ambulance has passed, the coordinator restores the
+original route, releases its stop and re-engages for the forward return to the lane.
+
+**Status for the vehicle day (vehicle team decision 2026-12-30, eighth): pull-in VALIDATED, return BEST-EFFORT.**
+In the planning simulator the approach, turn-in, stop on the shoulder, wait and passage pass. The forward return
+starts, but Autoware's replanned departure trajectory passes the shoulder's taper end (s ≈ 53.6) at 0.28–0.30 m
+and the coordinator then stops (FALLBACK_STOP, or ERROR when the live footprint's 0.30 m corridor check trips
+first; held either way, no release, no reverse). **If the return falls
+back, the safety driver takes over and drives back manually** (section 3). The return is never reversed: a reverse
+plan is always refused.
 
 **Safety layers** (the same as H2b, plus the route gate):
 - DBW interlock: arming needs the DBW enabled and Autoware AUTONOMOUS.
@@ -39,45 +47,44 @@ our stop in place.
 | Pull-over not possible: too late, no target, timing, reroute-safety length, Goal Planner path fails the corridor check | **in-lane stop** (native FALLBACK_STOP), automatic release after passage |
 | Ambulance vanishes before passing | stays stopped (shoulder or lane), no release; operator recovery |
 | Coordinator lost (crash, SIGKILL) | supervisor watchdog stop; no release |
-| Return path or route restore fails verification (seen in every sim run: Start Planner finds no forward pull-out) | the stop stays (ERROR); the operator drives back to the lane |
+| **Return falls back after the passage**: departure trajectory < 0.29 m at the taper end (FALLBACK_STOP "return plan became unverifiable while departing"), or the live footprint's 0.30 m corridor check at the taper end (ERROR; the status reason then reads "stale SRM/localization or changed projection/map/acquisition", the detail shows `full_footprint` REJECT) | **FALLBACK_STOP or ERROR**: our stop held where the car is (on the shoulder or partly in the lane), no release, no automatic retry → safety driver **B**, disengage, drive back manually, then section 3 |
+| Return path or route restore fails verification before departing (e.g. only a reverse pull-out) | the stop stays on the shoulder (ERROR); the safety driver drives back manually, then section 3 |
 
 ## 0. Map (once, on XM1)
 
+Copy the development machine's `~/v2x_emergency_ws/pullover_map_v3` to `~/maps/pullover_map_v3` (without the point
+cloud: symlink `pointcloud_map.pcd` to the existing pullover map's), then check:
+
 ```bash
-ros2 run cuip_v2x_emergency_yield make_speed_limited_map.py ~/v2x_emergency_ws/pullover_map ~/maps/pullover_10kmh --kmh 10
+sha256sum ~/maps/pullover_map_v3/lanelet2_map.osm
+# ce69350228541e0ebd34249af13a6b520ca2496ea4aee567cbda8e0618a2d918
 ```
 
-Autoware then runs on `~/maps/pullover_10kmh`. Every lanelet is limited to 10 km/h = 2.78 m/s. Do not rely on
-the velocity limit: the vehicle ignored it in H2b.
+Autoware then runs on `~/maps/pullover_map_v3`. The 10 km/h (2.78 m/s) limit is already in the map (build step 2):
+do not run `make_speed_limited_map.py` on it again, and do not rely on the velocity limit (ignored in H2b).
+The build steps are in the folder's `MAP_SPLIT.txt`, `SPEED_LIMIT_MAP.txt`, `MAP_WIDEN.txt` and `MAP_TAPER.txt`.
 
-**Map facts** (2026-12-29):
-- Lane 2013350: road, 83.0 m long, 3.0 m wide.
-- Shoulder 2013349: road_shoulder, 83.0 m long; 3.2 m wide for most of its length, 5.2 m at the start.
-- The shared boundary 2013348 is line_thin dashed.
-- The shoulder is **not** in the lanelet2 routing graph (not passable for the vehicle rules), so the coordinator
-  finds it geometrically through the shared boundary.
+**Map facts** (map v3, L = 8 m taper, 2026-12-30):
+- Lane 2013350 (s 0–16.85) → 2013380 (s 16.85–54.0, widened 0.5 m to the left, 3.5 m) → 2013381 (s 54.0–83.0).
+- Shoulder 2013364: road_shoulder, s 16.84–54.0, 3.30–3.32 m wide; its outer edge closes diagonally onto the lane
+  over the last 8 m (s 46–54). Shared boundary 2013367 (line_thin dashed) with lane 2013380.
+- The shoulder is **not** in the routing graph, so the coordinator finds it geometrically through the shared
+  boundary.
 
-**Window on this map.** The return rule keeps 32 m + 5 m of shoulder after the target, so the target is at
-s ≤ 46 m. Autoware refuses a reroute closer than max(v·10 s, 30 m) + 5 m, which is 35 m at 3 m/s. **The
-pull-over must therefore be decided while the ego is still in the first ~8–10 m of the lane.** Inject right
-after the engage. A later injection falls back to the in-lane stop, which is the designed behaviour.
+**Window on this map** (vehicle settings): the target must leave 10 m + 1.5 m of shoulder after it, and Autoware
+refuses a reroute closer than max(v·10 s, 30 m) + 5 m = 35 m at 3 m/s. The target is therefore about s 40, and **the
+pull-over must be decided while the ego is in the first few metres of the lane: inject right after the engage.**
+A later injection falls back to the in-lane stop, which is the designed behaviour.
 
-**Expected result on this map with the vehicle settings** (planning simulator 2026-12-29):
-- Goal Planner's turn-in into the 3.2 m shoulder brings the front corner to about 0.25 m from the outer
-  (solid) edge.
-- The coordinator requires 0.30 m (sweep 0.2 m + localization 0.1 m), so it refuses the refuge path and **falls
-  back to the in-lane stop**.
-- Widening the drawn shoulder did not help: Goal Planner placed the goal and its turn-in further out (run P6).
-- With the simulator's exact localization (budget 0.0, sim only) the pull-in and the hold on the shoulder
-  worked (runs P7–P10).
-- **The return to the lane FAILED in every simulation run** (P7, P8; the ambulance had passed). The coordinator
-  restored the route, but Autoware's Start Planner found no forward pull-out from this shoulder ("Not found safe
-  pull out path"; a probe without the coordinator found only backward paths near the shoulder start). The
-  coordinator kept its stop and went to ERROR ("return plan or autonomous mode not available"): the vehicle
-  stays held on the shoulder and **the operator drives it back to the lane**. Expect this on XM1 too until a
-  forward Start Planner return from this shoulder has been shown.
-- The target must also leave room before the mission goal: a target too close to the goal is refused
-  (`insufficient_departure_length`), and the coordinator stops in the lane instead.
+**Expected result with the vehicle settings** (planning simulator, 2026-12-30, runs P5_h1–h3):
+- Approach and turn-in pass (smoothed trajectory ≥ 0.38 m from the corridor edge); the car stops at s ≈ 39.6 fully
+  on the shoulder with our hold.
+- After the passage the forward return is verified and engaged. While departing, the replanned trajectory has come
+  0.28–0.29 m from the taper end (required 0.29 m in PULLOVER) and the live footprint closer than its 0.30 m margin
+  there; the coordinator then stops at about s 52–57, partly or fully back in the lane: FALLBACK_STOP (P5_h2) or
+  ERROR (P5_h1, P5_h3). **Expect the return to fall back on XM1** and plan the manual drive-back.
+- The planned return path's doubled-back tail at the mission goal (within 2.0 m of it) is dropped and logged
+  (`plan_checks.return_goal_tail_dropped`); everything before it is checked.
 
 ## 1. Session start (T1)
 
@@ -105,29 +112,33 @@ routing state, the modified goal, the shoulder candidates and the trajectory.
    - 240 m at 4 m/s gives 47 s and 60 s.
    - The legacy example `inject behind 60 15` gives an in-lane stop by design.
 4. Expected sequence (observer):
-   - EVALUATING → REQUESTING_PULL_OVER: the temporary route is set and the goal is about 37 m ahead.
+   - EVALUATING → REQUESTING_PULL_OVER: the temporary route is set and the goal is about 36 m ahead.
    - PULLING_OVER: Goal Planner path verified.
-   - WAITING_FOR_AMBULANCE: stopped on the shoulder about 3 m right of the lane centre, with our hold.
-   - After the passage: the original route is restored, the stop released, the vehicle re-engaged and back in
-     the lane. COMPLETED, then auto-disarm.
-   - Or, on this map with the vehicle settings: FALLBACK_STOP (in-lane), then automatic release after passage.
+   - WAITING_FOR_AMBULANCE: stopped fully on the shoulder, with our hold.
+   - After the passage: RESTORING_MISSION → ENGAGING ("return plan verified; engaging autonomous").
+   - Then EITHER the car returns to the lane and continues to the goal (COMPLETED, auto-disarm), OR (expected on
+     this map) **FALLBACK_STOP** "return plan became unverifiable while departing … hold in place for operator",
+     or **ERROR** "stale SRM/localization or changed projection/map/acquisition …" (here: the live footprint's
+     corridor check at the taper end, `full_footprint` REJECT): our stop holds the car; nothing is released. **B → disengage → drive back to the lane manually**, then
+     section 3.
+   - Or, if the pull-over is not possible: FALLBACK_STOP (in-lane), then automatic release after passage.
 5. End of the run: **B** → disengage → `end_run.sh` → restart T2 → `cleanup.sh`, which should report `CLEAN`.
 
 **Abort** (anyone calls STOP; the safety driver presses B): any lateral motion that leaves the drawn lane or
 shoulder; no deceleration within 2 s of a stop request; speed above 3.5 m/s; any H2 abort rule; a latched
 alarm.
 
-## 3. Recovery order (any latch, alarm, ERROR or stuck state)
+## 3. Recovery order (any latch, alarm, ERROR, FALLBACK_STOP after a return, or stuck state)
 
-**B → disengage → new goal → `s ack` → R1 (`s reset --confirm-scene-clear`, or `end_run.sh`) → restart the T2
-launch.**
-- If the vehicle is on the shoulder after an ERROR or a vanish, the safety driver drives it back to the lane
-  manually before the new goal.
+**B (DBW off) → disengage → drive back to the lane manually if the car is on the shoulder or across the edge → new
+goal → `s ack` → `end_run.sh` (R1, `s reset --confirm-scene-clear`) → restart the T2 launch.**
+- After a return FALLBACK_STOP the coordinator never releases or retries on its own; the safety driver takes over.
 - R1 is refused while the DBW is enabled or Autoware is AUTONOMOUS.
 - `ack` does not clear supervisor latches.
-- After an ERROR or a vanish on the shoulder, R1 is refused with "uncompleted native mission prevents release".
-  Then: restart the T2 launch (the new coordinator adopts the stop as a protective hold), then new goal →
-  `s ack` → R1 again → restart T2 once more. Check `cleanup.sh` reports `CLEAN`.
+- After an ERROR, a vanish or a return fallback with the native mission not completed, R1 may be refused with
+  "uncompleted native mission prevents release". Then: restart the T2 launch (the new coordinator adopts the stop
+  as a protective hold), then new goal → `s ack` → R1 again → restart T2 once more. Check `cleanup.sh` reports
+  `CLEAN`.
 
 ## 4. After the session
 

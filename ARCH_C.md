@@ -408,13 +408,44 @@ alarms (`SupervisorMonitor.release_block`). The station's `release_blockers` nam
 
 A refused request leaves our stop in place.
 
-**Departure rule** (`pull_over.departure_length_m` 32 m + `departure_refinement_m` 5 m; ≥ 20 m enforced). The
+**Departure rule** (`pull_over.departure_length_m` 10 m + `departure_refinement_m` 1.5 m; ≥ 10 m enforced; vehicle
+team decision of 2026-12-30, after 12 m + 5 m on 2026-12-29 and 32 m + 5 m before). The
 refuge target must leave that length:
 - on the shoulder after the target, for Start Planner's forward return;
 - along the route before the mission goal (run P7: no pull-out path with the goal 33 m ahead).
 
 A refined goal (Goal Planner) is accepted only with the length left. Otherwise the encounter is an in-lane
 stop.
+
+**Turn-in clearance** (`native_pull_over.pull_in_path_clearance_gate: false`, PULLOVER only; vehicle team decision of
+2026-12-30). The 0.30 m corridor clearance of the pull-in is gated on the smoothed trajectory only. The planned
+behavior path's clearance is measured and published (`plan_checks.path_clearance_m`) but does not gate. The path's
+other checks (labels, lanelets, occupancy, end at the goal) still gate. Every other profile must keep the gate
+(deployment check).
+
+**Return clearance** (`native_pull_over.return_path_clearance_gate: false`, PULLOVER only; vehicle team decision of
+2026-12-30, second). The forward return uses the same rule: the smoothed trajectory's 0.30 m clearance gates, the
+planned return path's clearance is published but does not gate. A reverse path or trajectory (negative velocity) is
+always refused, gate or not; the car then stays held on the shoulder. The return path's other checks (lanes, rejoin of
+the remaining route, occupancy) still gate. Every other profile must keep the gate (deployment check).
+The return trajectory's required clearance is 0.29 m in PULLOVER (`native_pull_over.return_trajectory_clearance_m`,
+decision of 2026-12-30, seventh): on map v3 with the L = 8 m taper the replanned forward return passes the taper end
+at 0.295–0.296 m while departing (correct measurement). The turn-in, the planned paths, the live footprint and every
+other profile keep 0.30 m (deployment check).
+
+**Return path, mission-goal tail** (`native_pull_over.return_goal_tail_reach_m: 2.0`, PULLOVER only; vehicle team
+decision of 2026-12-30, sixth). Autoware's planned return path can end with a few out-of-order points at the mission
+goal (a yaw flip of π over the last 4–5 points, all within 1.74 m of that goal; map v3 with the L = 8 m taper). The
+approach's rule now also applies to the return path: the tail from the first reversed point on is dropped only if it
+and every later point lie within 2.0 m of the mission goal. The path before it keeps every check (no reverse, yaw step,
+gap, occupancy, lanes, rejoin of the remaining route), and the smoothed trajectory keeps the 0.30 m clearance. The
+dropped points are published (`plan_checks.return_goal_tail_dropped`, with each point's distance to the mission
+goal). A reversal anywhere else, or a tail reaching further than 2.0 m from the goal, is refused as before. The
+deployment check requires a value > 0 and ≤ 2.0 m in PULLOVER and 0 in every other profile.
+
+**Shoulder sampling** (`pull_over.sample_interval_m` 0.5 m; > 0.5 m refused in PULLOVER; same decision). With 2.0 m
+the target was 1.3 m short of the farthest admissible one, and Autoware stops 0.4–0.6 m short of the goal; on map v3
+the car stopped at s 38.7, where Start Planner reverses first.
 
 **Not changed by these profiles:**
 - **§8.2 still stands.** D3 and D12 are open. H3 at 6 m/s relies on the safety driver for a gate failure or an

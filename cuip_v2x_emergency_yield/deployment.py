@@ -166,9 +166,28 @@ PULLOVER_NATIVE_SETTINGS = {'native_pull_over.enabled': True, 'native_pull_over.
                             'ev_classifier.enabled': True,
                             # No VELOCITY_LIMIT grant: the session map's speed_limit caps the approach instead.
                             'native_pull_over.approach_velocity_limit_enabled': False,
+                            # Turn-in clearance gated on the smoothed trajectory only; the planned path's clearance
+                            # is published for information (vehicle team decision 2026-12-30).
+                            'native_pull_over.pull_in_path_clearance_gate': False,
+                            # Return clearance: the same rule (decision 2026-12-30, second); reverse never accepted.
+                            'native_pull_over.return_path_clearance_gate': False,
                             'pull_over.enabled': False}
 PULLOVER_MIN_LOCALIZATION_M = 0.1   # pull_over.localization_uncertainty_m floor in PULLOVER (vehicle localization)
-PULLOVER_MIN_DEPARTURE_M = 20.0      # pull_over.departure_length_m may not be set below this in PULLOVER
+# pull_over.departure_length_m may not be set below this in PULLOVER. 10 m: vehicle team decision 2026-12-30 (12 m
+# on 2026-12-29; 20 m with the former 32 m setting); Start Planner returned forward with >= 9.7 m of shoulder ahead
+# of base_link in the planning simulator (pullover map v3) and reversed first with 6.7 m.
+PULLOVER_MIN_DEPARTURE_M = 10.0
+# pull_over.sample_interval_m may not be coarser than this in PULLOVER (vehicle team decision 2026-12-30, second):
+# with 2.0 m the farthest target sat ~1.3 m short of the farthest one and Autoware's stop (0.4-0.6 m short of the
+# goal) left the car where Start Planner reverses first (map v3, s 38.7).
+PULLOVER_MAX_SAMPLE_INTERVAL_M = 0.5
+# native_pull_over.return_goal_tail_reach_m: in PULLOVER > 0 and at most this; 0 (off) in every other profile
+# (vehicle team decision 2026-12-30, sixth: drop the return path's doubled-back tail at the mission goal only).
+PULLOVER_MAX_RETURN_GOAL_TAIL_M = 2.0
+# Required clearance of the return's smoothed trajectory in PULLOVER (vehicle team decision 2026-12-30, seventh: the
+# replanned forward return passes the map v3 L=8 taper end at 0.295 m while departing). Every other profile keeps 0
+# (= the sweep margin, 0.30 m); the turn-in keeps the sweep margin everywhere.
+PULLOVER_RETURN_TRAJECTORY_CLEARANCE_M = 0.29
 # The approval file's fields, in order, and the type each must have when set (vehicle_hil_approval.py).
 APPROVAL_FIELDS = ('VEHICLE_HIL_APPROVED', 'APPROVED_DOMAIN_ID', 'APPROVED_STAGE', 'APPROVED_UNTIL',
                    'APPROVED_HOSTNAME', 'APPROVED_MACHINE_ID_SHA256', 'APPROVED_CYCLONEDDS_SHA256')
@@ -544,6 +563,21 @@ def _stage_mode_problems(profile, get):
     for key in (DISARM_AFTER_RELEASE, CONTEXT_ONLY_WHILE_ARMED):
         if (get(key, False) is True) != auto or type(get(key, False)) is not bool:
             wrong.append(f'{key} (must be {str(auto).lower()} in {stage})')
+    for gate in ('native_pull_over.pull_in_path_clearance_gate', 'native_pull_over.return_path_clearance_gate'):
+        if profile != VEHICLE_HIL_PULLOVER_PROFILE and get(gate, True) is not True:
+            wrong.append(f'{gate} (must be true in {stage})')
+    rtc = get('native_pull_over.return_trajectory_clearance_m', 0.)
+    want = PULLOVER_RETURN_TRAJECTORY_CLEARANCE_M if profile == VEHICLE_HIL_PULLOVER_PROFILE else 0.
+    if isinstance(rtc, bool) or not isinstance(rtc, (int, float)) or rtc != want:
+        wrong.append(f'native_pull_over.return_trajectory_clearance_m (must be {want:g} in {stage})')
+    tail = get('native_pull_over.return_goal_tail_reach_m', 0.)
+    tail_ok = not isinstance(tail, bool) and isinstance(tail, (int, float)) and math.isfinite(tail)
+    if profile == VEHICLE_HIL_PULLOVER_PROFILE:
+        if not (tail_ok and 0 < tail <= PULLOVER_MAX_RETURN_GOAL_TAIL_M):
+            wrong.append(f'native_pull_over.return_goal_tail_reach_m (must be > 0 and <= '
+                         f'{PULLOVER_MAX_RETURN_GOAL_TAIL_M:g} m in {stage})')
+    elif not (tail_ok and tail == 0):
+        wrong.append(f'native_pull_over.return_goal_tail_reach_m (must be 0 in {stage})')
     if profile == VEHICLE_HIL_PULLOVER_PROFILE:
         for key, value in PULLOVER_NATIVE_SETTINGS.items():
             if get(key) is not value:
@@ -558,6 +592,11 @@ def _stage_mode_problems(profile, get):
         depart = get('pull_over.departure_length_m')
         if isinstance(depart, bool) or not isinstance(depart, (int, float)) or not depart >= PULLOVER_MIN_DEPARTURE_M:
             wrong.append(f'pull_over.departure_length_m (must be >= {PULLOVER_MIN_DEPARTURE_M:g} m in {stage})')
+        interval = get('pull_over.sample_interval_m')
+        if isinstance(interval, bool) or not isinstance(interval, (int, float)) \
+                or not 0 < interval <= PULLOVER_MAX_SAMPLE_INTERVAL_M:
+            wrong.append(f'pull_over.sample_interval_m (must be > 0 and <= {PULLOVER_MAX_SAMPLE_INTERVAL_M:g} m in '
+                         f'{stage})')
     return wrong
 
 
