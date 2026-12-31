@@ -532,9 +532,9 @@ def test_moving_refuge_maneuver_is_swept_with_the_maneuver_margin(boundary, monk
     import cuip_v2x_emergency_yield.native_bridge as bridge
     seen = []
     original = bridge.NativeBridge._checked_path
-    def spy(self, points, polygons, limits, margin, occupancy, gap, safety, input_name):
+    def spy(self, points, polygons, limits, margin, occupancy, gap, safety, input_name, **kw):
         seen.append((input_name, margin))
-        return original(self, points, polygons, limits, margin, occupancy, gap, safety, input_name)
+        return original(self, points, polygons, limits, margin, occupancy, gap, safety, input_name, **kw)
     monkeypatch.setattr(bridge.NativeBridge, '_checked_path', spy)
     boundary.overrides['pull_over.localization_uncertainty_m'] = localization
     boundary.overrides['pull_over.maneuver_sweep_margin_m'] = sweep
